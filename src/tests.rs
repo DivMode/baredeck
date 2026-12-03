@@ -451,3 +451,36 @@ fn waiting_arms_the_blink_and_clearing_waiting_disarms_it() -> Result<()> {
     assert_eq!(controller.blink_deadline(), None);
     Ok(())
 }
+
+#[test]
+fn service_agent_keeps_paths_with_xml_characters_intact() -> Result<()> {
+    let program = Path::new("/Users/a&b/bin/baredeck");
+    let config = Path::new("/Users/a&b/decks/<main>.toml");
+    let log = Path::new("/Users/a&b/Library/Logs/baredeck.log");
+    let path = scratch_file("agent.plist")?;
+    fs::write(&path, service::agent_plist(program, config, log))?;
+    // macOS's own parser is the contract launchd reads the file with.
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&path)
+        .output()?;
+    fs::remove_file(&path)?;
+    assert!(output.status.success(), "plutil rejected the agent plist");
+    let agent: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(agent["Label"], service::LABEL);
+    assert_eq!(
+        agent["ProgramArguments"],
+        serde_json::json!([
+            "/Users/a&b/bin/baredeck",
+            "run",
+            "--config",
+            "/Users/a&b/decks/<main>.toml"
+        ])
+    );
+    assert_eq!(
+        agent["StandardErrorPath"],
+        "/Users/a&b/Library/Logs/baredeck.log"
+    );
+    assert_eq!(agent["KeepAlive"], true);
+    Ok(())
+}

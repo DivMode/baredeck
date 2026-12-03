@@ -64,6 +64,26 @@ Quit any other application
 using the Stream Deck before running. The Unseen and Most urgent keys open
 threads in T3 Code desktop.
 
+### Start at login
+
+baredeck has no window, so nothing launches it unless you ask. Install the
+binary somewhere stable (`cargo install --path .` puts it in `~/.cargo/bin`),
+then run:
+
+```sh
+baredeck service install --config ~/.config/baredeck/deck.toml
+```
+
+This checks that the config loads, writes a launchd agent to
+`~/Library/LaunchAgents/io.github.divmode.baredeck.plist` and starts it.
+launchd then starts baredeck at every login, and again within 30 seconds if it
+exits, for example while the Stream Deck is unplugged. Errors go to
+`~/Library/Logs/baredeck.log`. Run `install` again after moving the binary or
+the config. `baredeck service uninstall` stops it and removes the agent.
+
+If something else already starts baredeck, such as a Nix-managed agent, do not
+also install the service: two copies would drive the same deck.
+
 To render the example without a device or a network connection, run
 `cargo run --release -- preview --config examples/t3-deck.toml --snapshot tests/fixtures/snapshot.json --out target/preview`.
 Preview takes a raw T3 Code shell snapshot or a recording with `snapshot` and
