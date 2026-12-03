@@ -241,6 +241,54 @@ fn a_subagent_approval_reaches_the_owner_through_a_side_chat() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_side_chats_own_approval_marks_its_parent() -> Result<()> {
+    let recorded: serde_json::Value = serde_json::from_slice(SNAPSHOT)?;
+    let threads = &recorded["snapshot"]["threads"];
+    let owner = threads[10].clone();
+    let mut side_chat = threads[0].clone();
+    side_chat["lineage"]["parentThreadId"] = owner["id"].clone();
+    side_chat["lineage"]["sideChat"] = true.into();
+    let recording = serde_json::json!({"snapshotSequence": 82, "threads": [owner, side_chat]});
+    let (shell, _) = read_recording(recording.to_string().as_bytes())?;
+    let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+    assert_eq!(View::derive(&shell.threads, None, now).0.needs, 2);
+    Ok(())
+}
+
+#[test]
+fn pooled_codex_weekly_weighs_plans_and_ignores_accounts_without_a_weekly_window() -> Result<()> {
+    let mut recorded: serde_json::Value = serde_json::from_slice(SNAPSHOT)?;
+    let config = &mut recorded["serverConfig"];
+    // Native login (Pro 200, its hub duplicate reports 49% used) and a Plus
+    // account at 25%: T3 Code weighs them 20:1.
+    config["providers"][0]["auth"]["label"] = "ChatGPT Pro 200 Subscription".into();
+    let accounts = config["usageLimitSources"][0]["accounts"]
+        .as_array_mut()
+        .unwrap();
+    accounts[1]["plan"] = "ChatGPT Plus Subscription".into();
+    // A Free account reports a monthly window only, from long ago. It
+    // contributes nothing weekly, so it cannot make the weekly tile stale.
+    accounts.push(serde_json::json!({
+        "id": "codex-hub-free", "driver": "codex", "email": "free@example.invalid",
+        "plan": "ChatGPT Free",
+        "usageLimits": {"checkedAt": "2026-12-03T10:00:00.000Z", "windows": [
+            {"id": "monthly", "kind": "monthly", "label": "Monthly", "usedPercent": 90,
+             "resetsAt": "2026-12-20T12:00:00.000Z"}
+        ]}
+    }));
+    let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+    let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+    let weekly = View::derive(&shell.threads, server.as_ref(), now)
+        .0
+        .codex_weekly
+        .unwrap();
+    // (49 × 20 + 25 × 1) / 21 = 47.9% used.
+    assert_eq!(weekly.left, 52);
+    assert!(!weekly.stale);
+    Ok(())
+}
+
 fn scratch_file(name: &str) -> Result<PathBuf> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     fs::create_dir_all(&directory)?;

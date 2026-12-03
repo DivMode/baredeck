@@ -454,6 +454,7 @@ pub struct ProviderStatus {
 pub struct AccountIdentity {
     pub email: Option<String>,
     pub workspace_id: Option<String>,
+    pub label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -467,6 +468,7 @@ pub struct LimitSource {
 pub struct SourceAccount {
     pub id: String,
     pub driver: String,
+    pub plan: Option<String>,
     #[serde(flatten)]
     pub identity: AccountIdentity,
     pub usage_limits: Limits,

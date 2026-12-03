@@ -325,6 +325,17 @@ fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Attentio
         let Some(class) = request_class(&request.kind) else {
             continue;
         };
+        // T3 Code (MIT), threadShell.ts, sideChatRequest: a side chat asks its
+        // user directly, so its own approvals and questions mark its parent.
+        if child.lineage.side_chat {
+            if let Some(parent) = child.lineage.parent_thread_id.as_deref() {
+                let slot = lifted.entry(parent).or_insert(class);
+                if class == Attention::Approval {
+                    *slot = class;
+                }
+            }
+            continue;
+        }
         // T3 Code (MIT), packages/shared/src/agentAwareness.ts. The coordinator
         // answers ordinary delegated questions; provider-native agents ask on the parent.
         if child.activity_run_status.flatten().is_none()
@@ -394,6 +405,7 @@ struct Account<'a> {
     key: String,
     name: &'a str,
     identity: &'a AccountIdentity,
+    plan: Option<&'a str>,
     limits: Option<&'a Limits>,
     available: bool,
 }
@@ -425,6 +437,17 @@ impl Account<'_> {
     }
 }
 
+// T3 Code (MIT), packages/shared/src/usageLimits.ts, CODEX_PLAN_CAPACITY.
+// Claude's published plan multipliers describe the session allowance only.
+fn weekly_capacity(driver: &str, plan: &str) -> Option<f64> {
+    match (driver, plan) {
+        ("codex", "ChatGPT Plus Subscription") => Some(1.0),
+        ("codex", "ChatGPT Pro 100 Subscription") => Some(5.0),
+        ("codex", "ChatGPT Pro 200 Subscription") => Some(20.0),
+        _ => None,
+    }
+}
+
 // Turnkey (MIT), src/core/usage/{limits,limitsView}.ts. Pool the local
 // environment's native and hub accounts without counting one login twice.
 fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Option<Stamp>)> {
@@ -440,6 +463,7 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
                 .or(p.auth.email.as_deref())
                 .unwrap_or(&p.instance_id),
             identity: &p.auth,
+            plan: p.auth.label.as_deref(),
             limits: p.usage_limits.as_ref(),
             available: p.installed && p.availability.as_deref() != Some("unavailable"),
         });
@@ -466,6 +490,7 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
                         .unwrap_or(&account.id)
                         .trim_end_matches(".json"),
                     identity: &account.identity,
+                    plan: account.plan.as_deref(),
                     limits: Some(&account.usage_limits),
                     available: true,
                 })
@@ -571,33 +596,49 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
     })?;
     let members: Vec<_> = reports
         .iter()
-        .filter_map(|(_, limits)| {
-            limits
+        .filter_map(|(account, limits)| {
+            let window = limits
                 .windows
                 .iter()
-                .find(|window| window.model_ids.is_none() && same_pool(window, weekly))
+                .find(|window| window.model_ids.is_none() && same_pool(window, weekly))?;
+            Some((*account, *limits, window))
         })
         .collect();
-    let count = members.len() as f64;
+    // T3 Code (MIT), packages/shared/src/usageLimits.ts, collectLimitPools:
+    // weight each member by its plan's capacity when every plan is known,
+    // otherwise count each member once.
+    let capacities: Option<Vec<f64>> = members
+        .iter()
+        .map(|(account, _, _)| weekly_capacity(driver, account.plan?))
+        .collect();
+    let weights = capacities.unwrap_or_else(|| vec![1.0; members.len()]);
+    let total: f64 = weights.iter().sum();
     let left = (100.0
         - members
             .iter()
-            .map(|window| window.used_percent)
+            .zip(&weights)
+            .map(|((_, _, window), weight)| window.used_percent * weight)
             .sum::<f64>()
-            / count)
+            / total)
         .round()
         .clamp(0.0, 100.0) as u8;
     let resets: Vec<_> = members
         .iter()
-        .filter_map(|window| {
+        .zip(&weights)
+        .filter_map(|((_, _, window), weight)| {
             let (stamp, date) = window.reset()?;
-            Some(((window.used_percent / count).round() < 1.0, stamp, date))
+            Some((
+                (window.used_percent * weight / total).round() < 1.0,
+                stamp,
+                date,
+            ))
         })
         .collect();
     let max_age = Duration::from_secs(15 * 60);
-    let status_expiry = reports
+    // Only the reports that supplied the weekly window decide its freshness.
+    let status_expiry = members
         .iter()
-        .map(|(_, limits)| Stamp::from_iso(&limits.checked_at))
+        .map(|(_, limits, _)| Stamp::from_iso(&limits.checked_at))
         .min()
         .flatten()
         .map(|checked| checked.after(max_age));
