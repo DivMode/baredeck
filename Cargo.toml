@@ -1,0 +1,19 @@
+[package]
+name = "baredeck"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+elgato-streamdeck = "0.14"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+toml = "1"
+ureq = { version = "3", default-features = false }

@@ -1,0 +1,24 @@
+origin = "http://127.0.0.1:3773"
+token_file = "/path/to/t3-token"
+brightness = 60
+
+# Five keys per row, left to right.
+keys = [
+  { type = "count", state = "working" },
+  { type = "count", state = "needs" },
+  { type = "count", state = "plan" },
+  { type = "unseen" },
+  { type = "count", state = "failed" },
+
+  { type = "overview" },
+  { type = "most-urgent" },
+  { type = "empty" },
+  { type = "empty" },
+  { type = "empty" },
+
+  { type = "empty" },
+  { type = "empty" },
+  { type = "weekly-limit", provider = "codex" },
+  { type = "weekly-limit", provider = "claudeAgent" },
+  { type = "empty" },
+]

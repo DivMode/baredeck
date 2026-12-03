@@ -1,0 +1,166 @@
+mod config;
+mod device;
+mod render;
+mod state;
+mod t3;
+
+use std::{
+    fs,
+    future::pending,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use tokio::time::{self, Instant};
+
+use config::Config;
+use render::Renderer;
+use serde::Deserialize;
+use state::{Controller, Face, View};
+use t3::protocol::{ServerConfig, Shell, Snapshot, Stamp};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Mode,
+}
+
+#[derive(Subcommand)]
+enum Mode {
+    /// Show live T3 Code state on a Stream Deck MK.2.
+    Run {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Render a recorded shell snapshot to PNGs.
+    Preview {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        snapshot: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Mode::Run { config } => run(Config::load(&config)?).await,
+        Mode::Preview {
+            config,
+            snapshot,
+            out,
+        } => preview(&Config::load(&config)?, &snapshot, &out),
+    }
+}
+
+async fn run(config: Config) -> Result<()> {
+    let keys = config.keys;
+    let targets = device::ButtonTargets::default();
+    let (deck, mut buttons) = device::connect(config.brightness, targets.clone())?;
+    let mut controller = Controller::new(deck, keys, targets)?;
+    controller.update(None, Instant::now())?;
+    let mut updates = t3::watch(config)?;
+    loop {
+        tokio::select! {
+            result = updates.changed() => {
+                result.context("T3 Code socket reader stopped")?;
+                let shown = updates.borrow_and_update().clone();
+                controller.update(shown.as_ref(), Instant::now())?;
+            }
+            button = buttons.recv() => {
+                let target = button.context("MK.2 button reader stopped")??;
+                open_thread(&target.environment_id, &target.thread_id);
+            }
+            () = blink_wait(controller.blink_deadline()) => controller.tick(Instant::now())?,
+        }
+    }
+}
+
+async fn blink_wait(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => pending().await,
+    }
+}
+
+fn open_thread(environment: &str, thread: &str) {
+    // Turnkey (MIT), src/core/commands.ts. The desktop handles this link.
+    let url = format!(
+        "t3code://threads/{}/{}",
+        t3::url_component(environment),
+        t3::url_component(thread)
+    );
+    tokio::task::spawn_blocking(move || {
+        let result = Command::new("/usr/bin/open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !result.is_ok_and(|status| status.success()) {
+            eprintln!("Could not open the T3 Code thread in the desktop app.");
+        }
+    });
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Recording {
+    WithConfig {
+        snapshot: Snapshot,
+        #[serde(rename = "serverConfig")]
+        server_config: ServerConfig,
+    },
+    Bare(Snapshot),
+}
+
+fn read_recording(bytes: &[u8]) -> Result<(Shell, Option<ServerConfig>)> {
+    let (snapshot, config) =
+        match serde_json::from_slice(bytes).context("parse recorded T3 Code snapshot")? {
+            Recording::Bare(snapshot) => (snapshot, None),
+            Recording::WithConfig {
+                snapshot,
+                server_config,
+            } => (snapshot, Some(server_config)),
+        };
+    let mut shell = Shell::default();
+    shell.replace(snapshot)?;
+    Ok((shell, config))
+}
+
+fn preview(config: &Config, snapshot: &Path, out: &Path) -> Result<()> {
+    let (shell, server) =
+        read_recording(&fs::read(snapshot).context("read recorded T3 Code snapshot")?)?;
+    let recorded_at = shell
+        .threads
+        .values()
+        .map(|thread| thread.updated_at)
+        .chain(server.as_ref().and_then(ServerConfig::latest_usage_check))
+        .max()
+        .unwrap_or_else(Stamp::now);
+    let (view, _) = View::derive(&shell.threads, server.as_ref(), recorded_at);
+    let renderer = Renderer::new()?;
+    fs::create_dir_all(out).context("create preview directory")?;
+    for (index, key) in config.keys.iter().enumerate() {
+        let number = index + 1;
+        let face = Face::for_key(*key, Some(&view));
+        renderer.png(&face, false, &out.join(format!("key-{number:02}.png")))?;
+        let alternate = out.join(format!("key-{number:02}-blink.png"));
+        if face.blinks() {
+            renderer.png(&face, true, &alternate)?;
+        } else if let Err(error) = fs::remove_file(alternate)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).context("remove stale preview frame");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

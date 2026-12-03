@@ -22,10 +22,17 @@ window closed used:
 
 Most of that memory is a web engine (about 470 MB): OpenDeck draws every key on
 an HTML canvas in a hidden web page, and each plugin runs in its own Node.js
-process. Elgato's own app has the same shape. baredeck aims for tens of
-megabytes and near-zero idle CPU, small enough for an 8 GB machine to not
-notice it. That target is a goal until it is measured; this README will carry
-the measurements.
+process. Elgato's own app has the same shape.
+
+baredeck on the same Mac, the same deck and the same live T3 Code server, with
+the equivalent monitoring keys (CPU time over 60 seconds, memory as the
+`footprint` tool reports it):
+
+| | Idle | Keys blinking for a waiting thread |
+|---|---|---|
+| CPU | 0.00 s in 60 s | 0.15% of one core |
+| Memory | 19 MB | 19 MB |
+| Processes | 1 | 1 |
 
 ## Design
 
@@ -45,6 +52,23 @@ See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
 
 "Stream Deck" and "Elgato" are trademarks of Corsair; baredeck is an
 independent project that works with their hardware.
+
+## Running it
+
+Copy [the example config](examples/t3-deck.toml), set `token_file` to a plain-text
+T3 Code bearer token with `orchestration:read` stored outside the checkout, then run
+`cargo run --release -- run --config path/to/deck.toml`.
+Relative token paths are resolved beside the config. Use `[::1]` for IPv6.
+Create the token file with mode `0600`.
+Quit any other application
+using the Stream Deck before running. The Unseen and Most urgent keys open
+threads in T3 Code desktop.
+
+To render the example without a device or a network connection, run
+`cargo run --release -- preview --config examples/t3-deck.toml --snapshot tests/fixtures/snapshot.json --out target/preview`.
+Preview takes a raw T3 Code shell snapshot or a recording with `snapshot` and
+`serverConfig` objects, as in the fixture. Include `serverConfig` to preview
+weekly usage.
 
 ## License
 
