@@ -82,9 +82,8 @@ impl View {
             if thread.archived_at.is_some() || thread.deleted_at.is_some() || subagent(thread) {
                 continue;
             }
-            let lift = lifted.get(thread.id.as_str());
-            let status_waiting = lift.is_some_and(|lift| lift.status_waiting);
-            let child_request = lift.and_then(|lift| lift.attention);
+            let child_request = lifted.get(thread.id.as_str()).copied();
+            let status_waiting = child_request.is_some();
             let runtime = runtime_status(thread);
             let settled = thread.settled_override.as_deref() == Some("settled");
             let status_snoozed =
@@ -149,7 +148,7 @@ impl View {
             // (Orchestrator.ts settles the owner without stopping its subagents).
             // Keep any live delegated approval or user-only question actionable
             // on that owning thread, as Needs already counts it.
-            if (settled && lift.is_none()) || activity_snoozed {
+            if (settled && child_request.is_none()) || activity_snoozed {
                 continue;
             }
             // Turnkey (MIT), src/core/t3/shell.ts, slots.ts and board.ts.
@@ -315,14 +314,10 @@ fn own_request(thread: &Thread, runtime: Option<Status>) -> Option<Attention> {
     }
 }
 
-#[derive(Default)]
-struct Lifted {
-    status_waiting: bool,
-    attention: Option<Attention>,
-}
-
-fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Lifted> {
-    let mut lifted = HashMap::<_, Lifted>::new();
+/// What each thread shows for live requests of the subagents it owns. Every
+/// thread a request reaches waits on the user, as in T3 Code's sidebar.
+fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Attention> {
+    let mut lifted = HashMap::<_, Attention>::new();
     for child in threads.values() {
         let Some(request) = &child.pending_runtime_request else {
             continue;
@@ -341,7 +336,6 @@ fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Lifted> 
         }
         let mut seen = HashSet::from([child.id.as_str()]);
         let mut ancestor = child.lineage.parent_thread_id.as_deref();
-        let mut status_waiting = true;
         while let Some(id) = ancestor.filter(|id| seen.insert(id)) {
             let parent = threads.get(id);
             if class == Attention::Question
@@ -352,10 +346,9 @@ fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Lifted> 
                 ancestor = parent.and_then(|parent| parent.lineage.parent_thread_id.as_deref());
                 continue;
             }
-            let slot = lifted.entry(id).or_default();
-            slot.status_waiting |= status_waiting;
-            if slot.attention.is_none() || class == Attention::Approval {
-                slot.attention = Some(class);
+            let slot = lifted.entry(id).or_insert(class);
+            if class == Attention::Approval {
+                *slot = class;
             }
             // T3 Code (MIT), packages/client-runtime/src/state/threadShell.ts,
             // pendingSubagentRequestsByThread: an approval climbs through nested
@@ -366,7 +359,6 @@ fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Lifted> 
             {
                 break;
             }
-            status_waiting &= parent.is_some_and(subagent);
             ancestor = parent.and_then(|parent| parent.lineage.parent_thread_id.as_deref());
         }
     }

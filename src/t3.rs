@@ -170,9 +170,13 @@ fn connect(agent: &ureq::Agent, origin: &str, token_file: &Path) -> Result<Socke
         stream,
         read_deadline: Instant::now() + IO_TIMEOUT,
     };
+    // The peer is the loopback T3 Code server this token authenticates. Its
+    // initial shell snapshot carries every retained settled thread
+    // (apps/server/src/orchestration-v2/ShellStream.ts) and has no fixed bound,
+    // so a cap would strand the deck offline, retrying the same snapshot.
     let options = WebSocketConfig::default()
-        .max_message_size(Some(16 * 1024 * 1024))
-        .max_frame_size(Some(16 * 1024 * 1024));
+        .max_message_size(None)
+        .max_frame_size(None);
     // The socket has one dedicated reader thread. The synchronous Tungstenite
     // API, re-exported by tokio-tungstenite, avoids a separate stream/sink crate.
     let (socket, _) = ws::client::client_with_config(url, stream, Some(options))

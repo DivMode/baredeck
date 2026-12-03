@@ -215,6 +215,32 @@ fn a_subagent_approval_stays_on_its_owner_even_when_settled() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_subagent_approval_reaches_the_owner_through_a_side_chat() -> Result<()> {
+    let recorded: serde_json::Value = serde_json::from_slice(SNAPSHOT)?;
+    let threads = &recorded["snapshot"]["threads"];
+    let owner = threads[10].clone();
+    let mut side_chat = threads[5].clone();
+    side_chat["lineage"]["parentThreadId"] = owner["id"].clone();
+    side_chat["lineage"]["sideChat"] = true.into();
+    let mut child = threads[9].clone();
+    child["lineage"]["parentThreadId"] = side_chat["id"].clone();
+    let recording = serde_json::json!({
+        "snapshotSequence": 82, "threads": [owner, side_chat, child]
+    });
+    let (shell, _) = read_recording(recording.to_string().as_bytes())?;
+    let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+
+    // T3 Code flags both the side chat and the thread that owns it.
+    let (view, _) = View::derive(&shell.threads, None, now);
+    assert_eq!(view.needs, 2);
+    assert_eq!(
+        view.most_urgent.as_ref().unwrap().state,
+        Attention::Approval
+    );
+    Ok(())
+}
+
 fn scratch_file(name: &str) -> Result<PathBuf> {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     fs::create_dir_all(&directory)?;
