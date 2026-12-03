@@ -1,6 +1,7 @@
 mod config;
 mod device;
 mod render;
+mod service;
 mod state;
 mod t3;
 
@@ -44,6 +45,9 @@ enum Mode {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Run baredeck at login as a launchd agent.
+    #[command(subcommand)]
+    Service(service::Service),
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -55,6 +59,7 @@ async fn main() -> Result<()> {
             snapshot,
             out,
         } => preview(&Config::load(&config)?, &snapshot, &out),
+        Mode::Service(service) => service::handle(service),
     }
 }
 
