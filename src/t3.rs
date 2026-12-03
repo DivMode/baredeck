@@ -28,6 +28,12 @@ const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 // Match T3 Code's socketHeartbeat.ts and allow three missed server heartbeats.
 const SERVER_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = SERVER_HEARTBEAT_INTERVAL.saturating_mul(3);
+// T3 Code rescans usage limits only when a client asks. Its own client asks at
+// most every five minutes while limits are shown (refreshUsageLimits in
+// packages/client-runtime/src/state/usage.ts), and so did Turnkey
+// (src/core/usage/refresh.ts). Without it the reports age past the 15-minute
+// freshness limit and the weekly-limit keys go stale.
+const LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 type Socket = WebSocket<DeadlineStream>;
 
@@ -246,6 +252,9 @@ fn subscribe(
     let started = Instant::now();
     let mut idle_by = started + IDLE_TIMEOUT;
     let sync_by = started + SYNC_TIMEOUT;
+    // The first refresh goes out as soon as both snapshots have arrived.
+    let mut refresh_by = show_limits.then_some(started);
+    let mut refreshes: u64 = 0;
     while !sender.is_closed() {
         let now = Instant::now();
         let stamp = Stamp::now();
@@ -258,6 +267,24 @@ fn subscribe(
             now < idle_by,
             "T3 Code sent no WebSocket frames for 60 seconds"
         );
+        if synced && refresh_by.is_some_and(|at| at <= now) {
+            refreshes += 1;
+            // limitsOnly skips health checks and model discovery; the config
+            // stream above carries the rescanned limits, so the reply is unused.
+            send(
+                socket,
+                request(
+                    &format!("limits-{refreshes}"),
+                    "server.refreshProviders",
+                    json!({
+                        "limitsOnly": true,
+                        "omitProviders": true,
+                        "workspaceSnapshotsOnDemand": true
+                    }),
+                ),
+            )?;
+            refresh_by = Some(now + LIMITS_REFRESH_INTERVAL);
+        }
         if synced && (dirty || wake.is_some_and(|wake| wake <= stamp)) {
             let (view, next_wake) = View::derive(&shell.threads, config.as_ref(), stamp);
             wake = next_wake;
@@ -278,6 +305,9 @@ fn subscribe(
         };
         if let Some(wake) = wake {
             deadline = deadline.min(now + stamp.until(wake));
+        }
+        if let Some(refresh) = refresh_by.filter(|_| synced) {
+            deadline = deadline.min(refresh);
         }
         socket.get_mut().read_deadline = deadline;
         let message = match socket.read() {
