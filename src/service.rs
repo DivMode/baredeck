@@ -6,7 +6,9 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -33,20 +35,20 @@ pub fn handle(service: Service) -> Result<()> {
     let domain = format!("gui/{}", user_id()?);
     match service {
         Service::Install { config } => {
-            let config = fs::canonicalize(&config)
+            // Absolute, not canonical: a relative token_file resolves beside
+            // the config path as given, which may be a symlink.
+            let config = std::path::absolute(&config)
                 .with_context(|| format!("find the config at {}", config.display()))?;
             // A config that does not load would only show up as restarts.
             Config::load(&config)?;
-            let program = env::current_exe()
-                .and_then(fs::canonicalize)
-                .context("find the baredeck executable")?;
+            let program = env::current_exe().context("find the baredeck executable")?;
             let log = home.join("Library/Logs/baredeck.log");
             fs::create_dir_all(plist.parent().context("LaunchAgents path")?)
                 .context("create ~/Library/LaunchAgents")?;
             fs::write(&plist, agent_plist(&program, &config, &log))
                 .with_context(|| format!("write {}", plist.display()))?;
             // Replace a running copy so it picks up the new config or binary.
-            let _ = launchctl(&["bootout", &format!("{domain}/{LABEL}")]);
+            stop(&domain)?;
             launchctl(&["bootstrap", &domain, path_str(&plist)?])?;
             println!("baredeck runs now and at every login.");
             println!("  agent: {}", plist.display());
@@ -55,7 +57,8 @@ pub fn handle(service: Service) -> Result<()> {
             Ok(())
         }
         Service::Uninstall => {
-            let _ = launchctl(&["bootout", &format!("{domain}/{LABEL}")]);
+            // Keep the plist while the job still runs, so uninstall can be retried.
+            stop(&domain)?;
             match fs::remove_file(&plist) {
                 Ok(()) => println!("baredeck is stopped and no longer starts at login."),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -130,6 +133,33 @@ fn user_id() -> Result<String> {
         .context("read user id")?
         .trim()
         .to_owned())
+}
+
+/// Boots the agent out and waits until launchd no longer lists it: a
+/// bootstrap issued while the old job is still exiting fails with
+/// "Bootstrap failed: 5: Input/output error".
+fn stop(domain: &str) -> Result<()> {
+    let target = format!("{domain}/{LABEL}");
+    let loaded = || {
+        Command::new("/bin/launchctl")
+            .args(["print", &target])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    if !loaded() {
+        return Ok(());
+    }
+    // Its own error is not decisive; whether launchd still lists the job is.
+    let _ = launchctl(&["bootout", &target]);
+    for _ in 0..50 {
+        if !loaded() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    bail!("baredeck is still running after launchctl bootout {target}; try again")
 }
 
 fn launchctl(args: &[&str]) -> Result<()> {
