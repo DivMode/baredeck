@@ -1,0 +1,316 @@
+use std::path::Path;
+
+use anyhow::{Result, anyhow};
+use elgato_streamdeck::{images::convert_image, info::Kind};
+use fontdue::{Font, FontSettings};
+use image::{DynamicImage, ImageBuffer};
+use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
+
+use crate::{
+    config::{Count, Provider},
+    state::{Attention, Face},
+};
+
+const SIZE: u32 = 72;
+type Rgb = [u8; 3];
+const BLACK: Rgb = [0, 0, 0];
+const TEXT: Rgb = [246, 248, 252];
+const MUTED: Rgb = [155, 171, 193];
+const BLUE: Rgb = [130, 178, 255];
+const AMBER: Rgb = [255, 194, 96];
+const VIOLET: Rgb = [211, 173, 255];
+const MINT: Rgb = [126, 228, 202];
+const RED: Rgb = [255, 129, 137];
+
+pub struct Renderer {
+    font: Font,
+}
+
+impl Renderer {
+    pub fn new() -> Result<Self> {
+        let font = Font::from_bytes(
+            include_bytes!("../assets/Inter-Bold.ttf") as &[u8],
+            FontSettings::default(),
+        )
+        .map_err(|error| anyhow!("load embedded Inter: {error}"))?;
+        Ok(Self { font })
+    }
+
+    pub fn jpeg(&self, face: &Face, alternate: bool) -> Result<Vec<u8>> {
+        let rgba = ImageBuffer::from_raw(SIZE, SIZE, self.draw(face, alternate).take())
+            .ok_or_else(|| anyhow!("invalid tile dimensions"))?;
+        Ok(convert_image(Kind::Mk2, DynamicImage::ImageRgba8(rgba))?)
+    }
+
+    pub fn png(&self, face: &Face, alternate: bool, path: &Path) -> Result<()> {
+        image::save_buffer(
+            path,
+            self.draw(face, alternate).data(),
+            SIZE,
+            SIZE,
+            image::ColorType::Rgba8,
+        )?;
+        Ok(())
+    }
+
+    fn draw(&self, face: &Face, alternate: bool) -> Pixmap {
+        let mut tile = Pixmap::new(SIZE, SIZE).expect("fixed tile dimensions");
+        match face {
+            Face::Empty => tile.fill(color(BLACK)),
+            Face::Offline => {
+                self.panel(&mut tile, RED, false);
+                self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
+                self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
+            }
+            Face::Count(state, count) => {
+                let (label, accent) = match state {
+                    Count::Working => ("WORKING", BLUE),
+                    Count::Needs => ("NEEDS", AMBER),
+                    Count::Plan => ("PLAN", VIOLET),
+                    Count::Failed => ("FAILED", RED),
+                };
+                let flash = alternate && face.blinks();
+                self.panel(&mut tile, accent, flash);
+                self.text(
+                    &mut tile,
+                    &count.to_string(),
+                    42.0,
+                    (36, 44),
+                    61.0,
+                    if flash { AMBER } else { TEXT },
+                );
+                self.text(&mut tile, label, 11.0, (36, 61), 64.0, accent);
+            }
+            Face::Unseen(count, title) => {
+                self.panel(&mut tile, MINT, false);
+                self.text(&mut tile, "UNSEEN", 9.0, (36, 14), 64.0, MINT);
+                let baseline = if title.is_some() { 39 } else { 54 };
+                self.text(
+                    &mut tile,
+                    &count.to_string(),
+                    if title.is_some() { 30.0 } else { 40.0 },
+                    (36, baseline),
+                    62.0,
+                    TEXT,
+                );
+                if let Some(title) = title {
+                    self.title(&mut tile, title, 53);
+                }
+            }
+            Face::Urgent(target) => {
+                let (label, accent) = match target.as_ref().map(|(_, state, _)| state) {
+                    Some(Attention::Approval) => ("APPROVAL", AMBER),
+                    Some(Attention::Question) => ("QUESTION", AMBER),
+                    Some(Attention::Failed) => ("FAILED", RED),
+                    Some(Attention::Done) => ("DONE", MINT),
+                    None => ("URGENT", MUTED),
+                };
+                self.panel(&mut tile, accent, alternate && face.blinks());
+                self.text(&mut tile, label, 10.0, (36, 20), 64.0, accent);
+                if let Some((title, _, _)) = target {
+                    self.title(&mut tile, title, 42);
+                } else {
+                    self.text(&mut tile, "All quiet", 12.0, (36, 48), 64.0, TEXT);
+                }
+            }
+            Face::Overview {
+                working,
+                needs,
+                done,
+                failed,
+            } => {
+                tile.fill(color([10, 14, 22]));
+                for (index, (label, count, accent)) in [
+                    ("WORK", working, BLUE),
+                    ("NEED", needs, AMBER),
+                    ("NEW", done, MINT),
+                    ("FAIL", failed, RED),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = 2 + (index % 2) as i32 * 36;
+                    let y = 2 + (index / 2) as i32 * 36;
+                    let flash = alternate && index == 1 && *needs > 0;
+                    rectangle(
+                        &mut tile,
+                        x as f32,
+                        y as f32,
+                        32.0,
+                        32.0,
+                        tint(accent, if flash { 0.35 } else { 0.12 }),
+                    );
+                    self.text(
+                        &mut tile,
+                        &count.to_string(),
+                        20.0,
+                        (x + 16, y + 19),
+                        29.0,
+                        if flash { AMBER } else { TEXT },
+                    );
+                    self.text(&mut tile, label, 8.0, (x + 16, y + 29), 30.0, accent);
+                }
+            }
+            Face::Weekly(provider, weekly) => {
+                let label = match provider {
+                    Provider::Codex => "CODEX",
+                    Provider::ClaudeAgent => "CLAUDE",
+                };
+                let accent = match weekly
+                    .as_ref()
+                    .filter(|weekly| !weekly.stale)
+                    .map(|weekly| weekly.left)
+                {
+                    Some(0..=15) => RED,
+                    Some(16..=35) => AMBER,
+                    Some(_) => MINT,
+                    None => MUTED,
+                };
+                self.panel(&mut tile, accent, false);
+                self.text(&mut tile, label, 10.0, (36, 15), 64.0, accent);
+                if let Some(weekly) = weekly {
+                    self.text(
+                        &mut tile,
+                        &format!("{}%", weekly.left),
+                        27.0,
+                        (36, 39),
+                        64.0,
+                        TEXT,
+                    );
+                    let label = if weekly.stale {
+                        "WEEKLY STALE"
+                    } else {
+                        "WEEKLY LEFT"
+                    };
+                    self.text(&mut tile, label, 8.0, (36, 50), 64.0, accent);
+                    if let Some(date) = &weekly.reset_date {
+                        self.text(&mut tile, &format!("↻ {date}"), 10.0, (36, 64), 64.0, TEXT);
+                    }
+                } else {
+                    self.text(&mut tile, "No data", 12.0, (36, 43), 64.0, TEXT);
+                    self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
+                }
+            }
+        }
+        tile
+    }
+
+    fn panel(&self, tile: &mut Pixmap, accent: Rgb, flash: bool) {
+        tile.fill(color([8, 12, 19]));
+        rectangle(
+            tile,
+            2.0,
+            2.0,
+            68.0,
+            68.0,
+            tint(accent, if flash { 0.29 } else { 0.10 }),
+        );
+        rectangle(tile, 2.0, 2.0, 68.0, if flash { 3.0 } else { 2.0 }, accent);
+    }
+
+    fn width(&self, text: &str, size: f32) -> f32 {
+        text.chars()
+            .map(|ch| self.font.metrics(ch, size).advance_width)
+            .sum()
+    }
+
+    fn text(
+        &self,
+        tile: &mut Pixmap,
+        text: &str,
+        size: f32,
+        position: (i32, i32),
+        max_width: f32,
+        rgb: Rgb,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let size = size * (max_width / self.width(text, size)).min(1.0);
+        let (x, baseline) = position;
+        let mut pen = x as f32 - self.width(text, size) / 2.0;
+        for ch in text.chars() {
+            let (glyph, mask) = self.font.rasterize(ch, size);
+            let left = pen.round() as i32 + glyph.xmin;
+            let top = baseline - glyph.ymin - glyph.height as i32;
+            for (row, bits) in mask.chunks(glyph.width.max(1)).enumerate() {
+                for (column, &alpha) in bits.iter().enumerate() {
+                    let (x, y) = (left + column as i32, top + row as i32);
+                    if alpha == 0
+                        || !(0..SIZE as i32).contains(&x)
+                        || !(0..SIZE as i32).contains(&y)
+                    {
+                        continue;
+                    }
+                    let pixel = &mut tile.pixels_mut()[y as usize * SIZE as usize + x as usize];
+                    let mix = |ink: u8, background: u8| {
+                        let alpha = u16::from(alpha);
+                        ((u16::from(ink) * alpha + u16::from(background) * (255 - alpha) + 127)
+                            / 255) as u8
+                    };
+                    *pixel = ColorU8::from_rgba(
+                        mix(rgb[0], pixel.red()),
+                        mix(rgb[1], pixel.green()),
+                        mix(rgb[2], pixel.blue()),
+                        255,
+                    )
+                    .premultiply();
+                }
+            }
+            pen += glyph.advance_width;
+        }
+    }
+
+    fn title(&self, tile: &mut Pixmap, title: &str, baseline: i32) {
+        const FONT: f32 = 10.0;
+        const WIDTH: f32 = 62.0;
+        let normalized = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut rest = normalized.as_str();
+        for row in 0..2 {
+            let mut end = rest.len();
+            let mut width = 0.0;
+            for (index, ch) in rest.char_indices() {
+                width += self.font.metrics(ch, FONT).advance_width;
+                if width > WIDTH {
+                    end = index;
+                    break;
+                }
+            }
+            let mut line = String::from(&rest[..end]);
+            if end < rest.len() {
+                if row == 0 {
+                    if let Some(space) = line.rfind(' ') {
+                        end = space;
+                        line.truncate(space);
+                    }
+                } else {
+                    while self.width(&line, FONT) + self.width("…", FONT) > WIDTH {
+                        line.pop();
+                    }
+                    line.push('…');
+                }
+            }
+            self.text(tile, &line, FONT, (36, baseline + row * 12), WIDTH, TEXT);
+            rest = rest[end..].trim_start();
+        }
+    }
+}
+
+fn color([r, g, b]: Rgb) -> Color {
+    Color::from_rgba8(r, g, b, 255)
+}
+
+fn tint(rgb: Rgb, strength: f32) -> Rgb {
+    rgb.map(|component| (f32::from(component) * strength).round() as u8)
+}
+
+fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
+    let mut paint = Paint::default();
+    paint.set_color(color(rgb));
+    tile.fill_rect(
+        Rect::from_xywh(x, y, w, h).expect("fixed rectangle"),
+        &paint,
+        Transform::identity(),
+        None,
+    );
+}
