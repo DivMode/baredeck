@@ -41,10 +41,12 @@ document the deck in its comments, like infrastructure as code.
    `BareDeck.app`, whose `Contents/MacOS/baredeck` is the same program;
    opening the app passes no arguments, so it opens the window.
 3. **Keys drawn by the daemon's renderer.** Each face is drawn by
-   `render::Renderer` and returned as PNG bytes with every pixel enlarged to a
-   3×3 block (`Renderer::png_bytes`). GPUI samples images with linear
-   filtering, so the enlargement is done first: a 216-pixel image shown at 108
-   points is one image pixel per screen pixel on a Retina display. A key is
+   `render::Renderer` at three times the deck's resolution and returned as PNG
+   bytes (`Renderer::png_bytes`): the same shapes and text, laid out in the
+   deck's 72-unit space, drawn on a 216-pixel canvas. Shown at 108 points that
+   is one image pixel per screen pixel on a Retina display, so text and icon
+   edges are sharp; the window does not show the deck's exact pixel grid
+   (#22). The deck and `preview` still draw at 72 pixels. A key is
    drawn again only when its `Face` changes, and the old image is released.
    Blinking faces are shown in their first frame.
 4. **Live faces through the daemon's own connection.** The window calls

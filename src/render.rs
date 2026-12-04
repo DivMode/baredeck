@@ -39,7 +39,7 @@ impl Renderer {
     }
 
     pub fn jpeg(&self, face: &Face, alternate: bool) -> Result<Vec<u8>> {
-        let rgba = ImageBuffer::from_raw(SIZE, SIZE, self.draw(face, alternate).take())
+        let rgba = ImageBuffer::from_raw(SIZE, SIZE, self.draw(face, alternate, 1).take())
             .ok_or_else(|| anyhow!("invalid tile dimensions"))?;
         Ok(convert_image(Kind::Mk2, DynamicImage::ImageRgba8(rgba))?)
     }
@@ -47,7 +47,7 @@ impl Renderer {
     pub fn png(&self, face: &Face, alternate: bool, path: &Path) -> Result<()> {
         image::save_buffer(
             path,
-            self.draw(face, alternate).data(),
+            self.draw(face, alternate, 1).data(),
             SIZE,
             SIZE,
             image::ColorType::Rgba8,
@@ -55,20 +55,16 @@ impl Renderer {
         Ok(())
     }
 
-    /// The key image as PNG bytes, each pixel enlarged to a `scale`×`scale`
-    /// block, so a screen larger than the key shows it without smoothing.
+    /// Draw the key directly at `72 * scale` pixels per side and encode it as PNG.
     pub fn png_bytes(&self, face: &Face, alternate: bool, scale: u32) -> Result<Vec<u8>> {
-        let tile = self.draw(face, alternate);
-        let side = SIZE * scale;
-        let large: ImageBuffer<image::Rgba<u8>, _> = ImageBuffer::from_fn(side, side, |x, y| {
-            let pixel = tile.pixels()[(y / scale * SIZE + x / scale) as usize].demultiply();
-            image::Rgba([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()])
-        });
+        let tile = self.draw(face, alternate, scale);
+        let side = tile.width();
+        let rgba = tile.take_demultiplied();
         let mut png = Vec::new();
         // The PNG encoder itself, not a format lookup that links every codec.
         image::ImageEncoder::write_image(
             image::codecs::png::PngEncoder::new(&mut png),
-            large.as_raw(),
+            &rgba,
             side,
             side,
             image::ExtendedColorType::Rgba8,
@@ -76,8 +72,9 @@ impl Renderer {
         Ok(png)
     }
 
-    fn draw(&self, face: &Face, alternate: bool) -> Pixmap {
-        let mut tile = Pixmap::new(SIZE, SIZE).expect("fixed tile dimensions");
+    fn draw(&self, face: &Face, alternate: bool, scale: u32) -> Pixmap {
+        let side = SIZE * scale;
+        let mut tile = Pixmap::new(side, side).expect("valid tile dimensions");
         match face {
             Face::Empty => tile.fill(color(BLACK)),
             Face::Offline => {
@@ -269,8 +266,13 @@ impl Renderer {
             return;
         }
         let size = size * (max_width / self.width(text, size)).min(1.0);
+        let scale = tile_scale(tile);
+        let size = size * scale;
         let (x, baseline) = position;
-        let mut pen = x as f32 - self.width(text, size) / 2.0;
+        let baseline = (baseline as f32 * scale) as i32;
+        let mut pen = x as f32 * scale - self.width(text, size) / 2.0;
+        let width = tile.width() as i32;
+        let height = tile.height() as i32;
         for ch in text.chars() {
             let (glyph, mask) = self.font.rasterize(ch, size);
             let left = pen.round() as i32 + glyph.xmin;
@@ -278,13 +280,10 @@ impl Renderer {
             for (row, bits) in mask.chunks(glyph.width.max(1)).enumerate() {
                 for (column, &alpha) in bits.iter().enumerate() {
                     let (x, y) = (left + column as i32, top + row as i32);
-                    if alpha == 0
-                        || !(0..SIZE as i32).contains(&x)
-                        || !(0..SIZE as i32).contains(&y)
-                    {
+                    if alpha == 0 || !(0..width).contains(&x) || !(0..height).contains(&y) {
                         continue;
                     }
-                    let pixel = &mut tile.pixels_mut()[y as usize * SIZE as usize + x as usize];
+                    let pixel = &mut tile.pixels_mut()[y as usize * width as usize + x as usize];
                     let mix = |ink: u8, background: u8| {
                         let alpha = u16::from(alpha);
                         ((u16::from(ink) * alpha + u16::from(background) * (255 - alpha) + 127)
@@ -353,13 +352,22 @@ fn tint(rgb: Rgb, strength: f32) -> Rgb {
     rgb.map(|component| (f32::from(component) * strength).round() as u8)
 }
 
+fn tile_scale(tile: &Pixmap) -> f32 {
+    tile.width() as f32 / SIZE as f32
+}
+
+fn tile_transform(tile: &Pixmap) -> Transform {
+    let scale = tile_scale(tile);
+    Transform::from_scale(scale, scale)
+}
+
 fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
     let mut paint = Paint::default();
     paint.set_color(color(rgb));
     tile.fill_rect(
         Rect::from_xywh(x, y, w, h).expect("fixed rectangle"),
         &paint,
-        Transform::identity(),
+        tile_transform(tile),
         None,
     );
 }
