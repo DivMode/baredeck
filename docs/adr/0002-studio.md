@@ -94,7 +94,7 @@ document the deck in its comments, like infrastructure as code.
     is running as, so there is no second binary to find or to be missing.
 12. **Platform code stays in two places.** launchd, `/usr/bin/id` and the
     agent plist live in `service.rs`; the `~/.t3/bin/t3` path lives in
-    Studio's `studio/setup.rs`. Both are plain functions, so Linux and Windows
+    Studio's `src/studio/setup.rs`. Both are plain functions, so Linux and Windows
     backends can be added there later.
 13. **Runtime shaders.** gpui's `runtime_shaders` feature compiles its Metal
     shaders when the app starts, so building Studio needs only the Command

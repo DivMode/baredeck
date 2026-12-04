@@ -44,8 +44,8 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 - **Integrations in Rust.** Built in, not plugins running in a JavaScript
   runtime. Support for Elgato's JavaScript plugins may come later as an
   opt-in extra that costs nothing when unused.
-- **No resident UI.** If a settings editor is ever added, it is a separate
-  native app (GPUI) that runs only while you edit.
+- **No resident UI.** Studio, the editor (GPUI), is the same program and runs
+  only while its window is open; the deck itself has no window.
 - **macOS, Linux and Windows**, each checked by CI on every change.
 
 See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
@@ -115,7 +115,7 @@ an unreachable T3 Code, or another app holding the deck.
 
 ### Start at login
 
-baredeck has no window, so nothing launches it unless you ask. Install the
+The deck has no window, so nothing launches it unless you ask. Install the
 binary somewhere stable (`cargo install --locked --path .` puts it in `~/.cargo/bin`),
 then run:
 

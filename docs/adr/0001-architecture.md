@@ -40,7 +40,9 @@ a native Rust UI framework such as GPUI.
    runs as an opt-in bridge that starts Node only when such a plugin is
    configured, so users who do not use one pay nothing.
 6. **No resident UI.** A settings editor, if ever built, is a separate GPUI app
-   that runs only while editing.
+   that runs only while editing. (Amended by ADR 0002: the editor, Studio,
+   runs only while its window is open, but ships in the same program as
+   `baredeck studio`.)
 
 ## Consequences
 
@@ -48,4 +50,5 @@ a native Rust UI framework such as GPUI.
   unproven until measured against the numbers above, on the same machine.
 - Every new kind of key is Rust code in this repository. The project gives up
   the Elgato plugin catalogue in exchange.
-- Configuration is edited as text, not in a GUI, until an editor exists.
+- Configuration is edited as text, not in a GUI, until an editor exists
+  (Studio, ADR 0002).
