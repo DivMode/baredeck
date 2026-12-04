@@ -1,4 +1,4 @@
-# baredeck
+# BareDeck
 
 Lean, native Rust software for the Elgato Stream Deck. No browser engine, no
 Node.js, no window running in the background: one small program that talks to
@@ -24,7 +24,7 @@ Most of that memory is a web engine (about 470 MB): OpenDeck draws every key on
 an HTML canvas in a hidden web page, and each plugin runs in its own Node.js
 process. Elgato's own app has the same shape.
 
-baredeck on the same Mac, the same deck and the same live T3 Code server, with
+BareDeck on the same Mac, the same deck and the same live T3 Code server, with
 the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 `footprint` tool reports it):
 
@@ -44,33 +44,33 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 - **Integrations in Rust.** Built in, not plugins running in a JavaScript
   runtime. Support for Elgato's JavaScript plugins may come later as an
   opt-in extra that costs nothing when unused.
-- **Nothing heavy in the background.** baredeck draws no UI while it drives
+- **Nothing heavy in the background.** BareDeck draws no UI while it drives
   the deck; its window (GPUI) exists only while you have it open.
 - **macOS, Linux and Windows**, each checked by CI on every change.
 
 See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
 
-"Stream Deck" and "Elgato" are trademarks of Corsair; baredeck is an
+"Stream Deck" and "Elgato" are trademarks of Corsair; BareDeck is an
 independent project that works with their hardware.
 
 ## Running it
 
 You need macOS, Linux or Windows, a 15-key Stream Deck MK.2, a Rust toolchain,
 and the T3 Code desktop app running on the same computer (it serves on
-`http://127.0.0.1:3773`). The easiest way in is to open baredeck (below),
+`http://127.0.0.1:3773`). The easiest way in is to open BareDeck (below),
 which does steps 2 and 3 for you.
 
-1. Install baredeck:
+1. Install BareDeck:
 
    - macOS and Linux, with Homebrew: `brew trust --tap divmode/tap`, then
      `brew install divmode/tap/baredeck` (Homebrew loads formulae only from
-     taps you trust). On macOS this installs `baredeck.app`; Spotlight and
+     taps you trust). On macOS this installs `BareDeck.app`; Spotlight and
      Launchpad do not list a linked app, so to find it there copy it, again
      after each upgrade:
-     `ditto "$(brew --prefix)/opt/baredeck/baredeck.app" ~/Applications/baredeck.app`
+     `ditto "$(brew --prefix)/opt/baredeck/BareDeck.app" ~/Applications/BareDeck.app`
    - macOS, by hand: the macOS archives on the
      [releases page](https://github.com/DivMode/baredeck/releases) hold
-     `baredeck.app`; its command is `baredeck.app/Contents/MacOS/baredeck`.
+     `BareDeck.app`; its command is `BareDeck.app/Contents/MacOS/baredeck`.
      Move it into Applications before opening it. The app is not notarized,
      so macOS blocks it the first time when the archive came through a
      browser; allow it once in System Settings, Privacy & Security, "Open
@@ -100,7 +100,7 @@ which does steps 2 and 3 for you.
 
    ```sh
    mkdir -p ~/.config/baredeck
-   (umask 077; ~/.t3/bin/t3 auth session issue --label baredeck --ttl 365d \
+   (umask 077; ~/.t3/bin/t3 auth session issue --label BareDeck --ttl 365d \
      --scope orchestration:read --scope orchestration:operate \
      --token-only > ~/.config/baredeck/token)
    ```
@@ -109,7 +109,7 @@ which does steps 2 and 3 for you.
 
    ```powershell
    New-Item -ItemType Directory -Force "$HOME\.config\baredeck" | Out-Null
-   & "$HOME\.t3\bin\t3.cmd" auth session issue --label baredeck --ttl 365d `
+   & "$HOME\.t3\bin\t3.cmd" auth session issue --label BareDeck --ttl 365d `
      --scope orchestration:read --scope orchestration:operate `
      --token-only | Out-File -Encoding ascii "$HOME\.config\baredeck\token"
    ```
@@ -134,7 +134,7 @@ an unreachable T3 Code, or another app holding the deck.
 
 ### Start at login
 
-Nothing starts baredeck at login unless you ask. Install it somewhere stable
+Nothing starts BareDeck at login unless you ask. Install it somewhere stable
 (Homebrew and `cargo install` both do), then run:
 
 ```sh
@@ -142,7 +142,7 @@ baredeck service install --config ~/.config/baredeck/deck.toml
 ```
 
 This checks that the config loads, installs a login item and starts it.
-baredeck then starts at every login, and again within 30 seconds if it exits,
+BareDeck then starts at every login, and again within 30 seconds if it exits,
 for example while the Stream Deck is unplugged. Run `install` again after
 moving the binary or the config. `baredeck service uninstall` stops it and
 removes the login item.
@@ -157,9 +157,9 @@ On Windows the login item runs a small supervisor (`baredeck run --keep-alive`)
 that starts the deck without a console window and starts it again after it
 exits; `uninstall` and `install` stop it through a named event.
 
-If something else already starts baredeck, such as a Nix-managed agent, do not
+If something else already starts BareDeck, such as a Nix-managed agent, do not
 also install the service: two copies would drive the same deck. `install`
-refuses when it finds one: another baredeck agent in `launchctl list` on
+refuses when it finds one: another BareDeck agent in `launchctl list` on
 macOS, or a `baredeck.service` that is a link (as Home Manager installs it)
 on Linux.
 
@@ -169,23 +169,23 @@ agent, and with `false` (or no line) it uninstalls it.
 
 ### Editing the deck
 
-`deck.toml` is the deck. Open baredeck to see and change it: its window shows
+`deck.toml` is the deck. Open BareDeck to see and change it: its window shows
 the 15 keys exactly as the Stream Deck draws them, live from T3 Code,
 explains what each key shows and does, and lets you change a key's type, the
-brightness and whether baredeck starts at login. It has no settings of its
+brightness and whether BareDeck starts at login. It has no settings of its
 own: everything it shows comes from the file, and everything it changes is a
 line you could also edit by hand. Save changes only the edited values and
 keeps your comments and layout. If the file changed since the window read it,
 Save refuses and offers to reload it.
 
-Open `baredeck.app` on macOS, or run:
+Open `BareDeck.app` on macOS, or run:
 
 ```sh
 baredeck                             # ~/.config/baredeck/deck.toml
 baredeck --config path/to/deck.toml
 ```
 
-The login item it sets up runs the baredeck you opened. Without a config, it
+The login item it sets up runs the BareDeck you opened. Without a config, it
 offers a first-run setup that asks T3 Code for a token and writes a starting
 `deck.toml`. After a Save, it applies `start_at_login` and restarts the
 running deck so it shows the change. A config it cannot write, such as one in

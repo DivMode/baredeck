@@ -36,12 +36,12 @@ pub use windows::{leave_own_console, supervise};
 
 #[derive(Subcommand)]
 pub enum Service {
-    /// Start baredeck now and at every login, with this config.
+    /// Start BareDeck now and at every login, with this config.
     Install {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Stop baredeck and remove it from login.
+    /// Stop BareDeck and remove it from login.
     Uninstall,
     /// Install or uninstall so the login item matches the config's start_at_login.
     Apply {
@@ -53,35 +53,35 @@ pub enum Service {
 pub fn handle(service: Service) -> Result<()> {
     match service {
         Service::Install { config } => {
-            let program = env::current_exe().context("find the baredeck executable")?;
+            let program = env::current_exe().context("find the BareDeck executable")?;
             print_installed(&install(&program, &config)?);
             Ok(())
         }
         Service::Uninstall => {
             if uninstall()? {
-                println!("baredeck is stopped and no longer starts at login.");
+                println!("BareDeck is stopped and no longer starts at login.");
             } else {
-                println!("baredeck was not installed as a service.");
+                println!("BareDeck was not installed as a service.");
             }
             Ok(())
         }
         Service::Apply { config } => {
-            let program = || env::current_exe().context("find the baredeck executable");
+            let program = || env::current_exe().context("find the BareDeck executable");
             match apply(program, &config)? {
                 Applied::Installed(agent) => print_installed(&agent),
                 Applied::OtherDeck => {
                     println!(
-                        "Something else starts baredeck at login (another deck file or login item); left it as it is."
+                        "Something else starts BareDeck at login (another deck file or login item); left it as it is."
                     );
                 }
                 Applied::Uninstalled => {
-                    println!("baredeck is stopped and no longer starts at login.");
+                    println!("BareDeck is stopped and no longer starts at login.");
                 }
                 Applied::Unchanged { running: true } => {
-                    println!("baredeck already starts at login.");
+                    println!("BareDeck already starts at login.");
                 }
                 Applied::Unchanged { running: false } => {
-                    println!("baredeck does not start at login (start_at_login is off).");
+                    println!("BareDeck does not start at login (start_at_login is off).");
                 }
             }
             Ok(())
@@ -90,10 +90,10 @@ pub fn handle(service: Service) -> Result<()> {
 }
 
 fn print_installed(agent: &Agent) {
-    println!("baredeck runs now and at every login.");
+    println!("BareDeck runs now and at every login.");
     println!("  login item: {}", agent.definition);
     println!("  log:        {}", agent.log);
-    println!("If you move the baredeck binary or the config, run install again.");
+    println!("If you move the BareDeck binary or the config, run install again.");
 }
 
 /// Where `install` put the login item, and where its output goes.
@@ -129,19 +129,19 @@ pub fn install(program: &Path, config: &Path) -> Result<Agent> {
     // Two daemons would fight over the deck.
     if let Some(other) = platform::other_agent()? {
         bail!(
-            "Another login item already starts baredeck: {other}. Turn that one off first; two copies would fight over the deck."
+            "Another login item already starts BareDeck: {other}. Turn that one off first; two copies would fight over the deck."
         );
     }
     platform::install(program, &config)
 }
 
-/// Stops baredeck and removes it from login. False when it was not installed.
+/// Stops BareDeck and removes it from login. False when it was not installed.
 pub fn uninstall() -> Result<bool> {
     platform::uninstall()
 }
 
 /// Installs or uninstalls the login item so it matches the config's
-/// `start_at_login`, the same whether the file was edited by hand or in the baredeck window.
+/// `start_at_login`, the same whether the file was edited by hand or in the BareDeck window.
 /// A login item that runs another deck file is left alone: saving one deck must
 /// not stop or restart the deck that starts at login. `program` is asked for
 /// only when installing.
@@ -168,7 +168,7 @@ pub fn apply(program: impl FnOnce() -> Result<PathBuf>, config: &Path) -> Result
     })
 }
 
-/// Restarts baredeck so it reads its config again. False when it is not
+/// Restarts BareDeck so it reads its config again. False when it is not
 /// installed.
 pub fn restart() -> Result<bool> {
     platform::restart()

@@ -1,4 +1,4 @@
-//! The baredeck window: see what each Stream Deck key does and change it. It edits
+//! The BareDeck window: see what each Stream Deck key does and change it. It edits
 //! deck.toml and nothing else, and runs only while its window is open.
 
 mod deck;
@@ -20,7 +20,7 @@ pub fn default_config() -> Result<PathBuf> {
     Ok(home.join(".config").join("baredeck").join("deck.toml"))
 }
 
-/// Opens the baredeck window on `path` and returns once it is closed.
+/// Opens the BareDeck window on `path` and returns once it is closed.
 pub fn open(path: PathBuf) {
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
@@ -33,7 +33,7 @@ pub fn open(path: PathBuf) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("baredeck".into()),
+                title: Some("BareDeck".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(14.))),
             }),
@@ -43,7 +43,7 @@ pub fn open(path: PathBuf) {
         if let Err(error) = cx.open_window(options, |window, cx| {
             cx.new(|cx| ui::AppView::new(path, window, cx))
         }) {
-            eprintln!("Could not open the baredeck window: {error:#}");
+            eprintln!("Could not open the BareDeck window: {error:#}");
             cx.quit();
         }
         cx.activate(true);
