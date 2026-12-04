@@ -10,9 +10,13 @@ use tokio::time::Instant;
 
 use crate::{
     config::{Count, KEYS, Key, Provider},
-    device::{ButtonTargets, Deck, ThreadLink},
+    controls::{Control, ControlFace, ControlView, ReviewFace},
+    device::{ButtonTarget, ButtonTargets, Deck, ThreadLink},
     render::Renderer,
-    t3::protocol::{AccountIdentity, Limits, ServerConfig, Stamp, Status, Thread, Window},
+    t3::protocol::{
+        AccountIdentity, Capabilities, Limits, ProviderStatus, ServerConfig, Stamp, Status, Thread,
+        Window,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +42,16 @@ pub struct Weekly {
     pub stale: bool,
 }
 
+/// Why a weekly-limit key cannot show a usable figure, apart from the figure
+/// merely being old. The variants are in the order the key reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Trouble {
+    SignedOut,
+    Error,
+    Down,
+    NoAccess,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct View {
     pub environment_id: String,
@@ -51,6 +65,9 @@ pub struct View {
     pub most_urgent: Option<Target>,
     pub codex_weekly: Option<Weekly>,
     pub claude_weekly: Option<Weekly>,
+    pub codex_trouble: Option<Trouble>,
+    pub claude_trouble: Option<Trouble>,
+    pub controls: Option<ControlView>,
 }
 
 impl View {
@@ -64,11 +81,17 @@ impl View {
         if let Some(config) = config {
             view.environment_id
                 .clone_from(&config.environment.environment_id);
-            for (driver, reading) in [
-                ("codex", &mut view.codex_weekly),
-                ("claudeAgent", &mut view.claude_weekly),
+            for (driver, reading, trouble) in [
+                ("codex", &mut view.codex_weekly, &mut view.codex_trouble),
+                (
+                    "claudeAgent",
+                    &mut view.claude_weekly,
+                    &mut view.claude_trouble,
+                ),
             ] {
-                if let Some((weekly, reset)) = weekly(config, driver, now) {
+                let figure = weekly(config, driver, now);
+                *trouble = trouble_of(config, driver, figure.as_ref().map(|(weekly, _)| weekly));
+                if let Some((weekly, reset)) = figure {
                     *reading = Some(weekly);
                     wake = wake.into_iter().chain(reset).min();
                 }
@@ -172,7 +195,7 @@ impl View {
 
             if unseen {
                 let order = (
-                    Reverse(completed.unwrap_or(thread.updated_at)),
+                    Reverse(completed.unwrap_or(thread.updated_at.stamp)),
                     thread.id.as_str(),
                 );
                 let state = if failed {
@@ -195,9 +218,9 @@ impl View {
             });
             if let Some(state) = attention {
                 let recency = if active {
-                    active_since(thread).unwrap_or(thread.updated_at)
+                    active_since(thread).unwrap_or(thread.updated_at.stamp)
                 } else {
-                    thread.updated_at
+                    thread.updated_at.stamp
                 };
                 let order = (
                     attention_rank(state, unseen),
@@ -244,6 +267,98 @@ fn attention_rank(state: Attention, unseen: bool) -> u8 {
     }
 }
 
+// Turnkey (MIT), src/core/board.ts and src/core/t3/shell.ts. The controls
+// follow its selection and board order independently of the monitoring tiles.
+pub struct ControlCandidates<'a> {
+    pub preferred: Option<&'a Thread>,
+    pub opened: Option<(&'a Thread, Stamp)>,
+    pub desktop_opened: Option<(&'a Thread, Stamp)>,
+    pub fallback: Option<&'a Thread>,
+    pub wake: Option<Stamp>,
+}
+
+pub fn control_candidates<'a>(
+    threads: &'a BTreeMap<String, Thread>,
+    capabilities: &Capabilities,
+    preferred: Option<&str>,
+    now: Stamp,
+    is_visit_echo: impl Fn(&str) -> bool,
+) -> ControlCandidates<'a> {
+    let lifted = lifted_requests(threads);
+    let mut selected = None;
+    let mut opened = None;
+    let mut desktop_opened = None;
+    let mut fallback = None;
+    let mut wake = None;
+    for thread in threads.values() {
+        if thread.archived_at.is_some()
+            || thread.deleted_at.is_some()
+            || subagent(thread)
+            || (capabilities.thread_settlement
+                && thread.settled_override.as_deref() == Some("settled"))
+        {
+            continue;
+        }
+        let child = lifted.get(thread.id.as_str()).copied();
+        if capabilities.thread_snooze
+            && child.is_none()
+            && thread.pending_runtime_request.is_none()
+            && snoozed(thread, now, false, thread.status == Status::Failed)
+        {
+            wake = wake.into_iter().chain(thread.snoozed_until).min();
+            continue;
+        }
+        if preferred == Some(thread.id.as_str()) {
+            selected = Some(thread);
+        }
+        if let Some(at) = thread.opened_at() {
+            if opened.is_none_or(|(_, best)| at > best) {
+                opened = Some((thread, at));
+            }
+            if !is_visit_echo(&thread.id) && desktop_opened.is_none_or(|(_, best)| at > best) {
+                desktop_opened = Some((thread, at));
+            }
+        }
+        let runtime = runtime_status(thread);
+        let blocker = [own_request(thread, runtime), child].into_iter().flatten();
+        let visit = completion(thread).zip(thread.last_visited_at);
+        let unseen = visit.is_some_and(|(end, visit)| end > visit);
+        let rank = blocker
+            .map(|state| attention_rank(state, false))
+            .min()
+            .unwrap_or_else(|| match runtime {
+                Some(Status::Preparing | Status::Starting | Status::Running | Status::Waiting) => 2,
+                Some(Status::Queued) => 3,
+                Some(Status::Idle) if held_by_background(thread) => 3,
+                Some(Status::Failed) if visit.is_none_or(|(end, visit)| end > visit) => 4,
+                _ if unseen
+                    && matches!(
+                        thread.status,
+                        Status::Completed | Status::Interrupted | Status::Cancelled
+                    ) =>
+                {
+                    4
+                }
+                _ => 5,
+            });
+        let recency = runtime
+            .filter(|status| status.active())
+            .and_then(|_| active_since(thread))
+            .unwrap_or(thread.updated_at.stamp);
+        let order = (rank, Reverse(recency), thread.id.as_str());
+        if fallback.as_ref().is_none_or(|(best, _)| order < *best) {
+            fallback = Some((order, thread));
+        }
+    }
+    ControlCandidates {
+        preferred: selected,
+        opened,
+        desktop_opened,
+        fallback: fallback.map(|(_, thread)| thread),
+        wake,
+    }
+}
+
 fn subagent(thread: &Thread) -> bool {
     thread.lineage.relationship_to_parent.as_deref() == Some("subagent")
 }
@@ -276,7 +391,7 @@ fn completion(thread: &Thread) -> Option<Stamp> {
     thread.latest_run_id.as_ref()?;
     thread
         .latest_run_completed_at
-        .unwrap_or_else(|| thread.status.terminal().then_some(thread.updated_at))
+        .unwrap_or_else(|| thread.status.terminal().then_some(thread.updated_at.stamp))
 }
 
 fn active_since(thread: &Thread) -> Option<Stamp> {
@@ -393,9 +508,9 @@ fn snoozed(thread: &Thread, now: Stamp, lifted: bool, failed: bool) -> bool {
         && (!failed
             || thread.snoozed_at.is_some_and(|start| {
                 let failure = if thread.status == Status::Failed {
-                    completion(thread).unwrap_or(thread.updated_at)
+                    completion(thread).unwrap_or(thread.updated_at.stamp)
                 } else {
-                    thread.updated_at
+                    thread.updated_at.stamp
                 };
                 failure <= start
             }))
@@ -663,6 +778,70 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
     ))
 }
 
+// ServerProvider in T3 Code's packages/contracts/src/server.ts. A provider is
+// fine when any enabled instance of its driver is installed, ready or warning,
+// and not signed out. Otherwise the owner cannot run it, which the key shows
+// even while a hub still reports fresh numbers. A failed or blocked limits read
+// (packages/contracts/src/providerUsageLimits.ts; wording after limitsNotice in
+// packages/shared/src/usageLimitsCopy.ts) matters only when no fresh figure is
+// left to show. Priority: signed out, error, down, no access.
+fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> Option<Trouble> {
+    let instances: Vec<_> = config
+        .providers
+        .iter()
+        .filter(|provider| provider.driver == driver && provider.enabled)
+        .collect();
+    let signed_out =
+        |provider: &&ProviderStatus| provider.auth.status.as_deref() == Some("unauthenticated");
+    let fine = instances.iter().any(|provider| {
+        provider.installed
+            && matches!(provider.status.as_deref(), None | Some("ready" | "warning"))
+            && !signed_out(provider)
+    });
+    let fresh = weekly.is_some_and(|weekly| !weekly.stale);
+    let sources = || config.usage_limit_sources.iter().flatten();
+    let hub_accounts = || {
+        sources()
+            .flat_map(|source| &source.accounts)
+            .filter(|account| account.driver == driver)
+    };
+    let reports = || {
+        instances
+            .iter()
+            .filter_map(|provider| provider.usage_limits.as_ref())
+            .chain(hub_accounts().map(|account| &account.usage_limits))
+    };
+    let unreadable = !fresh
+        && (sources().any(|source| {
+            source.error.is_some()
+                && source
+                    .accounts
+                    .iter()
+                    .any(|account| account.driver == driver)
+        }) || reports().any(|limits| {
+            limits
+                .unavailable
+                .as_ref()
+                .is_some_and(|unavailable| unavailable.reason == "probeFailed")
+        }));
+    if !instances.is_empty() && instances.iter().all(signed_out) {
+        Some(Trouble::SignedOut)
+    } else if (!fine
+        && instances
+            .iter()
+            .any(|provider| provider.status.as_deref() == Some("error")))
+        || unreadable
+    {
+        Some(Trouble::Error)
+    } else if !fine {
+        Some(Trouble::Down)
+    } else if !fresh && reports().any(|limits| limits.needs_usage_access) {
+        Some(Trouble::NoAccess)
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Face {
     Empty,
@@ -677,16 +856,34 @@ pub enum Face {
         failed: usize,
     },
     Weekly(Provider, Option<Weekly>),
+    WeeklyTrouble(Provider, Trouble),
+    Control(ControlFace),
+    ControlResult(&'static str),
+    ControlReview(ReviewFace),
 }
 
 impl Face {
-    pub fn for_key(key: Key, view: Option<&View>) -> Self {
+    pub fn for_key(index: usize, key: Key, view: Option<&View>) -> Self {
         if matches!(key, Key::Empty) {
             return Self::Empty;
         }
         let Some(view) = view else {
             return Self::Offline;
         };
+        if let Some(control) = Control::for_key(key) {
+            let Some(controls) = &view.controls else {
+                return Self::Offline;
+            };
+            if let Some((key, review)) = &controls.review
+                && *key == index
+            {
+                return Self::ControlReview(review.clone());
+            }
+            return controls.feedback[index].map_or_else(
+                || Self::Control(controls.faces[control.index()].clone()),
+                Self::ControlResult,
+            );
+        }
         match key {
             Key::Empty => Self::Empty,
             Key::Count { state } => Self::Count(
@@ -715,13 +912,19 @@ impl Face {
                 done: view.done_unseen,
                 failed: view.failed,
             },
-            Key::WeeklyLimit { provider } => Self::Weekly(
-                provider,
-                match provider {
-                    Provider::Codex => view.codex_weekly.clone(),
-                    Provider::ClaudeAgent => view.claude_weekly.clone(),
-                },
-            ),
+            Key::WeeklyLimit { provider } => {
+                let (weekly, trouble) = match provider {
+                    Provider::Codex => (&view.codex_weekly, view.codex_trouble),
+                    Provider::ClaudeAgent => (&view.claude_weekly, view.claude_trouble),
+                };
+                trouble.map_or_else(
+                    || Self::Weekly(provider, weekly.clone()),
+                    |trouble| Self::WeeklyTrouble(provider, trouble),
+                )
+            }
+            Key::New | Key::Model | Key::Effort | Key::Send { .. } | Key::Plan => {
+                unreachable!("handled by control faces")
+            }
         }
     }
 
@@ -765,7 +968,7 @@ impl<D: Deck> Controller<D> {
     }
 
     pub fn update(&mut self, view: Option<&View>, now: Instant) -> Result<()> {
-        let faces = self.keys.map(|key| Face::for_key(key, view));
+        let faces = std::array::from_fn(|index| Face::for_key(index, self.keys[index], view));
         self.frames.retain(|face, _| faces.contains(face));
         for face in &faces {
             if !self.frames.contains_key(face) {
@@ -821,12 +1024,22 @@ impl<D: Deck> Controller<D> {
             let key = self.keys[index];
             if !blink_only && matches!(key, Key::Unseen | Key::MostUrgent) {
                 let target = view.and_then(|view| {
-                    view.target(key).map(|target| ThreadLink {
-                        environment_id: view.environment_id.clone(),
-                        thread_id: target.id.clone(),
+                    view.target(key).map(|target| {
+                        ButtonTarget::Open(ThreadLink {
+                            environment_id: view.environment_id.clone(),
+                            thread_id: target.id.clone(),
+                        })
                     })
                 });
                 self.button_targets.show(index, target);
+            } else if !blink_only && let Some(control) = Control::for_key(key) {
+                let target = view
+                    .and_then(|view| view.controls.as_ref())
+                    .map(|controls| ButtonTarget::Control(control, controls.thread_id.clone()));
+                self.button_targets.show(index, target);
+            } else if !blink_only && matches!(key, Key::WeeklyLimit { .. }) {
+                self.button_targets
+                    .show(index, view.map(|_| ButtonTarget::Refresh));
             }
         }
         Ok(())

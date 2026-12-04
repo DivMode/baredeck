@@ -1,16 +1,182 @@
 use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc, time::Duration};
 
 use image::GenericImageView;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    config::{KEYS, Key},
-    device::{ButtonTargets, Deck},
-    state::Attention,
-    t3::protocol::{ConfigItem, ShellItem},
+    config::{KEYS, Key, Provider},
+    controls::{Action, Board, Control, Cue, Icon},
+    device::{ButtonTarget, ButtonTargets, Deck},
+    state::{Attention, Trouble, Weekly},
+    t3::protocol::{ConfigItem, OptionValue, ShellItem},
 };
 
 const SNAPSHOT: &[u8] = include_bytes!("../tests/fixtures/snapshot.json");
+const CONTROLS: &[u8] = include_bytes!("../tests/fixtures/controls.json");
+
+#[test]
+fn controls_follow_open_stamps_then_fall_back_to_the_listed_board() -> Result<()> {
+    let (mut shell, config) = read_recording(CONTROLS)?;
+    let config = config.unwrap();
+    let mut board = Board::default();
+    let now = Stamp::from_iso("2026-12-03T10:30:00Z").unwrap();
+    board.refresh(&shell, &config, now);
+    let before = board.panel(&shell, &config).view([None; KEYS]);
+    assert_eq!(before.thread_id.as_deref(), Some("selected"));
+    assert_eq!(before.faces[1].label, "Atlas 6");
+    assert_eq!(before.faces[1].color, Some([47, 157, 234]));
+    assert_eq!(before.faces[1].cue, Some(Cue::Models(3, 1)));
+    assert_eq!(before.faces[1].badge.as_ref().unwrap().initials, "CO");
+    assert_eq!(before.faces[2].label, "Medium");
+    assert_eq!(before.faces[4].icon, Icon::Build);
+    assert!(!before.faces[4].active);
+
+    let fixture: Value = serde_json::from_slice(CONTROLS)?;
+    let mut urgent = fixture["snapshot"]["threads"][1].clone();
+    urgent["opens"] = json!({ "openedAt": 1796296200000i64 });
+    let upsert = |thread: Value| {
+        serde_json::from_value::<ShellItem>(json!({
+            "kind":"thread.updated", "sequence":11, "location":"active", "thread":thread
+        }))
+    };
+    shell.apply(upsert(urgent)?)?;
+    board.refresh(&shell, &config, now);
+    let after = board.panel(&shell, &config).view([None; KEYS]);
+    assert_eq!(after.thread_id.as_deref(), Some("urgent"));
+    assert_eq!(after.faces[4].disabled, Some("No plan mode"));
+    assert!(
+        board
+            .panel(&shell, &config)
+            .press(Control::Model, Some("selected"), Duration::ZERO)
+            .is_err()
+    );
+
+    let mut unopened = fixture;
+    unopened["snapshot"]["threads"][0]["opens"] = Value::Null;
+    let (shell, _) = read_recording(&serde_json::to_vec(&unopened)?)?;
+    let mut board = Board::default();
+    board.refresh(&shell, &config, now);
+    assert_eq!(
+        board
+            .panel(&shell, &config)
+            .view([None; KEYS])
+            .thread_id
+            .as_deref(),
+        Some("urgent")
+    );
+
+    unopened["snapshot"]["threads"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("opens");
+    let (shell, _) = read_recording(&serde_json::to_vec(&unopened)?)?;
+    let mut board = Board::default();
+    board.refresh(&shell, &config, now);
+    assert_eq!(
+        board
+            .panel(&shell, &config)
+            .view([None; KEYS])
+            .thread_id
+            .as_deref(),
+        Some("selected")
+    );
+    let rows = unopened["snapshot"]["threads"].as_array_mut().unwrap();
+    rows[0]["opens"] = Value::Null;
+    rows[1]["status"] = json!("failed");
+    rows[1]["updatedAt"] = json!("2026-12-03T09:00:00.000Z");
+    rows[1]["pendingRuntimeRequest"] = Value::Null;
+    let (shell, _) = read_recording(&serde_json::to_vec(&unopened)?)?;
+    let mut board = Board::default();
+    board.refresh(&shell, &config, now);
+    assert_eq!(
+        board
+            .panel(&shell, &config)
+            .view([None; KEYS])
+            .thread_id
+            .as_deref(),
+        Some("selected")
+    );
+    Ok(())
+}
+
+#[test]
+fn cycles_wrap_in_picker_order_and_ultrathink_only_changes_the_prompt() -> Result<()> {
+    let (mut shell, config) = read_recording(CONTROLS)?;
+    let mut config = config.unwrap();
+    let now = Stamp::from_iso("2026-12-03T10:30:00Z").unwrap();
+    let mut board = Board::default();
+    board.refresh(&shell, &config, now);
+    let dispatch = |action: std::result::Result<Option<Action>, &'static str>| match action {
+        Ok(Some(Action::Dispatch { payload, .. })) => payload,
+        _ => panic!("expected an orchestration command"),
+    };
+
+    let atlas = shell.threads.get_mut("selected").unwrap();
+    atlas.model_selection.as_mut().unwrap().options[1].value = OptionValue::Text("high".into());
+    atlas.interaction_mode = "plan".into();
+    let panel = board.panel(&shell, &config);
+    let press = |control| panel.press(control, Some("selected"), Duration::ZERO);
+    let view = panel.view([None; KEYS]);
+    assert_eq!(view.faces[2].label, "High");
+    assert_eq!(view.faces[2].color, Some([54, 38, 243]));
+    assert!(view.faces[4].active);
+    let effort = dispatch(press(Control::Effort));
+    assert_eq!(
+        effort["modelSelection"]["options"][2],
+        json!({"id":"effort","value":"low"})
+    );
+    assert_eq!(
+        dispatch(press(Control::Plan)),
+        json!({
+            "type":"thread.interaction-mode.set", "threadId":"selected", "interactionMode":"default"
+        })
+    );
+
+    config.settings.favorites = Some(vec![]);
+    let panel = board.panel(&shell, &config);
+    let next = dispatch(panel.press(Control::Model, Some("selected"), Duration::ZERO));
+    assert_eq!(
+        next["modelSelection"],
+        json!({
+            "instanceId":"codex","model":"nova","options":[{"id":"fastMode","value":true}]
+        })
+    );
+
+    board.select("urgent".into());
+    board.refresh(&shell, &config, now);
+    let panel = board.panel(&shell, &config);
+    assert_eq!(panel.view([None; KEYS]).faces[2].label, "High");
+    let Ok(Some(Action::Arm(id, true))) =
+        panel.press(Control::Effort, Some("urgent"), Duration::ZERO)
+    else {
+        panic!("Ultrathink must arm without sending a model option");
+    };
+    board.select_effort(id, true);
+    let panel = board.panel(&shell, &config);
+    assert_eq!(panel.view([None; KEYS]).faces[2].label, "Ultrathink");
+    let Ok(Some(Action::Review(draft))) = panel.press(
+        Control::Send(config::SendTemplate::Continue),
+        Some("urgent"),
+        Duration::ZERO,
+    ) else {
+        panic!("Send must review the Ultrathink prompt");
+    };
+    assert_eq!(draft.face.text, "Ultrathink:\nContinue.");
+    let Ok(Some(Action::Dispatch {
+        payload,
+        disarm: Some(id),
+    })) = panel.press(Control::Effort, Some("urgent"), Duration::ZERO)
+    else {
+        panic!("wrapping from Ultrathink must select the first real effort");
+    };
+    assert_eq!(id, "urgent");
+    assert_eq!(
+        payload["modelSelection"]["options"],
+        json!([{"id":"effort","value":"medium"}])
+    );
+    Ok(())
+}
 
 #[test]
 fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()> {
@@ -96,7 +262,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let urgent = view.most_urgent.as_ref().unwrap();
     assert_eq!(urgent.id, "failed");
     assert_eq!(urgent.state, Attention::Failed);
-    assert!(!Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(!Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
     assert_eq!(view.needs, 0);
 
     let mut card = raw["snapshot"]["threads"][9].clone();
@@ -107,7 +273,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-    assert!(Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
 
     // A fork owns its delegated question. Give its source a newer update
     // so the source would win if both inherited the same urgency.
@@ -125,7 +291,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-    assert!(Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
 
     fork["settledOverride"] = "settled".into();
     let changed = serde_json::json!({
@@ -135,7 +301,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-    assert!(Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
     Ok(())
 }
 
@@ -153,7 +319,7 @@ fn only_a_new_question_wakes_a_snoozed_thread_early() -> Result<()> {
     let (view, wake) = View::derive(&shell.threads, None, now);
     assert_eq!(view.needs, 0);
     assert!(view.most_urgent.is_none());
-    assert!(!Face::for_key(Key::Overview, Some(&view)).blinks());
+    assert!(!Face::for_key(5, Key::Overview, Some(&view)).blinks());
     assert!(wake == Some(deadline));
     assert_eq!(View::derive(&shell.threads, None, deadline).0.needs, 1);
 
@@ -165,7 +331,7 @@ fn only_a_new_question_wakes_a_snoozed_thread_early() -> Result<()> {
     let (view, wake) = View::derive(&shell.threads, None, now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "answer");
-    assert!(Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
     assert!(wake.is_none());
     Ok(())
 }
@@ -195,7 +361,7 @@ fn a_subagent_approval_stays_on_its_owner_even_when_settled() -> Result<()> {
         (urgent.id.as_str(), urgent.state),
         ("parent", Attention::Approval)
     );
-    assert!(Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
 
     // Settling the owner does not stop its subagent, so the approval stays
     // actionable there.
@@ -211,7 +377,7 @@ fn a_subagent_approval_stays_on_its_owner_even_when_settled() -> Result<()> {
         (urgent.id.as_str(), urgent.state),
         ("parent", Attention::Approval)
     );
-    assert!(Face::for_key(Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
     Ok(())
 }
 
@@ -286,6 +452,167 @@ fn pooled_codex_weekly_weighs_plans_and_ignores_accounts_without_a_weekly_window
     // (49 × 20 + 25 × 1) / 21 = 47.9% used.
     assert_eq!(weekly.left, 52);
     assert!(!weekly.stale);
+    Ok(())
+}
+
+#[test]
+fn weekly_keys_say_why_a_provider_is_not_current_in_priority_order() -> Result<()> {
+    const FRESH: &str = "2026-12-03T13:10:00.000Z";
+    // Every report in the fixture is over 15 minutes old by now.
+    const OLD: &str = "2026-12-03T14:00:00.000Z";
+    let view = |now: &str, edit: &dyn Fn(&mut Value)| -> Result<View> {
+        let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        edit(&mut recorded["serverConfig"]);
+        let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+        let now = Stamp::from_iso(now).unwrap();
+        Ok(View::derive(&shell.threads, server.as_ref(), now).0)
+    };
+    let codex = |view: &View| {
+        Face::for_key(
+            12,
+            Key::WeeklyLimit {
+                provider: Provider::Codex,
+            },
+            Some(view),
+        )
+    };
+    let percent = |view: &View| match codex(view) {
+        Face::Weekly(_, Some(Weekly { left, stale, .. })) => Some((left, stale)),
+        _ => None,
+    };
+    let no_hub = |config: &mut Value| {
+        config.as_object_mut().unwrap().remove("usageLimitSources");
+    };
+
+    // A fine provider shows its pooled percentage.
+    let fine = view(FRESH, &|_| {})?;
+    assert_eq!((fine.codex_trouble, fine.claude_trouble), (None, None));
+    assert_eq!(percent(&fine), Some((63, false)));
+
+    // Signed out, error and down show although a hub still reports fresh
+    // numbers: the owner cannot run that provider.
+    for (edit, expected) in [
+        (
+            &(|c: &mut Value| c["providers"][0]["auth"]["status"] = "unauthenticated".into())
+                as &dyn Fn(&mut Value),
+            Trouble::SignedOut,
+        ),
+        (
+            &|c| c["providers"][0]["status"] = "error".into(),
+            Trouble::Error,
+        ),
+        (
+            &|c| c["providers"][0]["installed"] = false.into(),
+            Trouble::Down,
+        ),
+        (
+            &|c| c["providers"][0]["enabled"] = false.into(),
+            Trouble::Down,
+        ),
+        // The first matching status wins: signed out over error, and a
+        // provider that reports an error over one that is not installed.
+        (
+            &|c| {
+                c["providers"][0]["auth"]["status"] = "unauthenticated".into();
+                c["providers"][0]["status"] = "error".into();
+            },
+            Trouble::SignedOut,
+        ),
+        (
+            &|c| {
+                c["providers"][0]["installed"] = false.into();
+                c["providers"][0]["status"] = "error".into();
+            },
+            Trouble::Error,
+        ),
+    ] {
+        let shown = view(FRESH, edit)?;
+        assert_eq!(shown.codex_trouble, Some(expected));
+        assert_eq!(
+            codex(&shown),
+            Face::WeeklyTrouble(Provider::Codex, expected)
+        );
+        assert!(
+            shown.codex_weekly.is_some_and(|weekly| !weekly.stale),
+            "a fresh figure exists"
+        );
+        assert_eq!(shown.claude_trouble, None);
+    }
+
+    // One working instance is enough: Claude has two, and both must be signed out.
+    let one = view(FRESH, &|c| {
+        c["providers"][1]["auth"]["status"] = "unauthenticated".into()
+    })?;
+    assert_eq!(one.claude_trouble, None);
+    let both = view(FRESH, &|c| {
+        c["providers"][1]["auth"]["status"] = "unauthenticated".into();
+        c["providers"][2]["auth"]["status"] = "unauthenticated".into();
+    })?;
+    assert_eq!(both.claude_trouble, Some(Trouble::SignedOut));
+
+    // A failed or blocked limits read matters only when no fresh figure is left.
+    let probe_failed = |c: &mut Value| {
+        c["providers"][0]["usageLimits"] = json!({
+            "checkedAt": FRESH, "windows": [], "unavailable": {"reason": "probeFailed"}
+        })
+    };
+    let needs_access = |c: &mut Value| {
+        c["providers"][0]["usageLimits"] = json!({
+            "checkedAt": FRESH, "windows": [], "needsUsageAccess": true
+        })
+    };
+    let hub_error = |c: &mut Value| c["usageLimitSources"][0]["error"] = "hub unreachable".into();
+    assert_eq!(view(FRESH, &probe_failed)?.codex_trouble, None);
+    assert_eq!(view(FRESH, &needs_access)?.codex_trouble, None);
+    assert_eq!(view(FRESH, &hub_error)?.codex_trouble, None);
+    let failed = view(FRESH, &|c| {
+        no_hub(c);
+        probe_failed(c);
+    })?;
+    assert_eq!(failed.codex_trouble, Some(Trouble::Error));
+    assert_eq!(percent(&failed), None);
+    let blocked = view(FRESH, &|c| {
+        no_hub(c);
+        needs_access(c);
+    })?;
+    assert_eq!(blocked.codex_trouble, Some(Trouble::NoAccess));
+    assert_eq!(view(OLD, &hub_error)?.codex_trouble, Some(Trouble::Error));
+    // A failed read outranks a blocked one. A disabled provider's old reports
+    // do not count, so it is down, not failing.
+    let both = |c: &mut Value| {
+        no_hub(c);
+        needs_access(c);
+        c["providers"][0]["usageLimits"]["unavailable"] = json!({"reason": "probeFailed"});
+    };
+    assert_eq!(view(FRESH, &both)?.codex_trouble, Some(Trouble::Error));
+    let down = view(FRESH, &|c| {
+        both(c);
+        c["providers"][0]["enabled"] = false.into();
+    })?;
+    assert_eq!(down.codex_trouble, Some(Trouble::Down));
+
+    // With nothing else wrong, an old figure is only stale: the percentage stays.
+    let stale = view(OLD, &|_| {})?;
+    assert_eq!(stale.codex_trouble, None);
+    assert_eq!(percent(&stale), Some((63, true)));
+    Ok(())
+}
+
+#[test]
+fn each_weekly_trouble_has_its_own_face() -> Result<()> {
+    let renderer = render::Renderer::new()?;
+    let faces = [
+        Trouble::SignedOut,
+        Trouble::Error,
+        Trouble::Down,
+        Trouble::NoAccess,
+    ]
+    .map(|trouble| renderer.jpeg(&Face::WeeklyTrouble(Provider::Codex, trouble), false));
+    for (index, face) in faces.iter().enumerate() {
+        for other in &faces[index + 1..] {
+            assert_ne!(face.as_ref().unwrap(), other.as_ref().unwrap());
+        }
+    }
     Ok(())
 }
 
@@ -367,12 +694,17 @@ fn only_changed_keys_write_to_the_device() -> Result<()> {
 
     // Changing the target ID with an identical title/state changes the button
     // target without changing any pixels.
-    let before = targets.capture(6).unwrap();
+    let Some(ButtonTarget::Open(before)) = targets.capture(6) else {
+        panic!("urgent key has no thread link");
+    };
     view.most_urgent.as_mut().unwrap().id = "another-target".into();
     controller.update(Some(&view), now)?;
     assert!(deck.take().is_empty());
     assert_eq!(before.thread_id, "parent");
-    assert_eq!(targets.capture(6).unwrap().thread_id, "another-target");
+    let Some(ButtonTarget::Open(after)) = targets.capture(6) else {
+        panic!("updated urgent key has no thread link");
+    };
+    assert_eq!(after.thread_id, "another-target");
 
     view.working += 1;
     controller.update(Some(&view), now)?;
@@ -404,6 +736,34 @@ fn only_changed_keys_write_to_the_device() -> Result<()> {
         .push_str(" edited beyond the ellipsis");
     controller.update(Some(&view), now + Duration::from_secs(1))?;
     assert!(deck.take().is_empty());
+    Ok(())
+}
+
+#[test]
+fn control_feedback_repaints_only_the_key_that_was_refused() -> Result<()> {
+    let keys = Config::load(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/t3-deck.toml"
+    )))?
+    .keys;
+    let (shell, server) = read_recording(CONTROLS)?;
+    let config = server.unwrap();
+    let now = Stamp::from_iso("2026-12-03T10:30:00.000Z").unwrap();
+    let mut board = Board::default();
+    board.refresh(&shell, &config, now);
+    let (mut view, _) = View::derive(&shell.threads, Some(&config), now);
+    view.controls = Some(board.panel(&shell, &config).view([None; KEYS]));
+    let deck = RecordingDeck::default();
+    let mut controller = Controller::new(deck.clone(), keys, ButtonTargets::default())?;
+    controller.update(Some(&view), Instant::now())?;
+    deck.take();
+    view.controls.as_mut().unwrap().feedback[11] = Some("Read-only");
+    controller.update(Some(&view), Instant::now())?;
+    let writes = deck.take();
+    assert_eq!(
+        writes.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        [11]
+    );
     Ok(())
 }
 

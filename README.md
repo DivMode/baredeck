@@ -56,7 +56,8 @@ independent project that works with their hardware.
 ## Running it
 
 Copy [the example config](examples/t3-deck.toml), set `token_file` to a plain-text
-T3 Code bearer token with `orchestration:read` stored outside the checkout, then run
+T3 Code bearer token stored outside the checkout (scopes: `orchestration:read`, plus
+`orchestration:operate` for the control keys; see below), then run
 `cargo run --release -- run --config path/to/deck.toml`.
 Relative token paths are resolved beside the config. Use `[::1]` for IPv6.
 Create the token file with mode `0600`.
@@ -84,13 +85,74 @@ the config. `baredeck service uninstall` stops it and removes the agent.
 If something else already starts baredeck, such as a Nix-managed agent, do not
 also install the service: two copies would drive the same deck.
 
+### T3 Code controls
+
+The five controls in the example use Turnkey's default thread selection. They
+follow the last thread opened in T3 Code. When it leaves the board, the most
+recently opened remaining thread takes over, followed by the first thread in
+Turnkey's attention order if none has an open stamp.
+
+| Position (0-based) | TOML key | What it does |
+|---|---|---|
+| 7 | `{ type = "new" }` | Opens a blank thread in the selected thread's project, or in the scratch project when the board is empty. |
+| 8 | `{ type = "model" }` | Shows the selected thread's model and cycles through visible favorites, or through its provider's visible models. |
+| 9 | `{ type = "effort" }` | Shows and cycles through the current model's effort levels. Claude's Ultrathink, when offered, prefixes prompts sent by this deck. |
+| 10 | `{ type = "send", template = "continue" }` | Reviews `Continue.` and its target on release. Press again 750 ms to 10 seconds later to send. A tap starts, steers, or queues as T3 Code decides. A first press held for at least 500 ms reviews a restart. |
+| 11 | `{ type = "plan" }` | Switches the selected thread between Build and Plan when the provider supports Plan. |
+
+Give the token both `orchestration:read` and `orchestration:operate` to use
+these controls. A scope refusal briefly shows **Read-only** on the key
+that was pressed. T3 Code assigns these RPC scopes in `RpcAuthorization.ts`.
+
+| RPC | Scope |
+|---|---|
+| `orchestration.subscribeShell`, `subscribeServerConfig`, `server.refreshProviders` | `orchestration:read` |
+| `orchestration.launchThread`, `projects.ensureScratch` | `orchestration:operate` |
+| `orchestration.dispatchCommand` (model, effort, send, plan, and the New key's visit when the row is already listed) | `orchestration:operate` |
+
+The controls use the existing WebSocket. A queued button press signals a
+local Unix socket pair, waking the synchronous reader even if T3 Code is
+between heartbeats. The same thread sends the command and matches its reply.
+
+### Weekly limit keys
+
+A `weekly-limit` key shows the share of the provider's weekly usage left. When
+the provider cannot run or its limits cannot be read, it says why instead,
+first match wins. A provider that cannot run shows even if a hub still reports
+fresh numbers for it:
+
+| Key says | When |
+|---|---|
+| **SIGNED OUT** | Every enabled instance of the provider is signed out. |
+| **ERROR** | No instance is ready or in warning and one reports an error. Also, with no fresh figure left, the limits read failed or a hub that reports the provider errored. |
+| **DOWN** | No enabled instance, or none installed or ready. |
+| **NO ACCESS** | With no fresh figure left, T3 Code needs usage access to read the limits. |
+
+A provider is fine when any enabled instance is installed, ready or in warning,
+and signed in. An old figure alone reads **WEEKLY STALE**.
+
+Pressing the key sends `server.refreshProviders` at once. A press while its
+last refresh is unanswered starts no second one. The deck also asks T3 Code to
+rescan limits every five minutes, and every third of those asks is a full
+refresh that re-checks provider health, so health is at most 15 minutes old.
+
 To render the example without a device or a network connection, run
-`cargo run --release -- preview --config examples/t3-deck.toml --snapshot tests/fixtures/snapshot.json --out target/preview`.
+`cargo run --release -- preview --config examples/t3-deck.toml --snapshot tests/fixtures/controls.json --out target/preview`.
 Preview takes a raw T3 Code shell snapshot or a recording with `snapshot` and
 `serverConfig` objects, as in the fixture. Include `serverConfig` to preview
-weekly usage.
+control faces and weekly usage. The weekly usage sample is in
+`tests/fixtures/snapshot.json`.
 
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
+
+Third-party material, with its license text in [`LICENSES/`](LICENSES):
+
+- The T3 Code control keys adapt Turnkey v1.3.0, copyright Alejandro
+  Martinez ([MIT](LICENSES/turnkey.txt)).
+- The control key glyphs follow Lucide icons, as Turnkey's do
+  ([ISC](LICENSES/lucide.txt)).
+- Attention, usage pooling and protocol rules follow T3 Code, copyright T3
+  Tools Inc. ([MIT](LICENSES/t3code.txt)).

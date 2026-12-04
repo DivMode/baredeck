@@ -12,12 +12,12 @@ keys = [
 
   { type = "overview" },
   { type = "most-urgent" },
-  { type = "empty" },
-  { type = "empty" },
-  { type = "empty" },
+  { type = "new" },
+  { type = "model" },
+  { type = "effort" },
 
-  { type = "empty" },
-  { type = "empty" },
+  { type = "send", template = "continue" },
+  { type = "plan" },
   { type = "weekly-limit", provider = "codex" },
   { type = "weekly-limit", provider = "claudeAgent" },
   { type = "empty" },

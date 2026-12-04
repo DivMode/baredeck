@@ -1,4 +1,5 @@
 mod config;
+mod controls;
 mod device;
 mod render;
 mod service;
@@ -69,16 +70,34 @@ async fn run(config: Config) -> Result<()> {
     let (deck, mut buttons) = device::connect(config.brightness, targets.clone())?;
     let mut controller = Controller::new(deck, keys, targets)?;
     controller.update(None, Instant::now())?;
-    let mut updates = t3::watch(config)?;
+    let mut t3 = t3::watch(config)?;
     loop {
         tokio::select! {
-            result = updates.changed() => {
+            result = t3.views.changed() => {
                 result.context("T3 Code socket reader stopped")?;
-                let shown = updates.borrow_and_update().clone();
+                let shown = t3.views.borrow_and_update().clone();
                 controller.update(shown.as_ref(), Instant::now())?;
             }
             button = buttons.recv() => {
-                let target = button.context("MK.2 button reader stopped")??;
+                match button.context("MK.2 button reader stopped")?? {
+                    device::ButtonEvent::Open(target) => {
+                        open_thread(&target.environment_id, &target.thread_id);
+                        let _ = t3.commands.send(t3::Input::Select(target));
+                    }
+                    device::ButtonEvent::Refresh => {
+                        if let Err(error) = t3.commands.send(t3::Input::Refresh) {
+                            eprintln!("{error}");
+                        }
+                    }
+                    device::ButtonEvent::Control { index, control, thread, held } => {
+                        if let Err(error) = t3.commands.send(t3::Input::Press { index, control, thread, held }) {
+                            eprintln!("{error}");
+                        }
+                    }
+                }
+            }
+            target = t3.opens.recv() => {
+                let target = target.context("T3 Code socket reader stopped")?;
                 open_thread(&target.environment_id, &target.thread_id);
             }
             () = blink_wait(controller.blink_deadline()) => controller.tick(Instant::now())?,
@@ -119,7 +138,7 @@ enum Recording {
     WithConfig {
         snapshot: Snapshot,
         #[serde(rename = "serverConfig")]
-        server_config: ServerConfig,
+        server_config: Box<ServerConfig>,
     },
     Bare(Snapshot),
 }
@@ -131,7 +150,7 @@ fn read_recording(bytes: &[u8]) -> Result<(Shell, Option<ServerConfig>)> {
             Recording::WithConfig {
                 snapshot,
                 server_config,
-            } => (snapshot, Some(server_config)),
+            } => (snapshot, Some(*server_config)),
         };
     let mut shell = Shell::default();
     shell.replace(snapshot)?;
@@ -144,16 +163,21 @@ fn preview(config: &Config, snapshot: &Path, out: &Path) -> Result<()> {
     let recorded_at = shell
         .threads
         .values()
-        .map(|thread| thread.updated_at)
+        .map(|thread| thread.updated_at.stamp)
         .chain(server.as_ref().and_then(ServerConfig::latest_usage_check))
         .max()
         .unwrap_or_else(Stamp::now);
-    let (view, _) = View::derive(&shell.threads, server.as_ref(), recorded_at);
+    let (mut view, _) = View::derive(&shell.threads, server.as_ref(), recorded_at);
+    if let Some(server) = &server {
+        let mut board = controls::Board::default();
+        board.refresh(&shell, server, recorded_at);
+        view.controls = Some(board.panel(&shell, server).view([None; config::KEYS]));
+    }
     let renderer = Renderer::new()?;
     fs::create_dir_all(out).context("create preview directory")?;
     for (index, key) in config.keys.iter().enumerate() {
         let number = index + 1;
-        let face = Face::for_key(*key, Some(&view));
+        let face = Face::for_key(index, *key, Some(&view));
         renderer.png(&face, false, &out.join(format!("key-{number:02}.png")))?;
         let alternate = out.join(format!("key-{number:02}-blink.png"));
         if face.blinks() {

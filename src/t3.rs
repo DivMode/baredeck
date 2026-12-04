@@ -1,11 +1,18 @@
+mod control_rpc;
 pub mod protocol;
+#[cfg(test)]
+mod tests;
 
 use std::{
     fs::File,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixStream},
+    },
     path::Path,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -13,13 +20,16 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use tokio::sync::watch;
+use tokio::sync::{mpsc as async_mpsc, watch};
 use tokio_tungstenite::tungstenite::{self as ws, Message, WebSocket, protocol::WebSocketConfig};
 
 use crate::{
     config::{Config, Key},
+    controls::{Board, Control},
+    device::ThreadLink,
     state::View,
 };
+use control_rpc::ControlSession;
 use protocol::{ConfigItem, ServerConfig, Shell, ShellItem, Stamp};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -34,25 +44,59 @@ const IDLE_TIMEOUT: Duration = SERVER_HEARTBEAT_INTERVAL.saturating_mul(3);
 // (src/core/usage/refresh.ts). Without it the reports age past the 15-minute
 // freshness limit and the weekly-limit keys go stale.
 const LIMITS_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+// A provider's health (installed, signed in, ready) arrives only with a full
+// server.refreshProviders. limitsOnly skips the health checks, so every third
+// scheduled refresh is a full one: a health check every 15 minutes, as
+// Turnkey's refresh-when-stale effectively did.
+const FULL_REFRESH_EVERY: u64 = 3;
+// A press shares a refresh still in flight instead of starting another, so a
+// hammered key cannot run provider health checks back to back.
+const PRESS_REFRESH_WAIT: Duration = Duration::from_secs(15);
 
 type Socket = WebSocket<DeadlineStream>;
 
 struct DeadlineStream {
     stream: TcpStream,
     read_deadline: Instant,
+    wake: Option<UnixStream>,
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // Tungstenite may need several TCP reads to decode one message.
-        let remaining = self
-            .read_deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or(ErrorKind::TimedOut)?;
-        self.stream
-            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
-        self.stream.read(buffer)
+        // Tungstenite can resume a partial frame after WouldBlock. Poll both
+        // descriptors on every underlying read, including mid-frame reads.
+        let mut fds = [
+            libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            let remaining = self
+                .read_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(ErrorKind::TimedOut)?;
+            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: fds is initialized, live and exclusively borrowed for poll.
+            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) } {
+                0 => return Err(ErrorKind::TimedOut.into()),
+                result if result < 0 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+                _ if fds[1].revents != 0 => return Err(ErrorKind::WouldBlock.into()),
+                _ => return self.stream.read(buffer),
+            }
+        }
     }
 }
 
@@ -66,20 +110,110 @@ impl Write for DeadlineStream {
     }
 }
 
-pub fn watch(config: Config) -> Result<watch::Receiver<Option<View>>> {
-    let (sender, receiver) = watch::channel(None);
-    thread::Builder::new()
-        .name("T3 Code socket".into())
-        .spawn(move || reconnect(&config, &sender))
-        .context("start T3 Code socket reader")?;
-    Ok(receiver)
+pub enum Input {
+    Press {
+        index: usize,
+        control: Control,
+        thread: Option<String>,
+        held: Duration,
+    },
+    Select(ThreadLink),
+    Refresh,
 }
 
-fn reconnect(config: &Config, sender: &watch::Sender<Option<View>>) {
+pub struct Commands {
+    sender: mpsc::SyncSender<Input>,
+    wake: UnixStream,
+}
+
+impl Commands {
+    pub fn send(&self, command: Input) -> Result<()> {
+        self.sender
+            .try_send(command)
+            .map_err(|_| anyhow!("T3 Code command queue is unavailable"))?;
+        loop {
+            match (&self.wake).write(&[1]) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error).context("wake T3 Code socket"),
+            }
+        }
+    }
+}
+
+pub struct Connection {
+    pub views: watch::Receiver<Option<View>>,
+    pub commands: Commands,
+    pub opens: async_mpsc::UnboundedReceiver<ThreadLink>,
+}
+
+struct CommandQueue {
+    receiver: mpsc::Receiver<Input>,
+    wake: UnixStream,
+}
+
+fn command_channel() -> io::Result<(Commands, CommandQueue)> {
+    let (writer, reader) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    reader.set_nonblocking(true)?;
+    let (sender, receiver) = mpsc::sync_channel(2 * crate::config::KEYS);
+    Ok((
+        Commands {
+            sender,
+            wake: writer,
+        },
+        CommandQueue {
+            receiver,
+            wake: reader,
+        },
+    ))
+}
+
+impl CommandQueue {
+    fn drain_wake(&self) -> io::Result<()> {
+        let mut buffer = [0; 256];
+        loop {
+            match (&self.wake).read(&mut buffer) {
+                Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+pub fn watch(config: Config) -> Result<Connection> {
+    let (sender, receiver) = watch::channel(None);
+    let (commands, queue) = command_channel().context("create T3 Code command channel")?;
+    let (open_sender, opens) = async_mpsc::unbounded_channel();
+    thread::Builder::new()
+        .name("T3 Code socket".into())
+        .spawn(move || reconnect(&config, &sender, &queue, &open_sender))
+        .context("start T3 Code socket reader")?;
+    Ok(Connection {
+        views: receiver,
+        commands,
+        opens,
+    })
+}
+
+fn reconnect(
+    config: &Config,
+    sender: &watch::Sender<Option<View>>,
+    queue: &CommandQueue,
+    opens: &async_mpsc::UnboundedSender<ThreadLink>,
+) {
     let show_limits = config
         .keys
         .iter()
         .any(|key| matches!(key, Key::WeeklyLimit { .. }));
+    let show_controls = config
+        .keys
+        .iter()
+        .any(|key| Control::for_key(*key).is_some());
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .proxy(None)
@@ -88,9 +222,16 @@ fn reconnect(config: &Config, sender: &watch::Sender<Option<View>>) {
         .into();
     let mut delay = Duration::from_secs(1);
     let mut last_error = String::new();
+    let mut board = Board::default();
     while !sender.is_closed() {
-        let result = connect(&agent, &config.origin, &config.token_file)
-            .and_then(|mut socket| subscribe(&mut socket, sender, show_limits));
+        let result = connect(&agent, &config.origin, &config.token_file).and_then(|mut socket| {
+            // Never replay an input across a disconnect.
+            queue.drain_wake()?;
+            while queue.receiver.try_recv().is_ok() {}
+            socket.get_mut().wake = Some(queue.wake.try_clone()?);
+            let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
+            subscribe(&mut socket, sender, show_limits, queue, controls)
+        });
         if sender.send_if_modified(|previous| previous.take().is_some()) {
             delay = Duration::from_secs(1);
             last_error.clear();
@@ -175,6 +316,7 @@ fn connect(agent: &ureq::Agent, origin: &str, token_file: &Path) -> Result<Socke
     let stream = DeadlineStream {
         stream,
         read_deadline: Instant::now() + IO_TIMEOUT,
+        wake: None,
     };
     // The peer is the loopback T3 Code server this token authenticates. Its
     // initial shell snapshot carries every retained settled thread
@@ -211,10 +353,85 @@ struct Frame<'a> {
     request_id: Option<&'a str>,
     #[serde(borrow)]
     values: Option<Vec<&'a RawValue>>,
+    #[serde(borrow)]
+    exit: Option<&'a RawValue>,
 }
 
 fn request(id: &str, tag: &str, payload: Value) -> Value {
     json!({ "_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": [] })
+}
+
+fn refresh_request(id: &str, full: bool) -> Value {
+    // The config stream above carries the refreshed providers and limits, so
+    // the reply is unused: omitProviders keeps it small. limitsOnly skips
+    // health checks and model discovery.
+    let payload = if full {
+        json!({ "workspaceSnapshotsOnDemand": true, "omitProviders": true })
+    } else {
+        json!({ "limitsOnly": true, "omitProviders": true, "workspaceSnapshotsOnDemand": true })
+    };
+    request(id, "server.refreshProviders", payload)
+}
+
+/// When to ask T3 Code to rescan usage limits and provider health.
+struct Refresher {
+    next: Option<Instant>,
+    scheduled: u64,
+    pressed: u64,
+    in_flight: Option<(String, Instant)>,
+}
+
+impl Refresher {
+    fn new(start: Option<Instant>) -> Self {
+        Self {
+            next: start,
+            scheduled: 0,
+            pressed: 0,
+            in_flight: None,
+        }
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.next
+    }
+
+    /// The scheduled refresh, if one is due: full first, then every third.
+    fn due(&mut self, now: Instant) -> Option<Value> {
+        if self.next.is_none_or(|at| at > now) {
+            return None;
+        }
+        let full = self.scheduled.is_multiple_of(FULL_REFRESH_EVERY);
+        self.scheduled += 1;
+        self.next = Some(now + LIMITS_REFRESH_INTERVAL);
+        Some(refresh_request(&format!("limits-{}", self.scheduled), full))
+    }
+
+    /// A press on a weekly-limit key: a full refresh at once (Turnkey's
+    /// refreshAll), unless one the key started is still in flight.
+    fn press(&mut self, now: Instant) -> Option<Value> {
+        self.next?;
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|(_, until)| now < *until)
+        {
+            return None;
+        }
+        self.pressed += 1;
+        let id = format!("refresh-{}", self.pressed);
+        self.in_flight = Some((id.clone(), now + PRESS_REFRESH_WAIT));
+        Some(refresh_request(&id, true))
+    }
+
+    fn answered(&mut self, id: &str) {
+        if self
+            .in_flight
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == id)
+        {
+            self.in_flight = None;
+        }
+    }
 }
 
 fn send(socket: &mut Socket, message: Value) -> Result<()> {
@@ -227,6 +444,8 @@ fn subscribe(
     socket: &mut Socket,
     sender: &watch::Sender<Option<View>>,
     show_limits: bool,
+    queue: &CommandQueue,
+    mut controls: Option<ControlSession<'_>>,
 ) -> Result<()> {
     send(
         socket,
@@ -253,8 +472,7 @@ fn subscribe(
     let mut idle_by = started + IDLE_TIMEOUT;
     let sync_by = started + SYNC_TIMEOUT;
     // The first refresh goes out as soon as both snapshots have arrived.
-    let mut refresh_by = show_limits.then_some(started);
-    let mut refreshes: u64 = 0;
+    let mut refresher = Refresher::new(show_limits.then_some(started));
     while !sender.is_closed() {
         let now = Instant::now();
         let stamp = Stamp::now();
@@ -267,27 +485,19 @@ fn subscribe(
             now < idle_by,
             "T3 Code sent no WebSocket frames for 60 seconds"
         );
-        if synced && refresh_by.is_some_and(|at| at <= now) {
-            refreshes += 1;
-            // limitsOnly skips health checks and model discovery; the config
-            // stream above carries the rescanned limits, so the reply is unused.
-            send(
-                socket,
-                request(
-                    &format!("limits-{refreshes}"),
-                    "server.refreshProviders",
-                    json!({
-                        "limitsOnly": true,
-                        "omitProviders": true,
-                        "workspaceSnapshotsOnDemand": true
-                    }),
-                ),
-            )?;
-            refresh_by = Some(now + LIMITS_REFRESH_INTERVAL);
+        if synced && let Some(frame) = refresher.due(now) {
+            send(socket, frame)?;
         }
         if synced && (dirty || wake.is_some_and(|wake| wake <= stamp)) {
-            let (view, next_wake) = View::derive(&shell.threads, config.as_ref(), stamp);
+            let (mut view, next_wake) = View::derive(&shell.threads, config.as_ref(), stamp);
             wake = next_wake;
+            if let (Some(controls), Some(config)) = (&mut controls, &config) {
+                wake = wake
+                    .into_iter()
+                    .chain(controls.refresh(&shell, config, stamp))
+                    .min();
+                view.controls = Some(controls.view(&shell, config));
+            }
             dirty = false;
             sender.send_if_modified(|previous| {
                 if previous.as_ref() == Some(&view) {
@@ -298,6 +508,28 @@ fn subscribe(
             });
         }
 
+        queue.drain_wake()?;
+        if let (true, Some(config)) = (synced, &config) {
+            if let Some(controls) = &mut controls {
+                dirty |= controls.expire(now);
+            }
+            // Recompute the visible state between batches of button input.
+            for input in queue.receiver.try_iter().take(crate::config::KEYS) {
+                if matches!(input, Input::Refresh) {
+                    if let Some(frame) = refresher.press(now) {
+                        send(socket, frame)?;
+                    }
+                } else if let Some(controls) = &mut controls {
+                    controls.input(socket, input, &shell, config)?;
+                    dirty = true;
+                }
+            }
+        } else {
+            while queue.receiver.try_recv().is_ok() {}
+        }
+        if dirty && synced {
+            continue;
+        }
         let mut deadline = if synced {
             idle_by
         } else {
@@ -306,8 +538,11 @@ fn subscribe(
         if let Some(wake) = wake {
             deadline = deadline.min(now + stamp.until(wake));
         }
-        if let Some(refresh) = refresh_by.filter(|_| synced) {
+        if let Some(refresh) = refresher.deadline().filter(|_| synced) {
             deadline = deadline.min(refresh);
+        }
+        if let Some(control_deadline) = controls.as_ref().and_then(ControlSession::deadline) {
+            deadline = deadline.min(control_deadline);
         }
         socket.get_mut().read_deadline = deadline;
         let message = match socket.read() {
@@ -367,6 +602,14 @@ fn subscribe(
                 }
                 ("Exit", Some("shell")) => bail!("T3 Code ended the shell subscription"),
                 ("Exit", Some("config")) => bail!("T3 Code ended the config subscription"),
+                ("Exit", Some(id)) => {
+                    refresher.answered(id);
+                    if let (Some(controls), Some(config), Some(exit)) =
+                        (&mut controls, &config, frame.exit)
+                    {
+                        dirty |= controls.reply(socket, id, exit, &shell, config)?;
+                    }
+                }
                 ("Defect" | "ClientProtocolError", _) => bail!("T3 Code RPC protocol error"),
                 _ => {}
             }

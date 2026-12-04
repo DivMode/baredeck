@@ -97,6 +97,7 @@ dependencies = [
  "elgato-streamdeck",
  "fontdue",
  "image",
+ "libc",
  "serde",
  "serde_json",
  "tiny-skia",
