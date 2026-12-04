@@ -88,7 +88,7 @@ pub fn restart() -> Result<bool> {
     Ok(true)
 }
 
-/// Another launchd job that starts baredeck, such as a Nix-managed agent.
+/// Another launchd job that starts BareDeck, such as a Nix-managed agent.
 pub fn other_agent() -> Result<Option<String>> {
     Ok(other_label(&launchctl_list()?).map(str::to_owned))
 }
@@ -103,7 +103,7 @@ fn launchctl_list() -> Result<String> {
     String::from_utf8(output.stdout).context("read launchctl list")
 }
 
-/// Another job that starts baredeck, from `launchctl list` output (columns
+/// Another job that starts BareDeck, from `launchctl list` output (columns
 /// PID, Status, Label).
 fn other_label(list: &str) -> Option<&str> {
     list.lines()
@@ -189,7 +189,7 @@ fn stop(domain: &str) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    bail!("baredeck is still running after launchctl bootout {target}; try again")
+    bail!("BareDeck is still running after launchctl bootout {target}; try again")
 }
 
 fn loaded(target: &str) -> bool {

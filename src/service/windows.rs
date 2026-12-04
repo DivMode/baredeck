@@ -62,7 +62,7 @@ pub fn install(program: &Path, config: &Path) -> Result<Agent> {
     };
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32))
-            .context("write the baredeck login item to the registry");
+            .context("write the BareDeck login item to the registry");
     }
     // Replace a running copy so it picks up the new config or binary.
     stop()?;
@@ -85,7 +85,7 @@ pub fn uninstall() -> Result<bool> {
         };
         if status != 0 && status != ERROR_FILE_NOT_FOUND {
             return Err(io::Error::from_raw_os_error(status as i32))
-                .context("remove the baredeck login item from the registry");
+                .context("remove the BareDeck login item from the registry");
         }
     }
     Ok(stop()? || installed)
@@ -112,7 +112,7 @@ pub fn installed_definition() -> Result<Option<String>> {
     }
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32))
-            .context("read the baredeck login item from the registry");
+            .context("read the BareDeck login item from the registry");
     }
     let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
     let status = unsafe {
@@ -128,7 +128,7 @@ pub fn installed_definition() -> Result<Option<String>> {
     };
     if status != 0 {
         return Err(io::Error::from_raw_os_error(status as i32))
-            .context("read the baredeck login item from the registry");
+            .context("read the BareDeck login item from the registry");
     }
     let length = buffer
         .iter()
@@ -152,13 +152,13 @@ pub fn restart() -> Result<bool> {
         return Ok(false);
     };
     let (program, config) = parse_command_line(&command)
-        .with_context(|| format!("the baredeck login item is not one install wrote: {command}"))?;
+        .with_context(|| format!("the BareDeck login item is not one install wrote: {command}"))?;
     stop()?;
     start(Path::new(program), Path::new(config))?;
     Ok(true)
 }
 
-/// Windows has no other login item that starts baredeck.
+/// Windows has no other login item that starts BareDeck.
 pub fn other_agent() -> Result<Option<String>> {
     Ok(None)
 }
@@ -218,14 +218,14 @@ fn stop() -> Result<bool> {
     // The supervisor creates the event before the mutex, so it exists.
     let event = Handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(STOP).as_ptr()) });
     if event.0.is_null() || unsafe { SetEvent(event.0) } == 0 {
-        return Err(io::Error::last_os_error()).context("ask baredeck to stop");
+        return Err(io::Error::last_os_error()).context("ask BareDeck to stop");
     }
     match unsafe { WaitForSingleObject(running.0, STOP_TIMEOUT_MS) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => {
             unsafe { ReleaseMutex(running.0) };
             Ok(true)
         }
-        _ => bail!("baredeck is still running after it was asked to stop; try again"),
+        _ => bail!("BareDeck is still running after it was asked to stop; try again"),
     }
 }
 
@@ -236,25 +236,25 @@ pub fn supervise(config: &Path) -> Result<()> {
     // Create the stop event before the mutex: `stop` finds the mutex first.
     let stop_event = Handle(unsafe { CreateEventW(ptr::null(), 1, 0, wide(STOP).as_ptr()) });
     if stop_event.0.is_null() {
-        return Err(io::Error::last_os_error()).context("create the baredeck stop event");
+        return Err(io::Error::last_os_error()).context("create the BareDeck stop event");
     }
     if !Handle(unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(RUNNING).as_ptr()) })
         .0
         .is_null()
     {
-        bail!("baredeck is already running at login");
+        bail!("BareDeck is already running at login");
     }
     // A stop left over from before is not meant for this supervisor. Clear it
     // before the mutex exists: `stop` cannot ask before it finds the mutex.
     unsafe { ResetEvent(stop_event.0) };
     let running = Handle(unsafe { CreateMutexW(ptr::null(), 1, wide(RUNNING).as_ptr()) });
     if running.0.is_null() {
-        return Err(io::Error::last_os_error()).context("create the baredeck running mutex");
+        return Err(io::Error::last_os_error()).context("create the BareDeck running mutex");
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        bail!("baredeck is already running at login");
+        bail!("BareDeck is already running at login");
     }
-    let program = env::current_exe().context("find the baredeck executable")?;
+    let program = env::current_exe().context("find the BareDeck executable")?;
     let log = log_path()?;
     loop {
         // Like launchd and systemd, keep trying: a failed start (the binary
@@ -262,7 +262,7 @@ pub fn supervise(config: &Path) -> Result<()> {
         match run_once(&program, config, &log, &stop_event) {
             Ok(true) => break,
             Ok(false) => {}
-            Err(error) => append_to_log(&log, &format!("baredeck: {error:#}\n")),
+            Err(error) => append_to_log(&log, &format!("BareDeck: {error:#}\n")),
         }
         if unsafe { WaitForSingleObject(stop_event.0, RESTART_DELAY_MS) } == WAIT_OBJECT_0 {
             break;

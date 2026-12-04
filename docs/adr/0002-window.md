@@ -1,12 +1,16 @@
-# ADR 0002: The baredeck window, which edits deck.toml
+# ADR 0002: The BareDeck window, which edits deck.toml
 
 - Status: accepted
 - Date: 2026-12-03
 - Amended: 2026-12-04, the window and the deck are one program (#11):
   decisions 2 and 11 and the first consequence.
-- Amended: 2026-12-04, the product has one name, baredeck (#16): the window
+- Amended: 2026-12-04, the product has one name, BareDeck (#16): the window
   has no name of its own, `baredeck` with no command opens it, and on macOS
-  the program ships as `baredeck.app`.
+  the program ships as `BareDeck.app`.
+- Amended: 2026-12-04, the name is written BareDeck wherever people read it
+  (the app, its window, menus and prose), like OpenDeck; what people type or
+  machines read stays lowercase: the `baredeck` command, crate, Homebrew
+  formula, repository and `~/.config/baredeck`.
 
 ## Context
 
@@ -23,7 +27,7 @@ document the deck in its comments, like infrastructure as code.
    change is a field a person can also edit by hand with the same effect:
    `keys`, `brightness` and `start_at_login`. Window size and position are not
    kept anywhere.
-2. **One crate, one program.** baredeck is one product, so it is one
+2. **One crate, one program.** BareDeck is one product, so it is one
    package building one binary, `baredeck`. With no command, or as
    `baredeck --config <path>`, it opens the window; `baredeck run
    --config <path>` is the deck, and `preview` and `service` are unchanged.
@@ -32,7 +36,7 @@ document the deck in its comments, like infrastructure as code.
    the main thread, so only `run` builds the deck's single-threaded Tokio
    runtime. (Originally the window was a separate workspace member and binary,
    sharing a library with the daemon.) On macOS the binary ships inside
-   `baredeck.app`, whose `Contents/MacOS/baredeck` is the same program;
+   `BareDeck.app`, whose `Contents/MacOS/baredeck` is the same program;
    opening the app passes no arguments, so it opens the window.
 3. **Keys drawn by the daemon's renderer.** Each face is drawn by
    `render::Renderer` and returned as PNG bytes with every pixel enlarged to a
@@ -117,7 +121,7 @@ document the deck in its comments, like infrastructure as code.
   hidapi. About 12 MB on disk and 1 MB of memory buy one install, one
   program on the login item, and no second binary to go missing. Had memory
   risen materially, the fallback was one package building two binaries.
-- Building baredeck now needs what the window needs: the Xcode Command Line Tools
+- Building BareDeck now needs what the window needs: the Xcode Command Line Tools
   on macOS, and the X11, Wayland, xkbcommon, fontconfig and Vulkan
   development packages on Linux.
 - The window shows a blinking key in one frame only.

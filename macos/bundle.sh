@@ -1,10 +1,10 @@
 #!/bin/sh
-# Wraps a built baredeck binary in baredeck.app: the one layout the release and
+# Wraps a built baredeck binary in BareDeck.app: the one layout the release and
 # Nix both install. Needs rsvg-convert (librsvg) and iconutil.
-# Usage: macos/bundle.sh <binary> <directory to put baredeck.app in>
+# Usage: macos/bundle.sh <binary> <directory to put BareDeck.app in>
 set -eu
 binary=$1
-app=$2/baredeck.app
+app=$2/BareDeck.app
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 

@@ -1,4 +1,4 @@
-//! The baredeck window: the deck as the hardware shows it, a panel that explains
+//! The BareDeck window: the deck as the hardware shows it, a panel that explains
 //! and edits the selected key, and Save.
 
 use std::{cell::Cell, env, io, path::PathBuf, rc::Rc, sync::Arc};
@@ -296,7 +296,7 @@ impl AppView {
                 Err(SaveError::ChangedOnDisk) => {
                     deck.conflict = true;
                     deck.notice = Some((
-                        "deck.toml was changed outside baredeck. Reload it to see those changes; your unsaved changes here are then discarded.".into(),
+                        "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.".into(),
                         AMBER,
                     ));
                     cx.notify();
@@ -402,7 +402,7 @@ impl AppView {
 }
 
 fn offline_status() -> String {
-    "T3 Code is not connected. Open T3 Code; baredeck connects by itself.".into()
+    "T3 Code is not connected. Open T3 Code; BareDeck connects by itself.".into()
 }
 
 /// After a save: make the login item match `start_at_login`, then, when the
@@ -410,21 +410,21 @@ fn offline_status() -> String {
 fn apply_login_item(path: &std::path::Path, changed: bool) -> Result<&'static str> {
     Ok(
         match service::apply(
-            || env::current_exe().context("find the baredeck program"),
+            || env::current_exe().context("find the BareDeck program"),
             path,
         )? {
             Applied::Installed(_) => {
-                "Saved. baredeck now starts at login and is running this deck."
+                "Saved. BareDeck now starts at login and is running this deck."
             }
             Applied::OtherDeck => {
-                "Saved. Something else starts baredeck at login (another deck file or login item), so it was left as it is; the deck shows this change once that one restarts."
+                "Saved. Something else starts BareDeck at login (another deck file or login item), so it was left as it is; the deck shows this change once that one restarts."
             }
-            Applied::Uninstalled => "Saved. baredeck is stopped and no longer starts at login.",
+            Applied::Uninstalled => "Saved. BareDeck is stopped and no longer starts at login.",
             Applied::Unchanged { running: true } if changed => {
                 service::restart()?;
                 "Saved. The deck restarted to show the change."
             }
-            Applied::Unchanged { running: true } => "Saved. baredeck starts at login.",
+            Applied::Unchanged { running: true } => "Saved. BareDeck starts at login.",
             Applied::Unchanged { running: false } => "Saved.",
         },
     )
@@ -445,7 +445,7 @@ fn first_run(path: &std::path::Path, start: bool) -> Result<(String, u32)> {
     Ok(match apply_login_item(path, true) {
         Ok(message) => (message.replace("Saved. ", "Connected. "), MUTED),
         Err(error) => (
-            format!("Connected, but baredeck could not be set to start at login: {error:#}"),
+            format!("Connected, but BareDeck could not be set to start at login: {error:#}"),
             RED,
         ),
     })
@@ -565,7 +565,7 @@ impl Render for AppView {
                     .child(text(14., MUTED).child(format!("{}", self.path.display())))
                     .child(text(14., RED).child(error.clone()))
                     .child(text(14., MUTED).child(
-                        "Fix the file and come back to this window; baredeck reads it again.",
+                        "Fix the file and come back to this window; BareDeck reads it again.",
                     ))
                     .into_any_element(),
             };
@@ -588,7 +588,7 @@ impl Render for AppView {
                     .child(
                         text(13., MUTED)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("baredeck"),
+                            .child("BareDeck"),
                     ),
             )
             .child(div().flex_1().flex().flex_col().min_h(px(0.)).child(body))
@@ -615,7 +615,7 @@ impl AppView {
                     .gap(px(18.))
                     .child(text(24., TEXT).font_weight(FontWeight::BOLD).child("Set up your Stream Deck"))
                     .child(text(14., MUTED).line_height(relative(1.5)).child(
-                        "baredeck shows your T3 Code threads on the deck. To do that it needs permission from T3 Code, which stays on this Mac.",
+                        "BareDeck shows your T3 Code threads on the deck. To do that it needs permission from T3 Code, which stays on this Mac.",
                     ))
                     .child(text(12., MUTED).child(format!("The deck will be saved as {}", self.path.display())))
                     .child(
@@ -664,7 +664,7 @@ impl AppView {
                 .gap(px(2.))
                 .child(text(14., AMBER).font_weight(FontWeight::SEMIBOLD).child("This deck is managed elsewhere"))
                 .child(text(13., TEXT).child(format!(
-                    "{} can't be changed from baredeck, so editing is off. Click any key to see what it does.",
+                    "{} can't be changed from BareDeck, so editing is off. Click any key to see what it does.",
                     self.path.display()
                 )))
         });

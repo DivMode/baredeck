@@ -1,6 +1,6 @@
 name: release
 
-# A `v*` tag releases baredeck: baredeck.app for macOS and binaries for
+# A `v*` tag releases baredeck: BareDeck.app for macOS and binaries for
 # Linux on a GitHub release (the DivMode Homebrew tap installs those), then
 # the crate on crates.io through trusted publishing, so no registry token is
 # stored anywhere. crates.io accepts only this workflow file, in this repository,
@@ -71,7 +71,7 @@ jobs:
         run: brew install librsvg
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
-      # On macOS the program ships as baredeck.app, ad-hoc signed; the
+      # On macOS the program ships as BareDeck.app, ad-hoc signed; the
       # command is its Contents/MacOS/baredeck.
       - name: Package
         run: |
@@ -81,8 +81,8 @@ jobs:
           mkdir "$name"
           if [[ "$RUNNER_OS" == macOS ]]; then
             macos/bundle.sh "$binary" "$name"
-            codesign --force --sign - "$name/baredeck.app"
-            codesign --verify --strict "$name/baredeck.app"
+            codesign --force --sign - "$name/BareDeck.app"
+            codesign --verify --strict "$name/BareDeck.app"
           else
             cp "$binary" "$name/"
           fi
