@@ -168,11 +168,6 @@ pub fn apply(program: impl FnOnce() -> Result<PathBuf>, config: &Path) -> Result
     })
 }
 
-/// Whether baredeck's own login item is installed.
-pub fn installed() -> Result<bool> {
-    Ok(platform::installed_definition()?.is_some())
-}
-
 /// Restarts baredeck so it reads its config again. False when it is not
 /// installed.
 pub fn restart() -> Result<bool> {

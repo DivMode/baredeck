@@ -60,7 +60,8 @@ and the T3 Code desktop app running on the same computer (it serves on
 `http://127.0.0.1:3773`). The easiest way in is Studio (below), which does
 steps 2 and 3 for you.
 
-1. Install baredeck: `cargo install --path .` from a checkout. On Linux, also
+1. Install baredeck: `cargo install --locked --path .` from a checkout
+   (`--locked` keeps the dependency versions CI tested). On Linux, also
    install `libudev-dev` (or your distribution's equivalent) and
    `pkg-config` first, and let your user reach the Stream Deck with this udev
    rule, saved as `/etc/udev/rules.d/70-streamdeck.rules`; then unplug the deck
@@ -111,7 +112,7 @@ an unreachable T3 Code, or another app holding the deck.
 ### Start at login
 
 baredeck has no window, so nothing launches it unless you ask. Install the
-binary somewhere stable (`cargo install --path .` puts it in `~/.cargo/bin`),
+binary somewhere stable (`cargo install --locked --path .` puts it in `~/.cargo/bin`),
 then run:
 
 ```sh
@@ -156,7 +157,7 @@ edited values and keeps your comments and layout. If the file changed since
 Studio read it, Save refuses and offers to reload it.
 
 ```sh
-cargo install --path . && cargo install --path studio
+cargo install --locked --path . && cargo install --locked --path studio
 baredeck-studio                      # ~/.config/baredeck/deck.toml
 baredeck-studio --config path/to/deck.toml
 ```

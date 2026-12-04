@@ -138,8 +138,13 @@ pub fn installed_definition() -> Result<Option<String>> {
 }
 
 /// Whether a `Run` value written by `install` runs this absolute config.
+/// Windows paths ignore case, so `c:\deck.toml` is `C:\deck.toml`.
 pub fn runs_config(command: &str, config: &Path) -> bool {
-    command.contains(&format!(" run --config \"{}\" ", config.display()))
+    parse_command_line(command).is_some_and(|(_, installed)| {
+        config
+            .to_str()
+            .is_some_and(|config| installed.eq_ignore_ascii_case(config))
+    })
 }
 
 pub fn restart() -> Result<bool> {
@@ -233,8 +238,6 @@ pub fn supervise(config: &Path) -> Result<()> {
     if stop_event.0.is_null() {
         return Err(io::Error::last_os_error()).context("create the baredeck stop event");
     }
-    // Only a stop sent after this supervisor took the mutex is meant for it.
-    unsafe { ResetEvent(stop_event.0) };
     let running = Handle(unsafe { CreateMutexW(ptr::null(), 1, wide(RUNNING).as_ptr()) });
     if running.0.is_null() {
         return Err(io::Error::last_os_error()).context("create the baredeck running mutex");
@@ -242,43 +245,65 @@ pub fn supervise(config: &Path) -> Result<()> {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         bail!("baredeck is already running at login");
     }
+    // Only a stop sent after this supervisor took the mutex is meant for it.
+    unsafe { ResetEvent(stop_event.0) };
     let program = env::current_exe().context("find the baredeck executable")?;
     let log = log_path()?;
+    loop {
+        // Like launchd and systemd, keep trying: a failed start (the binary
+        // being replaced, the log locked) is retried after the delay.
+        match run_once(&program, config, &log, &stop_event) {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(error) => append_to_log(&log, &format!("baredeck: {error:#}\n")),
+        }
+        if unsafe { WaitForSingleObject(stop_event.0, RESTART_DELAY_MS) } == WAIT_OBJECT_0 {
+            break;
+        }
+    }
+    unsafe { ReleaseMutex(running.0) };
+    Ok(())
+}
+
+/// Runs the deck until it exits (false) or a stop is asked for (true).
+fn run_once(program: &Path, config: &Path, log: &Path, stop_event: &Handle) -> Result<bool> {
     fs::create_dir_all(log.parent().context("log path")?)
         .with_context(|| format!("create {}", log.display()))?;
-    let result = (|| loop {
-        let output = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .with_context(|| format!("open {}", log.display()))?;
-        let mut child = Command::new(&program)
-            .args([
-                OsStr::new("run"),
-                OsStr::new("--config"),
-                config.as_os_str(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output)
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .with_context(|| format!("start {}", program.display()))?;
-        let handles: [HANDLE; 2] = [stop_event.0, child.as_raw_handle()];
-        let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-        if woke == WAIT_OBJECT_0 {
-            // Asked to stop: the child is ours, started above.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(());
-        }
-        child.wait()?;
-        if unsafe { WaitForSingleObject(stop_event.0, RESTART_DELAY_MS) } == WAIT_OBJECT_0 {
-            return Ok(());
-        }
-    })();
-    unsafe { ReleaseMutex(running.0) };
-    result
+    let output = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .with_context(|| format!("open {}", log.display()))?;
+    let mut child = Command::new(program)
+        .args([
+            OsStr::new("run"),
+            OsStr::new("--config"),
+            config.as_os_str(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(output)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .with_context(|| format!("start {}", program.display()))?;
+    let handles: [HANDLE; 2] = [stop_event.0, child.as_raw_handle()];
+    let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+    if woke == WAIT_OBJECT_0 {
+        // Asked to stop: the child is ours, started above.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(true);
+    }
+    child.wait().context("wait for the deck")?;
+    Ok(false)
+}
+
+fn append_to_log(log: &Path, line: &str) {
+    use std::io::Write;
+    let _ = fs::create_dir_all(log.parent().unwrap_or(log));
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log) {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 /// A console program started at login gets a console window of its own. Leave
@@ -319,6 +344,10 @@ mod tests {
             r#""C:\Users\me\.cargo\bin\baredeck.exe" run --config "C:\Users\me\R&D decks\deck.toml" --keep-alive"#
         );
         assert!(runs_config(&command, deck));
+        assert!(runs_config(
+            &command,
+            Path::new(r"c:\users\ME\r&d decks\deck.toml")
+        ));
         assert!(!runs_config(
             &command,
             Path::new(r"C:\Users\me\R&D decks\other.toml")

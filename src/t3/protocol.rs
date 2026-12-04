@@ -31,7 +31,7 @@ impl Stamp {
         Self(self.0 + duration.as_millis() as i64)
     }
 
-    fn parse(raw: &str) -> Option<(Self, toml::value::Date)> {
+    pub fn from_iso(raw: &str) -> Option<Self> {
         use toml::value::Offset;
         let value: toml::value::Datetime = raw.parse().ok()?;
         let (date, time, offset) = (value.date?, value.time?, value.offset?);
@@ -54,34 +54,28 @@ impl Stamp {
             + i64::from(time.hour) * 3600
             + (i64::from(time.minute) - offset) * 60
             + i64::from(time.second.unwrap_or_default());
-        Some((
-            Self(seconds * 1000 + i64::from(time.nanosecond.unwrap_or_default() / 1_000_000)),
-            date,
+        Some(Self(
+            seconds * 1000 + i64::from(time.nanosecond.unwrap_or_default() / 1_000_000),
         ))
     }
 
-    pub fn from_iso(raw: &str) -> Option<Self> {
-        Self::parse(raw).map(|(stamp, _)| stamp)
-    }
-
-    pub fn month_day(self, _wire_date: toml::value::Date) -> Option<String> {
+    /// The local calendar day of this instant, such as "Dec 8".
+    pub fn month_day(self) -> Option<String> {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        #[cfg(target_os = "macos")]
         let (month, day) = local_month_day(self.0.div_euclid(1000))?;
-        #[cfg(not(target_os = "macos"))]
-        let (month, day) = (usize::from(_wire_date.month - 1), i32::from(_wire_date.day));
         Some(format!("{} {day}", MONTHS.get(month)?))
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
     use std::ffi::{c_char, c_int, c_long};
     use std::mem::MaybeUninit;
 
-    // Darwin's <_time.h> struct tm, including its UTC offset and zone fields.
+    // struct tm as Darwin's <_time.h> and glibc's and musl's <time.h> lay it out,
+    // including the UTC offset and zone fields.
     #[repr(C)]
     struct Tm {
         second: c_int,
@@ -111,6 +105,32 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
         result.assume_init()
     };
     Some((usize::try_from(local.month).ok()?, local.day))
+}
+
+#[cfg(windows)]
+fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
+    use windows_sys::Win32::{
+        Foundation::{FILETIME, SYSTEMTIME},
+        System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+    };
+
+    // FILETIME counts 100-nanosecond intervals since 1601-01-01 UTC.
+    let ticks = u64::try_from(epoch_seconds.checked_add(11_644_473_600)?)
+        .ok()?
+        .checked_mul(10_000_000)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
+    let mut local = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
+    // Both calls read and write only these live structs; a null zone means
+    // the zone the user chose in Windows settings.
+    let converted = unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    converted.then(|| (usize::from(local.wMonth) - 1, i32::from(local.wDay)))
 }
 
 impl<'de> Deserialize<'de> for Stamp {
@@ -711,7 +731,7 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn reset(&self) -> Option<(Stamp, toml::value::Date)> {
-        Stamp::parse(self.resets_at.as_deref()?)
+    pub fn reset(&self) -> Option<Stamp> {
+        Stamp::from_iso(self.resets_at.as_deref()?)
     }
 }

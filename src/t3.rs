@@ -7,6 +7,7 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
+    num::NonZeroUsize,
     path::Path,
     sync::{
         Arc,
@@ -85,6 +86,8 @@ struct DeadlineStream {
     read_deadline: Instant,
     /// Set by `wake_on`: the poller this stream is registered with.
     wake: Option<Arc<Wake>>,
+    /// Room for the one event this stream waits for, kept between reads.
+    events: Events,
 }
 
 impl DeadlineStream {
@@ -93,6 +96,7 @@ impl DeadlineStream {
             stream,
             read_deadline,
             wake: None,
+            events: Events::with_capacity(NonZeroUsize::MIN),
         }
     }
 
@@ -126,7 +130,6 @@ impl Read for DeadlineStream {
         // Tungstenite can resume a partial frame after WouldBlock. Check for a
         // key press on every underlying read, including mid-frame reads.
         if let Some(wake) = &self.wake {
-            let mut events = Events::new();
             loop {
                 if wake.pending.swap(false, Ordering::SeqCst) {
                     return Err(ErrorKind::WouldBlock.into());
@@ -135,14 +138,14 @@ impl Read for DeadlineStream {
                 // Registrations are one-shot: arm it again for this wait.
                 wake.poller
                     .modify(&self.stream, Event::readable(SOCKET_KEY))?;
-                events.clear();
-                wake.poller.wait(&mut events, Some(remaining))?;
+                self.events.clear();
+                wake.poller.wait(&mut self.events, Some(remaining))?;
                 // A press that arrived with data still goes first; the data
                 // waits in the socket for the next read.
                 if wake.pending.swap(false, Ordering::SeqCst) {
                     return Err(ErrorKind::WouldBlock.into());
                 }
-                if !events.is_empty() {
+                if !self.events.is_empty() {
                     break;
                 }
                 // Timed out, or woken with nothing to do: check the deadline.

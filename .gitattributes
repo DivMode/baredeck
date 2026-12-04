@@ -1,0 +1,3 @@
+# LF everywhere: tests compare files byte for byte, and include_str! takes
+# them as checked out.
+* text=auto eol=lf
