@@ -76,7 +76,9 @@ desktop app running on this Mac (it serves on `http://127.0.0.1:3773`).
    where you can revoke it; issue a new one before it expires.
 3. Copy [the example config](examples/t3-deck.toml) to
    `~/.config/baredeck/deck.toml` and set `token_file = "token"`; a relative
-   path is resolved beside the config. Use `[::1]` in `origin` for IPv6.
+   path is resolved beside the config, and `~/` is your home folder, so a
+   deck kept in a shared repository can say `token_file =
+   "~/.config/baredeck/token"`. Use `[::1]` in `origin` for IPv6.
 4. Quit any other application using the Stream Deck, such as Elgato's app or
    OpenDeck, then run `baredeck run --config ~/.config/baredeck/deck.toml`.
 

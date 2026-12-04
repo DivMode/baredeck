@@ -58,7 +58,7 @@ pub fn handle(service: Service) -> Result<()> {
                 Applied::Installed(agent) => print_installed(&agent),
                 Applied::OtherDeck => {
                     println!(
-                        "baredeck starts at login with a different deck file; left it as it is."
+                        "Something else starts baredeck at login (another deck file or login item); left it as it is."
                     );
                 }
                 Applied::Uninstalled => {
@@ -93,7 +93,8 @@ pub struct Agent {
 pub enum Applied {
     Installed(Agent),
     Uninstalled,
-    /// The agent runs a different deck file, so this one leaves it alone.
+    /// The deck that starts at login is another file or another login item
+    /// (a Nix-managed agent, say), so this one leaves it alone.
     OtherDeck,
     /// It already matched; `running` says whether the agent is installed.
     Unchanged {
@@ -168,6 +169,9 @@ pub fn apply(program: impl FnOnce() -> Result<PathBuf>, config: &Path) -> Result
         // A loaded agent whose plist cannot be read is not known to be ours.
         let text = fs::read_to_string(&plist).unwrap_or_default();
         Some(runs_config(&text, config)?)
+    } else if wanted && other_agent(&launchctl_list()?).is_some() {
+        // Another login item, such as a Nix-managed agent, owns the deck.
+        Some(false)
     } else {
         None
     };

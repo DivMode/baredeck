@@ -1,4 +1,6 @@
 use std::{
+    env,
+    ffi::OsStr,
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -100,9 +102,44 @@ impl Config {
         };
         ensure!(ip.is_loopback(), "origin must use a loopback address");
         config.origin = format!("http://{}", SocketAddr::new(ip, port));
-        if let Some(directory) = path.parent() {
-            config.token_file = directory.join(config.token_file);
-        }
+        config.token_file =
+            resolve_token_file(&config.token_file, path, env::var_os("HOME").as_deref())?;
         Ok(config)
+    }
+}
+
+/// Where the token file is: `~/…` is in the home directory, so a deck kept in
+/// a shared repository can name it without a user name; any other relative
+/// path is beside the config.
+fn resolve_token_file(token_file: &Path, config: &Path, home: Option<&OsStr>) -> Result<PathBuf> {
+    if let Ok(rest) = token_file.strip_prefix("~") {
+        let home = home.context("token_file starts with ~ but HOME is not set")?;
+        return Ok(Path::new(home).join(rest));
+    }
+    Ok(match config.parent() {
+        Some(directory) => directory.join(token_file),
+        None => token_file.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_file_is_found_in_home_beside_the_config_or_where_it_says() -> Result<()> {
+        let config = Path::new("/decks/deck.toml");
+        let home = Some(OsStr::new("/Users/me"));
+        let resolve = |token: &str| resolve_token_file(Path::new(token), config, home);
+        assert_eq!(
+            resolve("~/.config/baredeck/token")?,
+            Path::new("/Users/me/.config/baredeck/token")
+        );
+        assert_eq!(resolve("token")?, Path::new("/decks/token"));
+        assert_eq!(resolve("/secrets/token")?, Path::new("/secrets/token"));
+        // Only `~` itself is the home directory, never `~name`.
+        assert_eq!(resolve("~other/token")?, Path::new("/decks/~other/token"));
+        assert!(resolve_token_file(Path::new("~/token"), config, None).is_err());
+        Ok(())
     }
 }

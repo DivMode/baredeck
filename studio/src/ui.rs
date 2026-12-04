@@ -424,7 +424,7 @@ fn apply_login_item(path: &std::path::Path, changed: bool) -> Result<&'static st
     Ok(match service::apply(daemon_program, path)? {
         Applied::Installed(_) => "Saved. baredeck now starts at login and is running this deck.",
         Applied::OtherDeck => {
-            "Saved. baredeck starts at login with a different deck file, so it was left as it is."
+            "Saved. Something else starts baredeck at login (another deck file or login item), so it was left as it is; the deck shows this change once that one restarts."
         }
         Applied::Uninstalled => "Saved. baredeck is stopped and no longer starts at login.",
         Applied::Unchanged { running: true } if changed => {
