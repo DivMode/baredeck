@@ -1,11 +1,3 @@
-mod config;
-mod controls;
-mod device;
-mod render;
-mod service;
-mod state;
-mod t3;
-
 use std::{
     fs,
     future::pending,
@@ -17,6 +9,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio::time::{self, Instant};
 
+use baredeck::{config, controls, device, render, service, state, t3};
 use config::Config;
 use render::Renderer;
 use serde::Deserialize;
@@ -70,7 +63,7 @@ async fn run(config: Config) -> Result<()> {
     let (deck, mut buttons) = device::connect(config.brightness, targets.clone())?;
     let mut controller = Controller::new(deck, keys, targets)?;
     controller.update(None, Instant::now())?;
-    let mut t3 = t3::watch(config)?;
+    let mut t3 = t3::watch(config, t3::Role::Deck)?;
     loop {
         tokio::select! {
             result = t3.views.changed() => {

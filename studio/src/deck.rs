@@ -1,0 +1,364 @@
+//! deck.toml is the deck. Studio reads what it shows from the file and writes
+//! back only the values that were edited, in place, so comments, ordering and
+//! formatting written by hand survive a save.
+
+use std::{
+    fs::{self, OpenOptions},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use baredeck::config::{Config, KEYS, Key};
+use toml_edit::{DocumentMut, Item, Value};
+
+/// The fields of deck.toml that Studio edits.
+#[derive(Clone, Copy, Debug)]
+pub struct Edits {
+    pub keys: [Key; KEYS],
+    pub brightness: u8,
+    pub start_at_login: bool,
+}
+
+impl Edits {
+    pub fn same(&self, other: &Self) -> bool {
+        self.brightness == other.brightness
+            && self.start_at_login == other.start_at_login
+            && self
+                .keys
+                .iter()
+                .zip(&other.keys)
+                .all(|(a, b)| same_key(a, b))
+    }
+}
+
+pub fn same_key(a: &Key, b: &Key) -> bool {
+    format!("{a:?}") == format!("{b:?}")
+}
+
+/// The config file as Studio last read or wrote it.
+pub struct DeckFile {
+    pub path: PathBuf,
+    /// The exact contents, to tell whether something else changed the file.
+    text: String,
+    document: DocumentMut,
+    pub saved: Edits,
+}
+
+/// Why a save did not happen.
+#[derive(Debug)]
+pub enum SaveError {
+    /// The file on disk is no longer what Studio loaded.
+    ChangedOnDisk,
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SaveError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl DeckFile {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path).context("read deck config")?;
+        Self::parse(path, text)
+    }
+
+    fn parse(path: &Path, text: String) -> Result<Self> {
+        let document: DocumentMut = text.parse().context("parse deck config")?;
+        let config: Config =
+            toml_edit::de::from_document(document.clone()).context("parse deck config")?;
+        ensure!(config.brightness <= 100, "brightness must be in 0..=100");
+        Ok(Self {
+            path: path.to_owned(),
+            text,
+            document,
+            saved: Edits {
+                keys: config.keys,
+                brightness: config.brightness,
+                start_at_login: config.start_at_login,
+            },
+        })
+    }
+
+    /// Whether the file on disk still holds what Studio loaded.
+    pub fn unchanged_on_disk(&self) -> Result<bool> {
+        Ok(fs::read(&self.path).context("read deck config")? == self.text.as_bytes())
+    }
+
+    /// Writes `edits`, changing only the values that differ from the file,
+    /// and refuses when the file changed since it was loaded.
+    pub fn save(&mut self, edits: &Edits) -> Result<(), SaveError> {
+        if !self.unchanged_on_disk()? {
+            return Err(SaveError::ChangedOnDisk);
+        }
+        let mut document = self.document.clone();
+        if edits.brightness != self.saved.brightness {
+            replace_value(
+                &mut document["brightness"],
+                i64::from(edits.brightness).into(),
+            )?;
+        }
+        if edits.start_at_login != self.saved.start_at_login {
+            match document.get_mut("start_at_login") {
+                Some(item) => replace_value(item, edits.start_at_login.into())?,
+                None => document["start_at_login"] = toml_edit::value(edits.start_at_login),
+            }
+        }
+        for (index, key) in edits.keys.iter().enumerate() {
+            if !same_key(key, &self.saved.keys[index]) {
+                set_key(&mut document, index, key)?;
+            }
+        }
+        let text = document.to_string();
+        let saved = Self::parse(&self.path, text.clone())?;
+        write_atomically(&self.path, &text)?;
+        *self = saved;
+        Ok(())
+    }
+}
+
+/// Replaces a value, keeping the comments and spacing around it.
+fn replace_value(item: &mut Item, mut value: Value) -> Result<()> {
+    let old = item
+        .as_value_mut()
+        .context("deck config value is not a plain value")?;
+    *value.decor_mut() = old.decor().clone();
+    *old = value;
+    Ok(())
+}
+
+fn set_key(document: &mut DocumentMut, index: usize, key: &Key) -> Result<()> {
+    // The same Serialize the config types derive, so the text loads back.
+    let table = toml_edit::ser::to_document(key)
+        .map_err(|error| anyhow!("write key {}: {error}", index + 1))?
+        .as_table()
+        .clone();
+    match &mut document["keys"] {
+        Item::Value(Value::Array(array)) => {
+            ensure!(index < array.len(), "deck config has too few keys");
+            let mut inline = table.into_inline_table();
+            inline.fmt();
+            // Keeps the element's surrounding comments and spacing.
+            array.replace(index, inline);
+        }
+        Item::ArrayOfTables(tables) => {
+            let old = tables
+                .get_mut(index)
+                .context("deck config has too few keys")?;
+            // Replace values in place, so a comment on a line that stays
+            // (such as `type = …`) survives.
+            let gone: Vec<String> = old
+                .iter()
+                .map(|(name, _)| name.to_owned())
+                .filter(|name| !table.contains_key(name))
+                .collect();
+            for name in gone {
+                old.remove(&name);
+            }
+            for (name, value) in table.iter() {
+                if let (Some(item), Some(new)) = (old.get_mut(name), value.as_value()) {
+                    replace_value(item, new.clone())?;
+                    continue;
+                }
+                old.insert(name, value.clone());
+            }
+        }
+        _ => bail!("deck config keys are not a list"),
+    }
+    Ok(())
+}
+
+/// Writes `deck.toml.new` beside the config, then renames it over the
+/// original, so a reader never sees a half-written file.
+pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
+    let name = path
+        .file_name()
+        .context("deck config path has no file name")?;
+    let mut temporary = name.to_owned();
+    temporary.push(".new");
+    let temporary = path.with_file_name(temporary);
+    // The new file keeps the old one's permissions.
+    let permissions = fs::metadata(path).ok().map(|meta| meta.permissions());
+    let result = fs::write(&temporary, text)
+        .and_then(|()| OpenOptions::new().write(true).open(&temporary)?.sync_all())
+        .and_then(|()| match permissions {
+            Some(permissions) => fs::set_permissions(&temporary, permissions),
+            None => Ok(()),
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("write {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Whether Studio may change this config. A config Studio cannot write, or a
+/// link to one kept elsewhere (Home Manager links into the read-only Nix
+/// store), is managed outside Studio; saving would replace the link.
+pub fn writable(path: &Path) -> bool {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    let file_writable = OpenOptions::new().write(true).open(path).is_ok();
+    let directory = match path.parent() {
+        Some(directory) if !directory.as_os_str().is_empty() => directory,
+        _ => Path::new("."),
+    };
+    let directory_writable =
+        fs::metadata(directory).is_ok_and(|meta| !meta.permissions().readonly());
+    !is_link && file_writable && directory_writable
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use baredeck::config::{Count, Provider};
+
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
+
+    fn scratch(name: &str) -> Result<PathBuf> {
+        let directory =
+            std::env::temp_dir().join(format!("baredeck-studio-{name}-{}", std::process::id()));
+        if directory.exists() {
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            fs::remove_dir_all(&directory)?;
+        }
+        fs::create_dir_all(&directory)?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn save_changes_only_the_edited_values_and_loads_back() -> Result<()> {
+        let directory = scratch("round-trip")?;
+        let path = directory.join("deck.toml");
+        let original = EXAMPLE.replace("/path/to/t3-token", "token");
+        fs::write(&path, &original)?;
+        let before = Config::load(&path)?;
+
+        let mut deck = DeckFile::load(&path)?;
+        let mut edits = deck.saved;
+        edits.keys[0] = Key::WeeklyLimit {
+            provider: Provider::ClaudeAgent,
+        };
+        edits.keys[14] = Key::Count {
+            state: Count::Failed,
+        };
+        edits.brightness = 35;
+        edits.start_at_login = true;
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let text = fs::read_to_string(&path)?;
+        // The hand-written comment survives.
+        assert!(text.contains("# Five keys per row, left to right."));
+        assert!(text.contains(r#"token_file = "token""#));
+        assert!(text.contains(r#"{ type = "weekly-limit", provider = "claudeAgent" },"#));
+        assert!(!directory.join("deck.toml.new").exists());
+        // Apart from the three edited values and the one added line, the
+        // file is byte for byte what was there.
+        let expected = original
+            .replace("brightness = 60", "brightness = 35")
+            .replace(
+                r#"{ type = "count", state = "working" }"#,
+                r#"{ type = "weekly-limit", provider = "claudeAgent" }"#,
+            )
+            .replace(
+                r#"{ type = "empty" }"#,
+                r#"{ type = "count", state = "failed" }"#,
+            );
+        assert_eq!(
+            text.lines()
+                .filter(|line| *line == "start_at_login = true")
+                .count(),
+            1
+        );
+        let without_added: String = text
+            .lines()
+            .filter(|line| *line != "start_at_login = true")
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(without_added, expected);
+
+        let after = Config::load(&path)?;
+        assert_eq!(after.brightness, 35);
+        assert!(after.start_at_login);
+        assert_eq!(after.origin, before.origin);
+        assert_eq!(after.token_file, before.token_file);
+        assert_eq!(format!("{:?}", after.keys), format!("{:?}", edits.keys));
+        Ok(())
+    }
+
+    #[test]
+    fn keys_written_as_tables_keep_their_comments_and_mode() -> Result<()> {
+        let directory = scratch("tables")?;
+        let path = directory.join("deck.toml");
+        let mut original = String::from(
+            "origin = \"http://127.0.0.1:3773\"\ntoken_file = \"token\"\nbrightness = 60\n",
+        );
+        for key in 0..KEYS {
+            original.push_str(&format!(
+                "\n# Key {}\n[[keys]]\ntype = \"count\" # what it counts\nstate = \"working\"\n",
+                key + 1
+            ));
+        }
+        fs::write(&path, &original)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+        let mut deck = DeckFile::load(&path)?;
+        let mut edits = deck.saved;
+        edits.keys[1] = Key::WeeklyLimit {
+            provider: Provider::Codex,
+        };
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains(
+            "# Key 2\n[[keys]]\ntype = \"weekly-limit\" # what it counts\nprovider = \"codex\"\n"
+        ));
+        assert_eq!(text.matches("state = \"working\"").count(), KEYS - 1);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let after = Config::load(&path)?;
+        assert_eq!(format!("{:?}", after.keys), format!("{:?}", edits.keys));
+        Ok(())
+    }
+
+    #[test]
+    fn save_refuses_when_the_file_changed_on_disk() -> Result<()> {
+        let directory = scratch("conflict")?;
+        let path = directory.join("deck.toml");
+        fs::write(&path, EXAMPLE)?;
+        let mut deck = DeckFile::load(&path)?;
+        let by_hand = EXAMPLE.replace("brightness = 60", "brightness = 80");
+        fs::write(&path, &by_hand)?;
+
+        let mut edits = deck.saved;
+        edits.brightness = 20;
+        assert!(matches!(deck.save(&edits), Err(SaveError::ChangedOnDisk)));
+        assert_eq!(fs::read_to_string(&path)?, by_hand);
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_files_directories_and_links_are_managed_elsewhere() -> Result<()> {
+        let directory = scratch("read-only")?;
+        let path = directory.join("deck.toml");
+        fs::write(&path, EXAMPLE)?;
+        assert!(writable(&path));
+
+        let link = directory.join("linked.toml");
+        symlink(&path, &link)?;
+        assert!(!writable(&link));
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        assert!(!writable(&path));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o555))?;
+        let locked = writable(&path);
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        assert!(!locked);
+        Ok(())
+    }
+}

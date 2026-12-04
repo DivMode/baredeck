@@ -185,13 +185,24 @@ impl CommandQueue {
     }
 }
 
-pub fn watch(config: Config) -> Result<Connection> {
+/// Who is watching: the deck, which acts on key presses and keeps weekly
+/// limits fresh, or a viewer such as Studio, which only reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Deck,
+    /// Subscribes to everything any key can show, so a preview of any key
+    /// type is live, and never asks T3 Code to refresh providers: the deck
+    /// already does.
+    Viewer,
+}
+
+pub fn watch(config: Config, role: Role) -> Result<Connection> {
     let (sender, receiver) = watch::channel(None);
     let (commands, queue) = command_channel().context("create T3 Code command channel")?;
     let (open_sender, opens) = async_mpsc::unbounded_channel();
     thread::Builder::new()
         .name("T3 Code socket".into())
-        .spawn(move || reconnect(&config, &sender, &queue, &open_sender))
+        .spawn(move || reconnect(&config, role, &sender, &queue, &open_sender))
         .context("start T3 Code socket reader")?;
     Ok(Connection {
         views: receiver,
@@ -202,18 +213,21 @@ pub fn watch(config: Config) -> Result<Connection> {
 
 fn reconnect(
     config: &Config,
+    role: Role,
     sender: &watch::Sender<Option<View>>,
     queue: &CommandQueue,
     opens: &async_mpsc::UnboundedSender<ThreadLink>,
 ) {
-    let show_limits = config
-        .keys
-        .iter()
-        .any(|key| matches!(key, Key::WeeklyLimit { .. }));
-    let show_controls = config
-        .keys
-        .iter()
-        .any(|key| Control::for_key(*key).is_some());
+    let show_limits = role == Role::Viewer
+        || config
+            .keys
+            .iter()
+            .any(|key| matches!(key, Key::WeeklyLimit { .. }));
+    let show_controls = role == Role::Viewer
+        || config
+            .keys
+            .iter()
+            .any(|key| Control::for_key(*key).is_some());
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .proxy(None)
@@ -230,7 +244,7 @@ fn reconnect(
             while queue.receiver.try_recv().is_ok() {}
             socket.get_mut().wake = Some(queue.wake.try_clone()?);
             let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
-            subscribe(&mut socket, sender, show_limits, queue, controls)
+            subscribe(&mut socket, sender, show_limits, role, queue, controls)
         });
         if sender.send_if_modified(|previous| previous.take().is_some()) {
             delay = Duration::from_secs(1);
@@ -256,7 +270,7 @@ struct Ticket {
     ticket: String,
 }
 
-pub(crate) fn read_token_file(token_file: &Path) -> Result<String> {
+pub fn read_token_file(token_file: &Path) -> Result<String> {
     let mut file = File::open(token_file).context("open the configured T3 Code token file")?;
     let permissions = file
         .metadata()
@@ -444,6 +458,7 @@ fn subscribe(
     socket: &mut Socket,
     sender: &watch::Sender<Option<View>>,
     show_limits: bool,
+    role: Role,
     queue: &CommandQueue,
     mut controls: Option<ControlSession<'_>>,
 ) -> Result<()> {
@@ -472,7 +487,7 @@ fn subscribe(
     let mut idle_by = started + IDLE_TIMEOUT;
     let sync_by = started + SYNC_TIMEOUT;
     // The first refresh goes out as soon as both snapshots have arrived.
-    let mut refresher = Refresher::new(show_limits.then_some(started));
+    let mut refresher = Refresher::new((show_limits && role == Role::Deck).then_some(started));
     while !sender.is_closed() {
         let now = Instant::now();
         let stamp = Stamp::now();
