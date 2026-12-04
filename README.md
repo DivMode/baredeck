@@ -102,7 +102,38 @@ exits, for example while the Stream Deck is unplugged. Errors go to
 the config. `baredeck service uninstall` stops it and removes the agent.
 
 If something else already starts baredeck, such as a Nix-managed agent, do not
-also install the service: two copies would drive the same deck.
+also install the service: two copies would drive the same deck. `install`
+refuses when `launchctl list` shows another baredeck agent.
+
+The config can say this instead: with `start_at_login = true` in `deck.toml`,
+`baredeck service apply --config ~/.config/baredeck/deck.toml` installs the
+agent, and with `false` (or no line) it uninstalls it.
+
+### Studio
+
+`deck.toml` is the deck, and baredeck Studio edits it. Studio is a small
+native window that shows the 15 keys exactly as the Stream Deck draws them,
+live from T3 Code, explains what each key shows and does, and lets you change
+a key's type, the brightness and whether baredeck starts at login. It has no
+settings of its own: everything it shows comes from the file, and everything
+it changes is a line you could also edit by hand. Save changes only the
+edited values and keeps your comments and layout. If the file changed since
+Studio read it, Save refuses and offers to reload it.
+
+```sh
+cargo install --path . && cargo install --path studio
+baredeck-studio                      # ~/.config/baredeck/deck.toml
+baredeck-studio --config path/to/deck.toml
+```
+
+Install both, so they sit side by side: Studio sets up the `baredeck` next to
+it to start at login. Without a config, Studio offers a first-run setup that
+asks T3 Code for a token and writes a starting `deck.toml`. After a Save,
+Studio applies `start_at_login` and restarts the running deck so it shows the
+change. A config Studio cannot write, such as one in the Nix store, opens
+read-only. Studio runs only while its window is open and never touches the
+Stream Deck itself. Building it needs the Xcode Command Line Tools. See
+[`docs/adr/0002-studio.md`](docs/adr/0002-studio.md).
 
 ### T3 Code controls
 

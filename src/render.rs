@@ -55,6 +55,27 @@ impl Renderer {
         Ok(())
     }
 
+    /// The key image as PNG bytes, each pixel enlarged to a `scale`×`scale`
+    /// block, so a screen larger than the key shows it without smoothing.
+    pub fn png_bytes(&self, face: &Face, alternate: bool, scale: u32) -> Result<Vec<u8>> {
+        let tile = self.draw(face, alternate);
+        let side = SIZE * scale;
+        let large: ImageBuffer<image::Rgba<u8>, _> = ImageBuffer::from_fn(side, side, |x, y| {
+            let pixel = tile.pixels()[(y / scale * SIZE + x / scale) as usize].demultiply();
+            image::Rgba([pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()])
+        });
+        let mut png = Vec::new();
+        // The PNG encoder itself, not a format lookup that links every codec.
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            large.as_raw(),
+            side,
+            side,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(png)
+    }
+
     fn draw(&self, face: &Face, alternate: bool) -> Pixmap {
         let mut tile = Pixmap::new(SIZE, SIZE).expect("fixed tile dimensions");
         match face {

@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::http::Uri;
 
 pub const KEYS: usize = 15;
@@ -16,10 +16,14 @@ pub struct Config {
     pub origin: String,
     pub token_file: PathBuf,
     pub brightness: u8,
+    /// Whether baredeck starts at login. `baredeck service apply` and Studio's
+    /// Save make the launchd agent match it; `run` ignores it.
+    #[serde(default)]
+    pub start_at_login: bool,
     pub keys: [Key; KEYS],
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Key {
     Count { state: Count },
@@ -35,13 +39,13 @@ pub enum Key {
     Empty,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SendTemplate {
     Continue,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum Count {
     Working,
@@ -50,7 +54,7 @@ pub enum Count {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {
     Codex,
