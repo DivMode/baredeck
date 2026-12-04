@@ -232,7 +232,7 @@ fn stop() -> Result<bool> {
 /// `run --keep-alive`: runs `run --config <config>` as a child until asked to
 /// stop, starting it again 30 seconds after it exits.
 pub fn supervise(config: &Path) -> Result<()> {
-    detach_from_login_console();
+    leave_own_console();
     // Create the stop event before the mutex: `stop` finds the mutex first.
     let stop_event = Handle(unsafe { CreateEventW(ptr::null(), 1, 0, wide(STOP).as_ptr()) });
     if stop_event.0.is_null() {
@@ -313,9 +313,10 @@ fn append_to_log(log: &Path, line: &str) {
     }
 }
 
-/// A console program started at login gets a console window of its own. Leave
-/// it, so no window stays open; a terminal's console has other processes.
-fn detach_from_login_console() {
+/// A console program started at login or from Explorer gets a console window
+/// of its own. Leave it, so no window stays open; a terminal's console has
+/// other processes.
+pub fn leave_own_console() {
     let mut processes = [0u32; 2];
     let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
     if count == 1 {

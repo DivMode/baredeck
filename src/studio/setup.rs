@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use toml_edit::DocumentMut;
 
-use crate::deck::{self, DeckFile};
+use super::deck::{self, DeckFile};
 
 /// The layout every new deck starts from, the same file the README points to.
 const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
@@ -126,7 +126,7 @@ pub fn write_default_config(path: &Path, start_at_login: bool) -> Result<DeckFil
 
 #[cfg(test)]
 mod tests {
-    use baredeck::config::Config;
+    use crate::config::Config;
 
     use super::*;
 
@@ -176,10 +176,7 @@ mod tests {
         }
         assert!(!directory.join("deck/token.new").exists());
         // The daemon's own reader accepts it.
-        assert_eq!(
-            baredeck::t3::read_token_file(&token)?,
-            "fake-token-for-tests"
-        );
+        assert_eq!(crate::t3::read_token_file(&token)?, "fake-token-for-tests");
         Ok(())
     }
 

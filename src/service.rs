@@ -25,14 +25,14 @@ mod windows;
 
 #[cfg(target_os = "macos")]
 use launchd as platform;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", test))]
 pub use launchd::{LABEL, agent_plist};
 #[cfg(target_os = "linux")]
 use systemd as platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
-pub use windows::supervise;
+pub use windows::{leave_own_console, supervise};
 
 #[derive(Subcommand)]
 pub enum Service {

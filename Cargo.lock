@@ -537,6 +537,7 @@ dependencies = [
  "elgato-streamdeck",
  "fontdue",
  "getrandom 0.4.3",
+ "gpui",
  "image",
  "polling",
  "serde",
@@ -545,18 +546,9 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "toml 1.2.3+spec-1.1.0",
+ "toml_edit 0.25.21+spec-1.1.0",
  "ureq",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "baredeck-studio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "baredeck",
- "gpui",
- "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]

@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-12-03
+- Amended: 2026-12-04, Studio and the deck are one program (#11): decisions 2
+  and 11 and the first consequence.
 
 ## Context
 
@@ -18,12 +20,15 @@ document the deck in its comments, like infrastructure as code.
    change is a field a person can also edit by hand with the same effect:
    `keys`, `brightness` and `start_at_login`. Window size and position are not
    kept anywhere.
-2. **A Cargo workspace with a separate binary.** The `baredeck` package gains
-   a library target (`src/lib.rs`) that both binaries use. Studio is the
-   workspace member `studio/`, binary `baredeck-studio`. Only Studio depends on
-   `gpui` (0.2.2 from crates.io) and `toml_edit`; `cargo tree -p baredeck -e
-   normal` is unchanged by the split. `cargo build` at the root still builds
-   only the daemon.
+2. **One crate, one program.** baredeck is one product, so it is one
+   package building one binary, `baredeck`. With no arguments, or as
+   `baredeck studio [--config <path>]`, it opens Studio; `baredeck run
+   --config <path>` is the deck, and `preview` and `service` are unchanged.
+   Studio lives in `src/studio.rs` and `src/studio/`, next to the deck's
+   modules; there is no library target and no workspace. Studio runs GPUI on
+   the main thread, so only `run` builds the deck's single-threaded Tokio
+   runtime. (Originally Studio was a separate workspace member and binary,
+   `baredeck-studio`, sharing a library with the daemon.)
 3. **Keys drawn by the daemon's renderer.** Each face is drawn by
    `render::Renderer` and returned as PNG bytes with every pixel enlarged to a
    3×3 block (`Renderer::png_bytes`). GPUI samples images with linear
@@ -84,13 +89,12 @@ document the deck in its comments, like infrastructure as code.
     argument. Setup then writes `deck.toml` from `examples/t3-deck.toml`, with
     its comments, `token_file = "token"` and, unless the user turned the switch
     off, `start_at_login = true`, which it applies at once.
-11. **Studio installs the `baredeck` program next to it.** The agent must run
-    the daemon, not Studio, so Studio installs `baredeck` from its own
-    directory (as `cargo install` and `target/release` lay them out) and says
-    so when it is missing.
+11. **Studio installs its own program.** The login item runs
+    `env::current_exe()` with `run --config <path>`, the same program Studio
+    is running as, so there is no second binary to find or to be missing.
 12. **Platform code stays in two places.** launchd, `/usr/bin/id` and the
     agent plist live in `service.rs`; the `~/.t3/bin/t3` path lives in
-    Studio's `setup.rs`. Both are plain functions, so Linux and Windows
+    Studio's `src/studio/setup.rs`. Both are plain functions, so Linux and Windows
     backends can be added there later.
 13. **Runtime shaders.** gpui's `runtime_shaders` feature compiles its Metal
     shaders when the app starts, so building Studio needs only the Command
@@ -98,17 +102,18 @@ document the deck in its comments, like infrastructure as code.
 
 ## Consequences
 
-- The daemon's dependency tree is unchanged; Studio carries GPUI. Built
-  through the library instead of as one crate, the release daemon is larger
-  (5,058,320 bytes before, 5,366,144 for the split alone, measured
-  2026-12-03), and a `cargo build --workspace` unifies GPUI's `image` features
-  into it. Accepted: about 0.36 MB on disk, and the daemon runs the
-  same code as before. Release builds of the daemon build it alone
-  (`cargo build -p baredeck`, or a plain `cargo build` at the root), never as
-  part of `--workspace`.
-- `Cargo.lock` now lists GPUI's dependencies. A build that vendors the whole
-  lock file, such as Nix's `buildRustPackage`, downloads them even when it
-  builds only the daemon.
+- The deck carries Studio's code and links GPUI's frameworks, but runs
+  none of it: GPUI starts only in `baredeck studio`. Measured 2026-12-04 on
+  macOS (Apple silicon), release builds: the binary is 17,245,888 bytes
+  against 5,364,000 for the deck alone. Held alive after loading the same
+  config, the process is 9.8 MB resident against 8.8 MB (physical footprint
+  2.98 MB against 2.56 MB); the old deck already linked AppKit through
+  hidapi. About 12 MB on disk and 1 MB of memory buy one install, one
+  program on the login item, and no second binary to go missing. Had memory
+  risen materially, the fallback was one package building two binaries.
+- Building baredeck now needs what Studio needs: the Xcode Command Line Tools
+  on macOS, and the X11, Wayland, xkbcommon, fontconfig and Vulkan
+  development packages on Linux.
 - Studio shows a blinking key in one frame only.
 - A deck whose `keys` are written as `[[keys]]` tables is edited in that form;
   inline arrays, as in the example, are edited in place element by element.

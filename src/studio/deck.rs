@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::config::{Config, KEYS, Key};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use baredeck::config::{Config, KEYS, Key};
 use toml_edit::{DocumentMut, Item, Value};
 
 /// The fields of deck.toml that Studio edits.
@@ -214,7 +214,7 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use baredeck::config::{Count, Provider};
+    use crate::config::{Count, Provider};
 
     use super::*;
 
