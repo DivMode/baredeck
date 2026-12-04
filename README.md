@@ -60,13 +60,20 @@ and the T3 Code desktop app running on the same computer (it serves on
 `http://127.0.0.1:3773`). The easiest way in is Studio (below), which does
 steps 2 and 3 for you.
 
-1. Install baredeck: `cargo install --locked --path .` from a checkout
-   (`--locked` keeps the dependency versions CI tested). It is one program:
-   the deck and Studio. On macOS, building needs the Xcode Command Line Tools.
-   On Linux, first install `pkg-config`, `libudev-dev` and the X11, Wayland,
-   xkbcommon, fontconfig and Vulkan development packages Studio's window
-   needs (or your distribution's equivalents; the list is in
-   [`.github/workflows/ci.yml`](.github/workflows/ci.yml)), and let your user
+1. Install baredeck, one program for the deck and Studio:
+
+   - macOS and Linux, with Homebrew: `brew install divmode/tap/baredeck`
+   - Any system, from crates.io: `cargo install --locked baredeck`
+     (`--locked` keeps the dependency versions CI tested)
+   - From a checkout: `cargo install --locked --path .`
+
+   Building with cargo needs the Xcode Command Line Tools on macOS, and on
+   Linux `pkg-config`, `libudev-dev` and the X11, Wayland, xkbcommon,
+   fontconfig and Vulkan development packages Studio's window needs (or your
+   distribution's equivalents; the list is in
+   [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). The Linux
+   binaries from Homebrew need the same libraries' runtime packages, and
+   glibc 2.35 or later. On Linux, also let your user
    reach the Stream Deck with this udev
    rule, saved as `/etc/udev/rules.d/70-streamdeck.rules`; then unplug the deck
    and plug it in again:
@@ -116,7 +123,7 @@ an unreachable T3 Code, or another app holding the deck.
 ### Start at login
 
 The deck has no window, so nothing launches it unless you ask. Install the
-binary somewhere stable (`cargo install --locked --path .` puts it in `~/.cargo/bin`),
+binary somewhere stable (Homebrew and `cargo install` both do),
 then run:
 
 ```sh

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Live T3 Code state on a Stream Deck MK.2, and Studio, its editor"
+repository = "https://github.com/DivMode/baredeck"
+readme = "README.md"
+keywords = ["stream-deck", "streamdeck", "t3code", "elgato"]
+categories = ["command-line-utilities", "hardware-support"]
+exclude = [".github/"]
 
 [dependencies]
 anyhow = "1"
@@ -28,6 +33,13 @@ toml = "1"
 # Studio edits deck.toml in place, keeping its comments and layout.
 toml_edit = { version = "0.25.21", features = ["serde"] }
 ureq = { version = "3", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Not used directly: libc 0.2.190 removed Linux ENOATTR, which xattr 0.2.3
+# (gpui_http_client → zed-async-tar) needs, so an install that resolves afresh
+# (`cargo install baredeck` without --locked) would not build. Drop this once
+# gpui no longer depends on xattr 0.2.
+libc = ">=0.2.189, <0.2.190"
 
 [target.'cfg(windows)'.dependencies]
 # The login item (the Run registry key, a named stop event, no console window)
