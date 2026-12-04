@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- baredeck: a Stream Deck MK.2's 5×3 keys, three lit in the window's accent colours. -->
+  <rect x="100" y="100" width="824" height="824" rx="184" fill="#0b0d12" stroke="#2a2f3a" stroke-width="6"/>
+  <g fill="#1a1d24">
+    <rect x="312" y="312" width="120" height="120" rx="26"/>
+    <rect x="452" y="312" width="120" height="120" rx="26"/>
+    <rect x="592" y="312" width="120" height="120" rx="26"/>
+    <rect x="732" y="312" width="120" height="120" rx="26"/>
+    <rect x="172" y="452" width="120" height="120" rx="26"/>
+    <rect x="312" y="452" width="120" height="120" rx="26"/>
+    <rect x="592" y="452" width="120" height="120" rx="26"/>
+    <rect x="732" y="452" width="120" height="120" rx="26"/>
+    <rect x="172" y="592" width="120" height="120" rx="26"/>
+    <rect x="312" y="592" width="120" height="120" rx="26"/>
+    <rect x="452" y="592" width="120" height="120" rx="26"/>
+    <rect x="592" y="592" width="120" height="120" rx="26"/>
+  </g>
+  <rect x="172" y="312" width="120" height="120" rx="26" fill="#82b2ff"/>
+  <rect x="452" y="452" width="120" height="120" rx="26" fill="#ffc260"/>
+  <rect x="732" y="592" width="120" height="120" rx="26" fill="#ff8189"/>
+</svg>

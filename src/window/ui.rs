@@ -1,4 +1,4 @@
-//! The Studio window: the deck as the hardware shows it, a panel that explains
+//! The baredeck window: the deck as the hardware shows it, a panel that explains
 //! and edits the selected key, and Save.
 
 use std::{cell::Cell, env, io, path::PathBuf, rc::Rc, sync::Arc};
@@ -39,7 +39,7 @@ const ACCENT: u32 = 0x82b2ff;
 const AMBER: u32 = 0xffc260;
 const RED: u32 = 0xff8189;
 
-pub struct Studio {
+pub struct AppView {
     path: PathBuf,
     screen: Screen,
     renderer: Renderer,
@@ -71,22 +71,22 @@ struct DeckScreen {
     writable: bool,
     selected: Option<usize>,
     notice: Option<(String, u32)>,
-    /// deck.toml changed outside Studio; Save is refused until it is reloaded.
+    /// deck.toml changed outside this window; Save is refused until it is reloaded.
     conflict: bool,
     saving: bool,
 }
 
-impl Studio {
+impl AppView {
     pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
         let renderer = Renderer::new().expect("load the embedded key font");
-        let activation = cx.observe_window_activation(window, |studio, window, cx| {
+        let activation = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
-                studio.reload_if_changed(window, cx);
+                app.reload_if_changed(window, cx);
             }
         });
-        let mut studio = Self {
+        let mut app = Self {
             path,
             screen: Screen::Broken(String::new()),
             renderer,
@@ -97,8 +97,8 @@ impl Studio {
             slider: Rc::new(Cell::new(Bounds::default())),
             _activation: activation,
         };
-        studio.open(Some(window), cx);
-        studio
+        app.open(Some(window), cx);
+        app
     }
 
     /// Reads deck.toml and shows it, or first-run setup when there is none.
@@ -172,17 +172,17 @@ impl Studio {
         let task = cx.spawn(async move |this, cx| {
             while views.changed().await.is_ok() {
                 let view = views.borrow_and_update().clone();
-                let shown = this.update(cx, |studio, cx| {
+                let shown = this.update(cx, |app, cx| {
                     let status = if view.is_some() {
                         "Connected to T3 Code. The keys show what the deck shows now.".into()
                     } else {
                         offline_status()
                     };
-                    let new_status = status != studio.status;
-                    studio.status = status;
-                    studio.view = view;
+                    let new_status = status != app.status;
+                    app.status = status;
+                    app.view = view;
                     // Redraw only when a face or the status line changed.
-                    if studio.refresh_images(None, cx) || new_status {
+                    if app.refresh_images(None, cx) || new_status {
                         cx.notify();
                     }
                 });
@@ -296,7 +296,7 @@ impl Studio {
                 Err(SaveError::ChangedOnDisk) => {
                     deck.conflict = true;
                     deck.notice = Some((
-                        "deck.toml was changed outside Studio. Reload it to see those changes; your unsaved changes here are then discarded.".into(),
+                        "deck.toml was changed outside baredeck. Reload it to see those changes; your unsaved changes here are then discarded.".into(),
                         AMBER,
                     ));
                     cx.notify();
@@ -320,8 +320,8 @@ impl Studio {
             let applied = cx
                 .background_spawn(async move { apply_login_item(&path, changed) })
                 .await;
-            let _ = this.update(cx, |studio, cx| {
-                if let Some(deck) = studio.deck() {
+            let _ = this.update(cx, |app, cx| {
+                if let Some(deck) = app.deck() {
                     deck.saving = false;
                     deck.notice = Some(match applied {
                         Ok(message) => (message.into(), MUTED),
@@ -378,16 +378,16 @@ impl Studio {
             let result = cx
                 .background_spawn(async move { first_run(&path, start) })
                 .await;
-            let _ = this.update(cx, |studio, cx| {
+            let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(notice) => {
-                        studio.open(None, cx);
-                        if let Some(deck) = studio.deck() {
+                        app.open(None, cx);
+                        if let Some(deck) = app.deck() {
                             deck.notice = Some(notice);
                         }
                     }
                     Err(error) => {
-                        if let Screen::Setup(setup) = &mut studio.screen {
+                        if let Screen::Setup(setup) = &mut app.screen {
                             setup.busy = false;
                             setup.message = Some(format!("{error:#}"));
                         }
@@ -402,7 +402,7 @@ impl Studio {
 }
 
 fn offline_status() -> String {
-    "T3 Code is not connected. Open T3 Code; Studio connects by itself.".into()
+    "T3 Code is not connected. Open T3 Code; baredeck connects by itself.".into()
 }
 
 /// After a save: make the login item match `start_at_login`, then, when the
@@ -546,29 +546,29 @@ fn switch(id: &'static str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div
         .child(text(14., TEXT).child("Start when I log in"))
 }
 
-impl Render for Studio {
+impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body: AnyElement = match &self.screen {
-            Screen::Setup(setup) => self.render_setup(setup, cx).into_any_element(),
-            Screen::Deck(deck) => self.render_deck(deck, cx).into_any_element(),
-            Screen::Broken(error) => div()
-                .flex()
-                .flex_col()
-                .gap(px(12.))
-                .p(px(40.))
-                .child(
-                    text(20., TEXT)
-                        .font_weight(FontWeight::BOLD)
-                        .child("This deck config can't be read"),
-                )
-                .child(text(14., MUTED).child(format!("{}", self.path.display())))
-                .child(text(14., RED).child(error.clone()))
-                .child(
-                    text(14., MUTED)
-                        .child("Fix the file and come back to this window; Studio reads it again."),
-                )
-                .into_any_element(),
-        };
+        let body: AnyElement =
+            match &self.screen {
+                Screen::Setup(setup) => self.render_setup(setup, cx).into_any_element(),
+                Screen::Deck(deck) => self.render_deck(deck, cx).into_any_element(),
+                Screen::Broken(error) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .p(px(40.))
+                    .child(
+                        text(20., TEXT)
+                            .font_weight(FontWeight::BOLD)
+                            .child("This deck config can't be read"),
+                    )
+                    .child(text(14., MUTED).child(format!("{}", self.path.display())))
+                    .child(text(14., RED).child(error.clone()))
+                    .child(text(14., MUTED).child(
+                        "Fix the file and come back to this window; baredeck reads it again.",
+                    ))
+                    .into_any_element(),
+            };
         div()
             .size_full()
             .bg(rgb(BACKGROUND))
@@ -576,7 +576,7 @@ impl Render for Studio {
             .flex()
             .flex_col()
             .child(
-                // The title bar, drawn by Studio behind the window buttons.
+                // The title bar, drawn by baredeck behind the window buttons.
                 div()
                     .h(px(44.))
                     .flex_none()
@@ -588,14 +588,14 @@ impl Render for Studio {
                     .child(
                         text(13., MUTED)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("baredeck Studio"),
+                            .child("baredeck"),
                     ),
             )
             .child(div().flex_1().flex().flex_col().min_h(px(0.)).child(body))
     }
 }
 
-impl Studio {
+impl AppView {
     fn render_setup(&self, setup: &SetupScreen, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
@@ -620,8 +620,8 @@ impl Studio {
                     .child(text(12., MUTED).child(format!("The deck will be saved as {}", self.path.display())))
                     .child(
                         switch("setup-login", setup.start_at_login, !setup.busy).on_click(cx.listener(
-                            |studio, _: &ClickEvent, _, cx| {
-                                if let Screen::Setup(setup) = &mut studio.screen
+                            |app, _: &ClickEvent, _, cx| {
+                                if let Screen::Setup(setup) = &mut app.screen
                                     && !setup.busy
                                 {
                                     setup.start_at_login = !setup.start_at_login;
@@ -641,7 +641,7 @@ impl Studio {
                                     if setup.busy { "Connecting…" } else { "Connect to T3 Code" },
                                     true,
                                 )
-                                .on_click(cx.listener(|studio, _: &ClickEvent, _, cx| studio.connect_t3(cx))),
+                                .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.connect_t3(cx))),
                             ),
                     )
                     .children(setup.message.clone().map(|message| text(14., AMBER).child(message))),
@@ -664,7 +664,7 @@ impl Studio {
                 .gap(px(2.))
                 .child(text(14., AMBER).font_weight(FontWeight::SEMIBOLD).child("This deck is managed elsewhere"))
                 .child(text(13., TEXT).child(format!(
-                    "{} can't be changed from Studio, so editing is off. Click any key to see what it does.",
+                    "{} can't be changed from baredeck, so editing is off. Click any key to see what it does.",
                     self.path.display()
                 )))
         });
@@ -689,9 +689,9 @@ impl Studio {
                         })
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(0x252a34)))
-                        .on_click(cx.listener(move |studio, _: &ClickEvent, _, cx| {
-                            studio.select(index, cx)
-                        }))
+                        .on_click(
+                            cx.listener(move |app, _: &ClickEvent, _, cx| app.select(index, cx)),
+                        )
                         .child(
                             div()
                                 .size(px(KEY))
@@ -728,13 +728,13 @@ impl Studio {
                 this.cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|studio, event: &MouseDownEvent, window, cx| {
-                            studio.set_brightness_at(event.position.x, window, cx)
+                        cx.listener(|app, event: &MouseDownEvent, window, cx| {
+                            app.set_brightness_at(event.position.x, window, cx)
                         }),
                     )
-                    .on_mouse_move(cx.listener(|studio, event: &MouseMoveEvent, window, cx| {
+                    .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, window, cx| {
                         if event.dragging() {
-                            studio.set_brightness_at(event.position.x, window, cx)
+                            app.set_brightness_at(event.position.x, window, cx)
                         }
                     }))
             })
@@ -793,8 +793,8 @@ impl Studio {
                 switch("login", deck.edits.start_at_login, deck.writable).when(
                     deck.writable,
                     |this| {
-                        this.on_click(cx.listener(|studio, _: &ClickEvent, window, cx| {
-                            studio.edit(window, cx, |edits| {
+                        this.on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
+                            app.edit(window, cx, |edits| {
                                 edits.start_at_login = !edits.start_at_login
                             })
                         }))
@@ -814,14 +814,12 @@ impl Studio {
                         if deck.saving { "Saving…" } else { "Save" },
                         unsaved,
                     )
-                    .on_click(
-                        cx.listener(|studio, _: &ClickEvent, window, cx| studio.save(window, cx)),
-                    ),
+                    .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx))),
                 )
             })
             .when(deck.conflict, |this| {
                 this.child(button("reload", "Reload from file", false).on_click(
-                    cx.listener(|studio, _: &ClickEvent, window, cx| studio.reload(window, cx)),
+                    cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
                 ))
             })
             .child(div().flex_1().min_w(px(0.)).child(match &deck.notice {
@@ -909,8 +907,8 @@ impl Studio {
             let mut pill = pill(("kind", position), choice.name, chosen, enabled);
             if enabled && !chosen {
                 let key = choice.key;
-                pill = pill.on_click(cx.listener(move |studio, _: &ClickEvent, window, cx| {
-                    studio.edit(window, cx, |edits| edits.keys[index] = key)
+                pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                    app.edit(window, cx, |edits| edits.keys[index] = key)
                 }));
             }
             kinds = kinds.child(pill);
@@ -921,8 +919,8 @@ impl Studio {
                 let chosen = same_key(&value, &key);
                 let mut pill = pill(("parameter", position), choice, chosen, enabled);
                 if enabled && !chosen {
-                    pill = pill.on_click(cx.listener(move |studio, _: &ClickEvent, window, cx| {
-                        studio.edit(window, cx, |edits| edits.keys[index] = value)
+                    pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                        app.edit(window, cx, |edits| edits.keys[index] = value)
                     }));
                 }
                 row = row.child(pill);

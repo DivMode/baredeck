@@ -847,3 +847,27 @@ fn service_agent_keeps_paths_with_xml_characters_intact() -> Result<()> {
     assert_eq!(agent["KeepAlive"], true);
     Ok(())
 }
+
+/// The app opens with no arguments, and the window takes `--config` on its
+/// own; a deck command's `--config` is that command's.
+#[test]
+fn no_command_opens_the_window_and_config_belongs_to_it() {
+    let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied());
+
+    let bare = parse(&["baredeck"]).unwrap();
+    assert!(bare.config.is_none() && bare.command.is_none());
+
+    let window = parse(&["baredeck", "--config", "deck.toml"]).unwrap();
+    assert_eq!(window.config, Some(PathBuf::from("deck.toml")));
+    assert!(window.command.is_none());
+
+    let run = parse(&["baredeck", "run", "--config", "deck.toml"]).unwrap();
+    assert!(run.config.is_none() && matches!(run.command, Some(Mode::Run { .. })));
+
+    assert!(
+        parse(&[
+            "baredeck", "--config", "a.toml", "run", "--config", "b.toml"
+        ])
+        .is_err()
+    );
+}

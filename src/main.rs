@@ -15,8 +15,8 @@ mod device;
 mod render;
 mod service;
 mod state;
-mod studio;
 mod t3;
+mod window;
 
 use config::Config;
 use render::Renderer;
@@ -24,22 +24,20 @@ use serde::Deserialize;
 use state::{Controller, Face, View};
 use t3::protocol::{ServerConfig, Shell, Snapshot, Stamp};
 
+// Without a command, baredeck opens its window, which shows the deck and
+// edits deck.toml.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
-    /// Without a command, baredeck opens Studio on the default deck.
+    /// The deck to open [default: ~/.config/baredeck/deck.toml].
+    #[arg(long)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Mode>,
 }
 
 #[derive(Subcommand)]
 enum Mode {
-    /// Open Studio, the window that shows the deck and edits deck.toml.
-    Studio {
-        /// The deck to edit [default: ~/.config/baredeck/deck.toml].
-        #[arg(long)]
-        config: Option<PathBuf>,
-    },
     /// Show live T3 Code state on a Stream Deck MK.2.
     Run {
         #[arg(long)]
@@ -65,11 +63,11 @@ enum Mode {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse()
-        .command
-        .unwrap_or(Mode::Studio { config: None })
-    {
-        Mode::Studio { config } => studio(config),
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return open_window(cli.config);
+    };
+    match command {
         #[cfg(windows)]
         Mode::Run {
             config,
@@ -90,14 +88,14 @@ fn main() -> Result<()> {
 }
 
 /// GPUI runs on the main thread; only the deck builds a Tokio runtime.
-fn studio(config: Option<PathBuf>) -> Result<()> {
+fn open_window(config: Option<PathBuf>) -> Result<()> {
     let path = match config {
         Some(path) => path,
-        None => studio::default_config()?,
+        None => window::default_config()?,
     };
     #[cfg(windows)]
     service::leave_own_console();
-    studio::open(path);
+    window::open(path);
     Ok(())
 }
 

@@ -1,9 +1,9 @@
 [package]
 name = "baredeck"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Live T3 Code state on a Stream Deck MK.2, and Studio, its editor"
+description = "Live T3 Code state on a Stream Deck MK.2"
 repository = "https://github.com/DivMode/baredeck"
 readme = "README.md"
 keywords = ["stream-deck", "streamdeck", "t3code", "elgato"]
@@ -17,7 +17,7 @@ elgato-streamdeck = "0.14"
 fontdue = "0.9"
 # Random command IDs from the system: getentropy, BCryptGenRandom or getrandom.
 getrandom = "0.4"
-# Studio's window. Metal shaders compile when the app starts, so building needs
+# The window. Metal shaders compile when the app starts, so building needs
 # only the Command Line Tools, not Xcode's `metal` compiler.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
@@ -30,7 +30,7 @@ tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 toml = "1"
-# Studio edits deck.toml in place, keeping its comments and layout.
+# The window edits deck.toml in place, keeping its comments and layout.
 toml_edit = { version = "0.25.21", features = ["serde"] }
 ureq = { version = "3", default-features = false }
 
