@@ -143,7 +143,7 @@ pub fn runs_config(command: &str, config: &Path) -> bool {
     parse_command_line(command).is_some_and(|(_, installed)| {
         config
             .to_str()
-            .is_some_and(|config| installed.eq_ignore_ascii_case(config))
+            .is_some_and(|config| installed.to_lowercase() == config.to_lowercase())
     })
 }
 
@@ -238,6 +238,15 @@ pub fn supervise(config: &Path) -> Result<()> {
     if stop_event.0.is_null() {
         return Err(io::Error::last_os_error()).context("create the baredeck stop event");
     }
+    if !Handle(unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(RUNNING).as_ptr()) })
+        .0
+        .is_null()
+    {
+        bail!("baredeck is already running at login");
+    }
+    // A stop left over from before is not meant for this supervisor. Clear it
+    // before the mutex exists: `stop` cannot ask before it finds the mutex.
+    unsafe { ResetEvent(stop_event.0) };
     let running = Handle(unsafe { CreateMutexW(ptr::null(), 1, wide(RUNNING).as_ptr()) });
     if running.0.is_null() {
         return Err(io::Error::last_os_error()).context("create the baredeck running mutex");
@@ -245,8 +254,6 @@ pub fn supervise(config: &Path) -> Result<()> {
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         bail!("baredeck is already running at login");
     }
-    // Only a stop sent after this supervisor took the mutex is meant for it.
-    unsafe { ResetEvent(stop_event.0) };
     let program = env::current_exe().context("find the baredeck executable")?;
     let log = log_path()?;
     loop {
@@ -348,6 +355,8 @@ mod tests {
             &command,
             Path::new(r"c:\users\ME\r&d decks\deck.toml")
         ));
+        let unicode = command_line(program, Path::new(r"C:\Users\Ünal\deck.toml"))?;
+        assert!(runs_config(&unicode, Path::new(r"c:\users\ünal\deck.toml")));
         assert!(!runs_config(
             &command,
             Path::new(r"C:\Users\me\R&D decks\other.toml")
