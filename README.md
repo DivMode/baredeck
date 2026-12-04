@@ -55,15 +55,34 @@ independent project that works with their hardware.
 
 ## Running it
 
-Copy [the example config](examples/t3-deck.toml), set `token_file` to a plain-text
-T3 Code bearer token stored outside the checkout (scopes: `orchestration:read`, plus
-`orchestration:operate` for the control keys; see below), then run
-`cargo run --release -- run --config path/to/deck.toml`.
-Relative token paths are resolved beside the config. Use `[::1]` for IPv6.
-Create the token file with mode `0600`.
-Quit any other application
-using the Stream Deck before running. The Unseen and Most urgent keys open
-threads in T3 Code desktop.
+You need macOS, a 15-key Stream Deck MK.2, a Rust toolchain, and the T3 Code
+desktop app running on this Mac (it serves on `http://127.0.0.1:3773`).
+
+1. Install baredeck: `cargo install --path .` from a checkout.
+2. Give it a T3 Code token. The T3 Code desktop app installs a `t3` command in
+   `~/.t3/bin`; it issues the token and prints only the token, so it never
+   appears on screen if you redirect it:
+
+   ```sh
+   mkdir -p ~/.config/baredeck
+   (umask 077; ~/.t3/bin/t3 auth session issue --label baredeck --ttl 365d \
+     --scope orchestration:read --scope orchestration:operate \
+     --token-only > ~/.config/baredeck/token)
+   ```
+
+   `orchestration:read` lets the deck show thread status and usage;
+   `orchestration:operate` lets the control keys act (see below). Leave out
+   `operate` for a read-only deck. The session appears in T3 Code's settings,
+   where you can revoke it; issue a new one before it expires.
+3. Copy [the example config](examples/t3-deck.toml) to
+   `~/.config/baredeck/deck.toml` and set `token_file = "token"`; a relative
+   path is resolved beside the config. Use `[::1]` in `origin` for IPv6.
+4. Quit any other application using the Stream Deck, such as Elgato's app or
+   OpenDeck, then run `baredeck run --config ~/.config/baredeck/deck.toml`.
+
+The Unseen and Most urgent keys open threads in T3 Code desktop. If the deck
+stays dark, run it in a terminal and read what it prints: a refused token,
+an unreachable T3 Code, or another app holding the deck.
 
 ### Start at login
 
