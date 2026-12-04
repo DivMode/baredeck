@@ -1,5 +1,5 @@
 // Turnkey v1.3.0 (MIT), src/core/render.ts and icons.ts. Draw the
-// control layout and marks directly on the MK.2's 72-pixel canvas.
+// control layout and marks in the MK.2's 72-unit coordinate space.
 use tiny_skia::{
     FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap, Point,
     Rect, SpreadMode, Stroke, Transform,
@@ -7,7 +7,7 @@ use tiny_skia::{
 
 use crate::controls::{ControlFace, Cue, EFFORT_MIDDLE, Icon, ReviewFace, mix_rgb};
 
-use super::{Renderer, Rgb, color, rectangle};
+use super::{Renderer, Rgb, color, rectangle, tile_transform};
 
 const KEY: Rgb = [17, 17, 17];
 const ACTIVE: Rgb = [41, 41, 41];
@@ -352,7 +352,7 @@ fn stroke(tile: &mut Pixmap, path: PathBuilder, transform: Transform, ink: Rgb) 
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             },
-            transform,
+            tile_transform(tile).pre_concat(transform),
             None,
         );
     }
@@ -360,7 +360,13 @@ fn stroke(tile: &mut Pixmap, path: PathBuilder, transform: Transform, ink: Rgb) 
 
 fn fill(tile: &mut Pixmap, path: PathBuilder, transform: Transform, ink: Rgb) {
     if let Some(path) = path.finish() {
-        tile.fill_path(&path, &paint(ink), FillRule::Winding, transform, None);
+        tile.fill_path(
+            &path,
+            &paint(ink),
+            FillRule::Winding,
+            tile_transform(tile).pre_concat(transform),
+            None,
+        );
     }
 }
 
@@ -383,7 +389,7 @@ fn paint_pill(tile: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, paint:
         path.push_rect(center);
     }
     if let Some(path) = path.finish() {
-        tile.fill_path(&path, paint, FillRule::Winding, Transform::identity(), None);
+        tile.fill_path(&path, paint, FillRule::Winding, tile_transform(tile), None);
     }
 }
 
