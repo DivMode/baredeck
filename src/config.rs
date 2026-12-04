@@ -105,6 +105,11 @@ impl Config {
         };
         ensure!(ip.is_loopback(), "origin must use a loopback address");
         config.origin = format!("http://{}", SocketAddr::new(ip, port));
+        // An empty path would resolve to the config's directory.
+        ensure!(
+            !config.token_file.as_os_str().is_empty(),
+            "token_file must name a file"
+        );
         config.token_file = resolve_token_file(
             &config.token_file,
             path,
