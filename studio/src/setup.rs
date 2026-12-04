@@ -1,8 +1,7 @@
 //! First run: sign in to T3 Code and write a starting deck.toml.
 
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions, Permissions},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs::{self, DirBuilder, File, OpenOptions},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -17,10 +16,12 @@ const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
 /// The token file a new deck names, beside deck.toml.
 pub const TOKEN_FILE: &str = "token";
 
-/// T3 Code's own command line, which the desktop app installs.
+/// T3 Code's own command line, which the desktop app installs (launcherPath
+/// in T3 Code's apps/desktop/src/app/DesktopCliShim.ts).
 pub fn t3_command() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".t3/bin/t3"))
+    let home = std::env::home_dir().context("the home directory is unknown")?;
+    let name = if cfg!(windows) { "t3.cmd" } else { "t3" };
+    Ok(home.join(".t3").join("bin").join(name))
 }
 
 /// Shown when T3 Code's command line is not installed yet.
@@ -34,9 +35,11 @@ pub fn issue_token(t3: &Path, token: &Path) -> Result<()> {
         bail!(NO_T3);
     }
     let directory = token.parent().context("token path has no directory")?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
         .create(directory)
         .with_context(|| format!("create {}", directory.display()))?;
     let name = token.file_name().context("token path has no file name")?;
@@ -53,17 +56,26 @@ pub fn issue_token(t3: &Path, token: &Path) -> Result<()> {
 }
 
 fn write_token(t3: &Path, partial: &Path) -> Result<()> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options
         .open(partial)
         .with_context(|| format!("create {}", partial.display()))?;
     // A leftover file from an earlier attempt keeps its old mode; reset it.
-    file.set_permissions(Permissions::from_mode(0o600))
-        .context("make the token file private")?;
-    let status = Command::new(t3)
+    // On Windows the user profile is private to its owner already.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .context("make the token file private")?;
+    }
+    let mut command = Command::new(t3);
+    // t3.cmd is a console script: without this, Windows opens a console window.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let status = command
         .args([
             "auth",
             "session",
@@ -114,8 +126,6 @@ pub fn write_default_config(path: &Path, start_at_login: bool) -> Result<DeckFil
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use baredeck::config::Config;
 
     use super::*;
@@ -131,10 +141,20 @@ mod tests {
     }
 
     /// A stand-in for T3 Code's `t3` that prints a fake token.
+    #[cfg(unix)]
     fn fake_t3(directory: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
         let t3 = directory.join("t3");
         fs::write(&t3, "#!/bin/sh\nprintf 'fake-token-for-tests\\n'\n")?;
-        fs::set_permissions(&t3, Permissions::from_mode(0o755))?;
+        fs::set_permissions(&t3, fs::Permissions::from_mode(0o755))?;
+        Ok(t3)
+    }
+
+    /// A stand-in for T3 Code's `t3.cmd` that prints a fake token.
+    #[cfg(windows)]
+    fn fake_t3(directory: &Path) -> Result<PathBuf> {
+        let t3 = directory.join("t3.cmd");
+        fs::write(&t3, "@echo fake-token-for-tests\r\n")?;
         Ok(t3)
     }
 
@@ -145,11 +165,15 @@ mod tests {
         let token = directory.join("deck/token");
         issue_token(&t3, &token)?;
 
-        assert_eq!(fs::metadata(&token)?.permissions().mode() & 0o777, 0o600);
-        assert_eq!(
-            fs::metadata(directory.join("deck"))?.permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&token)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(directory.join("deck"))?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
         assert!(!directory.join("deck/token.new").exists());
         // The daemon's own reader accepts it.
         assert_eq!(

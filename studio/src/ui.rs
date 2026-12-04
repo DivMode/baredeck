@@ -408,7 +408,7 @@ fn offline_status() -> String {
 /// The daemon Studio installs at login: the `baredeck` program beside Studio.
 fn daemon_program() -> Result<PathBuf> {
     let studio = env::current_exe().context("find the Studio program")?;
-    let program = studio.with_file_name("baredeck");
+    let program = studio.with_file_name(format!("baredeck{}", env::consts::EXE_SUFFIX));
     if !program.is_file() {
         bail!(
             "baredeck is not installed next to Studio ({}), so it cannot start at login",

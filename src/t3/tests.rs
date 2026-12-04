@@ -82,11 +82,8 @@ fn connect(show_limits: bool, with_controls: bool) -> Result<Harness> {
     let (views, updates) = watch::channel(None);
     let (opens, opened) = async_mpsc::unbounded_channel();
     let client = thread::spawn(move || -> Result<()> {
-        let stream = DeadlineStream {
-            stream,
-            read_deadline: Instant::now() + TIMEOUT,
-            wake: Some(queue.wake.try_clone()?),
-        };
+        let mut stream = DeadlineStream::new(stream, Instant::now() + TIMEOUT);
+        stream.wake_on(Arc::clone(&queue.wake))?;
         let (mut socket, _) = ws::client::client(format!("ws://{address}/"), stream)
             .map_err(|_| anyhow!("upgrade fixture socket"))?;
         let mut board = Board::default();

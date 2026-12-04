@@ -1,4 +1,4 @@
-use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use image::GenericImageView;
 use serde_json::{Value, json};
@@ -633,8 +633,10 @@ fn config_load_rejects_a_malformed_explicit_port() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn token_reader_rejects_a_publicly_readable_file() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let path = scratch_file("bearer")?;
     fs::write(&path, "synthetic-token\n")?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
@@ -812,6 +814,7 @@ fn waiting_arms_the_blink_and_clearing_waiting_disarms_it() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn service_agent_keeps_paths_with_xml_characters_intact() -> Result<()> {
     let program = Path::new("/Users/a&b/bin/baredeck");

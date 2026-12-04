@@ -438,10 +438,8 @@ struct RpcError {
 
 fn uuid() -> Result<String> {
     let mut bytes = [0u8; 16];
-    // SAFETY: getentropy writes at most bytes.len() bytes to this live buffer.
-    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("generate T3 Code command ID");
-    }
+    getrandom::fill(&mut bytes)
+        .map_err(|error| anyhow::anyhow!("generate T3 Code command ID: {error}"))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let value = u128::from_be_bytes(bytes);

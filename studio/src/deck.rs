@@ -211,6 +211,7 @@ pub fn writable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use baredeck::config::{Count, Provider};
@@ -223,6 +224,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("baredeck-studio-{name}-{}", std::process::id()));
         if directory.exists() {
+            #[cfg(unix)]
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
             fs::remove_dir_all(&directory)?;
         }
@@ -304,6 +306,7 @@ mod tests {
             ));
         }
         fs::write(&path, &original)?;
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
 
         let mut deck = DeckFile::load(&path)?;
@@ -318,6 +321,7 @@ mod tests {
             "# Key 2\n[[keys]]\ntype = \"weekly-limit\" # what it counts\nprovider = \"codex\"\n"
         ));
         assert_eq!(text.matches("state = \"working\"").count(), KEYS - 1);
+        #[cfg(unix)]
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         let after = Config::load(&path)?;
         assert_eq!(format!("{:?}", after.keys), format!("{:?}", edits.keys));
@@ -340,6 +344,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_only_files_directories_and_links_are_managed_elsewhere() -> Result<()> {
         let directory = scratch("read-only")?;

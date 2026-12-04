@@ -7,17 +7,18 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
-    os::{
-        fd::AsRawFd,
-        unix::{fs::PermissionsExt, net::UnixStream},
-    },
     path::Path,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use polling::{Event, Events, Poller};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use tokio::sync::{mpsc as async_mpsc, watch};
@@ -55,47 +56,106 @@ const PRESS_REFRESH_WAIT: Duration = Duration::from_secs(15);
 
 type Socket = WebSocket<DeadlineStream>;
 
+/// The socket's registration with the poller that a key press wakes.
+const SOCKET_KEY: usize = 0;
+
+/// Wakes the socket reader for a key press. `pending` says a command is
+/// queued; the poller's notification only interrupts a wait already under way.
+struct Wake {
+    poller: Poller,
+    pending: AtomicBool,
+}
+
+impl Wake {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            poller: Poller::new()?,
+            pending: AtomicBool::new(false),
+        })
+    }
+
+    fn ring(&self) -> io::Result<()> {
+        self.pending.store(true, Ordering::SeqCst);
+        self.poller.notify()
+    }
+}
+
 struct DeadlineStream {
     stream: TcpStream,
     read_deadline: Instant,
-    wake: Option<UnixStream>,
+    /// Set by `wake_on`: the poller this stream is registered with.
+    wake: Option<Arc<Wake>>,
+}
+
+impl DeadlineStream {
+    fn new(stream: TcpStream, read_deadline: Instant) -> Self {
+        Self {
+            stream,
+            read_deadline,
+            wake: None,
+        }
+    }
+
+    /// From now on a key press interrupts a read, which returns WouldBlock.
+    fn wake_on(&mut self, wake: Arc<Wake>) -> io::Result<()> {
+        // SAFETY: Drop deletes the stream from this poller before the stream
+        // is closed, and the stream is not registered anywhere else.
+        unsafe { wake.poller.add(&self.stream, Event::none(SOCKET_KEY))? };
+        self.wake = Some(wake);
+        Ok(())
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        self.read_deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| ErrorKind::TimedOut.into())
+    }
+}
+
+impl Drop for DeadlineStream {
+    fn drop(&mut self) {
+        if let Some(wake) = &self.wake {
+            let _ = wake.poller.delete(&self.stream);
+        }
+    }
 }
 
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        // Tungstenite can resume a partial frame after WouldBlock. Poll both
-        // descriptors on every underlying read, including mid-frame reads.
-        let mut fds = [
-            libc::pollfd {
-                fd: self.stream.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.wake.as_ref().map_or(-1, AsRawFd::as_raw_fd),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        loop {
-            let remaining = self
-                .read_deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or(ErrorKind::TimedOut)?;
-            let millis = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-            // SAFETY: fds is initialized, live and exclusively borrowed for poll.
-            match unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, millis) } {
-                0 => return Err(ErrorKind::TimedOut.into()),
-                result if result < 0 => {
-                    let error = io::Error::last_os_error();
-                    if error.kind() != ErrorKind::Interrupted {
-                        return Err(error);
-                    }
+        // Tungstenite can resume a partial frame after WouldBlock. Check for a
+        // key press on every underlying read, including mid-frame reads.
+        if let Some(wake) = &self.wake {
+            let mut events = Events::new();
+            loop {
+                if wake.pending.swap(false, Ordering::SeqCst) {
+                    return Err(ErrorKind::WouldBlock.into());
                 }
-                _ if fds[1].revents != 0 => return Err(ErrorKind::WouldBlock.into()),
-                _ => return self.stream.read(buffer),
+                let remaining = self.remaining()?;
+                // Registrations are one-shot: arm it again for this wait.
+                wake.poller
+                    .modify(&self.stream, Event::readable(SOCKET_KEY))?;
+                events.clear();
+                wake.poller.wait(&mut events, Some(remaining))?;
+                // A press that arrived with data still goes first; the data
+                // waits in the socket for the next read.
+                if wake.pending.swap(false, Ordering::SeqCst) {
+                    return Err(ErrorKind::WouldBlock.into());
+                }
+                if !events.is_empty() {
+                    break;
+                }
+                // Timed out, or woken with nothing to do: check the deadline.
             }
+        }
+        // A read timeout bounds a read without a poller, and a spurious
+        // readiness report with one.
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        match self.stream.read(buffer) {
+            // Unix reports an expired read timeout as WouldBlock, Windows as
+            // TimedOut. WouldBlock here would read as a key press.
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Err(ErrorKind::TimedOut.into()),
+            result => result,
         }
     }
 }
@@ -123,7 +183,7 @@ pub enum Input {
 
 pub struct Commands {
     sender: mpsc::SyncSender<Input>,
-    wake: UnixStream,
+    wake: Arc<Wake>,
 }
 
 impl Commands {
@@ -131,14 +191,14 @@ impl Commands {
         self.sender
             .try_send(command)
             .map_err(|_| anyhow!("T3 Code command queue is unavailable"))?;
-        loop {
-            match (&self.wake).write(&[1]) {
-                Ok(_) => return Ok(()),
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error).context("wake T3 Code socket"),
-            }
-        }
+        self.wake.ring().context("wake T3 Code socket")
+    }
+}
+
+impl Drop for Commands {
+    /// Wakes the reader so it sees that nobody is listening any more.
+    fn drop(&mut self) {
+        let _ = self.wake.ring();
     }
 }
 
@@ -150,39 +210,19 @@ pub struct Connection {
 
 struct CommandQueue {
     receiver: mpsc::Receiver<Input>,
-    wake: UnixStream,
+    wake: Arc<Wake>,
 }
 
 fn command_channel() -> io::Result<(Commands, CommandQueue)> {
-    let (writer, reader) = UnixStream::pair()?;
-    writer.set_nonblocking(true)?;
-    reader.set_nonblocking(true)?;
+    let wake = Arc::new(Wake::new()?);
     let (sender, receiver) = mpsc::sync_channel(2 * crate::config::KEYS);
     Ok((
         Commands {
             sender,
-            wake: writer,
+            wake: Arc::clone(&wake),
         },
-        CommandQueue {
-            receiver,
-            wake: reader,
-        },
+        CommandQueue { receiver, wake },
     ))
-}
-
-impl CommandQueue {
-    fn drain_wake(&self) -> io::Result<()> {
-        let mut buffer = [0; 256];
-        loop {
-            match (&self.wake).read(&mut buffer) {
-                Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
-                Ok(_) => {}
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
 }
 
 /// Who is watching: the deck, which acts on key presses and keeps weekly
@@ -240,9 +280,9 @@ fn reconnect(
     while !sender.is_closed() {
         let result = connect(&agent, &config.origin, &config.token_file).and_then(|mut socket| {
             // Never replay an input across a disconnect.
-            queue.drain_wake()?;
+            queue.wake.pending.store(false, Ordering::SeqCst);
             while queue.receiver.try_recv().is_ok() {}
-            socket.get_mut().wake = Some(queue.wake.try_clone()?);
+            socket.get_mut().wake_on(Arc::clone(&queue.wake))?;
             let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
             subscribe(&mut socket, sender, show_limits, role, queue, controls)
         });
@@ -272,14 +312,20 @@ struct Ticket {
 
 pub fn read_token_file(token_file: &Path) -> Result<String> {
     let mut file = File::open(token_file).context("open the configured T3 Code token file")?;
-    let permissions = file
-        .metadata()
-        .context("read permissions of the open T3 Code token file")?
-        .permissions();
-    ensure!(
-        permissions.mode() & 0o077 == 0,
-        "T3 Code token file must be private to its owner (mode 0600)"
-    );
+    // On Windows the token lives in the user profile, which only its owner
+    // (and administrators) can read by default.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = file
+            .metadata()
+            .context("read permissions of the open T3 Code token file")?
+            .permissions();
+        ensure!(
+            permissions.mode() & 0o077 == 0,
+            "T3 Code token file must be private to its owner (mode 0600)"
+        );
+    }
     let mut token = String::new();
     file.read_to_string(&mut token)
         .context("read the configured T3 Code token file")?;
@@ -327,11 +373,7 @@ fn connect(agent: &ureq::Agent, origin: &str, token_file: &Path) -> Result<Socke
     let stream =
         TcpStream::connect_timeout(&address, IO_TIMEOUT).context("connect to T3 Code WebSocket")?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    let stream = DeadlineStream {
-        stream,
-        read_deadline: Instant::now() + IO_TIMEOUT,
-        wake: None,
-    };
+    let stream = DeadlineStream::new(stream, Instant::now() + IO_TIMEOUT);
     // The peer is the loopback T3 Code server this token authenticates. Its
     // initial shell snapshot carries every retained settled thread
     // (apps/server/src/orchestration-v2/ShellStream.ts) and has no fixed bound,
@@ -523,7 +565,6 @@ fn subscribe(
             });
         }
 
-        queue.drain_wake()?;
         if let (true, Some(config)) = (synced, &config) {
             if let Some(controls) = &mut controls {
                 dirty |= controls.expire(now);

@@ -1,6 +1,9 @@
 //! baredeck Studio: see what each Stream Deck key does and change it. It edits
 //! deck.toml and nothing else, and runs only while its window is open.
 
+// A window, not a console program: Windows opens no console beside it.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod deck;
 mod keys;
 mod setup;
@@ -19,8 +22,8 @@ fn config_path() -> Result<PathBuf, String> {
     let mut args = env::args_os().skip(1);
     match (args.next(), args.next(), args.next()) {
         (None, ..) => {
-            let home = env::var_os("HOME").ok_or("HOME is not set")?;
-            Ok(PathBuf::from(home).join(".config/baredeck/deck.toml"))
+            let home = env::home_dir().ok_or("the home directory is unknown")?;
+            Ok(home.join(".config").join("baredeck").join("deck.toml"))
         }
         (Some(flag), Some(path), None) if flag == "--config" => Ok(PathBuf::from(path)),
         _ => Err(USAGE.to_owned()),
