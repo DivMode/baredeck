@@ -239,6 +239,22 @@ pub enum Role {
     Viewer,
 }
 
+impl Role {
+    pub fn subscriptions(self, config: &Config) -> (bool, bool) {
+        let show_limits = self == Self::Viewer
+            || config
+                .keys
+                .iter()
+                .any(|key| matches!(key, Key::WeeklyLimit { .. }));
+        let show_controls = self == Self::Viewer
+            || config
+                .keys
+                .iter()
+                .any(|key| Control::for_key(*key).is_some());
+        (show_limits, show_controls)
+    }
+}
+
 pub fn watch(config: Config, role: Role) -> Result<Connection> {
     let (sender, receiver) = watch::channel(None);
     let (commands, queue) = command_channel().context("create T3 Code command channel")?;
@@ -261,16 +277,7 @@ fn reconnect(
     queue: &CommandQueue,
     opens: &async_mpsc::UnboundedSender<ThreadLink>,
 ) {
-    let show_limits = role == Role::Viewer
-        || config
-            .keys
-            .iter()
-            .any(|key| matches!(key, Key::WeeklyLimit { .. }));
-    let show_controls = role == Role::Viewer
-        || config
-            .keys
-            .iter()
-            .any(|key| Control::for_key(*key).is_some());
+    let (show_limits, show_controls) = role.subscriptions(config);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .proxy(None)

@@ -187,10 +187,14 @@ baredeck --config path/to/deck.toml
 
 The login item it sets up runs the BareDeck you opened. Without a config, it
 offers a first-run setup that asks T3 Code for a token and writes a starting
-`deck.toml`. After a Save, it applies `start_at_login` and restarts the
-running deck so it shows the change. A config it cannot write, such as one in
-the Nix store, opens read-only. Opened from Explorer on Windows, it closes the
-console window Windows gives it. See
+`deck.toml`. After a Save, it applies `start_at_login`. A running deck checks
+the config every 500 ms and applies changes from the window or a text editor.
+If an edit is invalid or the file is temporarily unavailable, the deck keeps
+the last valid version and logs the reason. Save follows symbolic links and
+writes to the final target. Both the target file and its directory must be
+writable, so a deck in the read-only Nix store still opens read-only. Opened
+from Explorer on Windows, BareDeck closes the console window Windows gives it.
+See
 [`docs/adr/0002-window.md`](docs/adr/0002-window.md).
 
 ### T3 Code controls

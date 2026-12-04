@@ -39,8 +39,8 @@ launchd agent for starting at login, and `/usr/bin/open` for thread links.
      launchd and systemd do, and appends its output to
      `%LOCALAPPDATA%\baredeck\baredeck.log`. The supervisor leaves the console
      Windows gives a program started at login, so no window stays open.
-     `uninstall` and a restart set a named event the supervisor waits on and
-     wait for its named mutex to go; nothing searches for processes by name.
+     `uninstall` sets a named event the supervisor waits on and waits for its
+     named mutex to go; nothing searches for processes by name.
 5. **Links open with the system's handler:** `open` on macOS, `xdg-open` on
    Linux, `url.dll,FileProtocolHandler` on Windows.
 6. **The window leaves its console on Windows.** The window and the deck are

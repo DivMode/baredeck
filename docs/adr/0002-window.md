@@ -11,6 +11,8 @@
   (the app, its window, menus and prose), like OpenDeck; what people type or
   machines read stays lowercase: the `baredeck` command, crate, Homebrew
   formula, repository and `~/.config/baredeck`.
+- Amended: 2026-12-04, Save writes through writable links and the running deck
+  reloads changes itself (#19).
 
 ## Context
 
@@ -62,34 +64,36 @@ document the deck in its comments, like infrastructure as code.
    surrounding comments and spacing; comments, ordering and formatting
    elsewhere are untouched. A new key is written with the `Serialize` that the
    config types derive next to their `Deserialize`, so it loads back. The
-   result goes to `deck.toml.new` in the same directory, which is then renamed
-   over `deck.toml`. `origin` and `token_file` are never rewritten, and the
+   result goes to `deck.toml.new` beside the final target, which is then
+   renamed over that file. `origin` and `token_file` are never rewritten, and the
    token file is never touched by Save.
 6. **Never overwrite edits made elsewhere.** The window keeps the exact text it
    loaded. Save compares it with the file's current contents and refuses on any
    difference, offering "Reload from file". When the window becomes active
    again and there are no unsaved changes, the window reloads a file that
-   changed. There is no polling and no file watcher, in the window or in the
-   daemon.
+   changed. The daemon re-reads the file through the path it was given every
+   500 ms and compares the bytes. A file can sit at the end of a link chain
+   that Home Manager replaces on rebuild, and Git can replace the file on
+   checkout. A directory watcher can miss a retargeted link. Reading a few KB
+   twice a second needs no dependency and works the same on macOS, Linux and
+   Windows. When a read or parse fails, the daemon keeps the last valid deck
+   and logs the reason once for that change.
 7. **Start at login is in the file too.** `start_at_login = true|false` is an
    optional top-level field, false when absent, which `baredeck run` ignores.
    `service::apply` installs the launchd agent when the field is true and the
    agent is not installed, and uninstalls it when false and installed. The
    window calls it after every Save; `baredeck service apply --config <path>` calls it
    from the command line, so a hand-edited file has the same effect.
-   An agent that runs a different deck file is left alone, so saving one deck
-   never stops or restarts the deck that starts at login. When the agent stays
-   installed for this file, Save restarts it (`launchctl kickstart -k`) so the deck reads the
-   new file; that restart is the only reload mechanism.
+   An agent that runs a different deck file is left alone. A running deck
+   reloads its config after a Save, so Save no longer restarts it.
 8. **One daemon at a time.** Installing, from the window or
    `baredeck service install`, refuses when `launchctl list` shows
    another label containing "baredeck", such as a Nix-managed
    `org.nix-community.home.baredeck`: two daemons would fight over the deck.
-9. **Read-only decks.** When the config file cannot be opened for writing, its
-   directory has no write permission, or it is a symbolic link (Home Manager
-   links configs into the read-only Nix store, and the atomic rename would
-   replace the link with a file), editing is off and a banner says the deck is
-   managed elsewhere. Explaining keys still works.
+9. **Read-only decks.** The window follows symbolic links. Editing is on when
+   the final target can be opened for writing and its directory is writable.
+   A link into the read-only Nix store still opens read-only, and a banner
+   says the deck is managed elsewhere. Explaining keys still works.
 10. **First run.** With no config file, the window offers setup instead of the
     deck. "Connect to T3 Code" runs T3 Code's own `~/.t3/bin/t3 auth session
     issue … --token-only` with its standard output connected directly to

@@ -3,6 +3,7 @@ use std::{
     future::pending,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -18,7 +19,7 @@ mod state;
 mod t3;
 mod window;
 
-use config::Config;
+use config::{Config, ConfigFile};
 use render::Renderer;
 use serde::Deserialize;
 use state::{Controller, Face, View};
@@ -82,7 +83,7 @@ fn main() -> Result<()> {
             .enable_all()
             .build()
             .context("start the deck's runtime")?
-            .block_on(run(Config::load(&config)?)),
+            .block_on(run(config)),
         Mode::Preview {
             config,
             snapshot,
@@ -104,13 +105,17 @@ fn open_window(config: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-async fn run(config: Config) -> Result<()> {
-    let keys = config.keys;
+async fn run(path: PathBuf) -> Result<()> {
+    const RELOAD_INTERVAL: Duration = Duration::from_millis(500);
+    let (mut file, mut config) = ConfigFile::open(path)?;
     let targets = device::ButtonTargets::default();
     let (deck, mut buttons) = device::connect(config.brightness, targets.clone())?;
-    let mut controller = Controller::new(deck, keys, targets)?;
+    let mut controller = Controller::new(deck, config.keys, targets)?;
     controller.update(None, Instant::now())?;
-    let mut t3 = t3::watch(config, t3::Role::Deck)?;
+    let role = t3::Role::Deck;
+    let mut t3 = t3::watch(config.clone(), role)?;
+    let mut reload = time::interval(RELOAD_INTERVAL);
+    reload.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             result = t3.views.changed() => {
@@ -139,6 +144,32 @@ async fn run(config: Config) -> Result<()> {
             target = t3.opens.recv() => {
                 let target = target.context("T3 Code socket reader stopped")?;
                 open_thread(&target.environment_id, &target.thread_id);
+            }
+            _ = reload.tick() => {
+                match file.poll() {
+                    Some(Ok(next)) => {
+                        let reconnect = next.origin != config.origin
+                            || next.token_file != config.token_file
+                            || role.subscriptions(&next) != role.subscriptions(&config);
+                        if reconnect {
+                            t3 = t3::watch(next.clone(), role)?;
+                        }
+                        if next.brightness != config.brightness {
+                            controller.set_brightness(next.brightness)?;
+                        }
+                        if reconnect || next.keys != config.keys {
+                            let shown = t3.views.borrow_and_update().clone();
+                            controller.set_keys(next.keys, shown.as_ref(), Instant::now())?;
+                        }
+                        config = next;
+                        eprintln!("Loaded the changed deck.toml.");
+                    }
+                    Some(Err(error)) => {
+                        let reason = format!("{error:#}").replace(['\r', '\n'], " ");
+                        eprintln!("deck.toml changed but could not be used, so the deck keeps the last version that worked: {reason}");
+                    }
+                    None => {}
+                }
             }
             () = blink_wait(controller.blink_deadline()) => controller.tick(Instant::now())?,
         }

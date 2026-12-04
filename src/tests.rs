@@ -633,6 +633,85 @@ fn config_load_rejects_a_malformed_explicit_port() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn config_poll_reports_changes_and_recovers_after_invalid_or_missing_edits() -> Result<()> {
+    let path = scratch_file("live-reload.toml")?;
+    let replacement = scratch_file("live-reload-replacement.toml")?;
+    let example = include_str!("../examples/t3-deck.toml");
+    fs::write(&path, example)?;
+    let (mut file, initial) = ConfigFile::open(path.clone())?;
+    assert_eq!(initial.brightness, 60);
+    assert!(file.poll().is_none());
+
+    let edited = example.replace("brightness = 60", "brightness = 45");
+    fs::write(&path, &edited)?;
+    assert_eq!(file.poll().expect("edited config")?.brightness, 45);
+    assert!(file.poll().is_none());
+
+    fs::write(&path, "keys = [")?;
+    let invalid = file.poll().expect("invalid TOML edit").err().unwrap();
+    assert_eq!(invalid.to_string(), "parse deck config");
+    assert!(file.poll().is_none());
+
+    fs::write(
+        &path,
+        example.replace("brightness = 60", "brightness = 101"),
+    )?;
+    let invalid = file.poll().expect("invalid brightness edit").err().unwrap();
+    assert_eq!(invalid.to_string(), "brightness must be in 0..=100");
+    assert!(file.poll().is_none());
+
+    fs::write(&replacement, &edited)?;
+    fs::rename(&replacement, &path)?;
+    assert_eq!(file.poll().expect("replaced config")?.brightness, 45);
+
+    fs::remove_file(&path)?;
+    let missing = file.poll().expect("missing file").err().unwrap();
+    assert_eq!(
+        missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(file.poll().is_none());
+
+    fs::write(&path, edited)?;
+    assert_eq!(file.poll().expect("restored config")?.brightness, 45);
+    assert!(file.poll().is_none());
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn config_poll_follows_a_retargeted_link_in_the_chain() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let path = scratch_file("live-link.toml")?;
+    let intermediate = scratch_file("live-link-intermediate.toml")?;
+    let first = scratch_file("live-link-first.toml")?;
+    let second = scratch_file("live-link-second.toml")?;
+    let example = include_str!("../examples/t3-deck.toml");
+    fs::write(&first, example)?;
+    fs::write(
+        &second,
+        example.replace("brightness = 60", "brightness = 25"),
+    )?;
+    symlink(&first, &intermediate)?;
+    symlink(&intermediate, &path)?;
+
+    let (mut file, initial) = ConfigFile::open(path.clone())?;
+    assert_eq!(initial.brightness, 60);
+    assert!(file.poll().is_none());
+
+    fs::remove_file(&intermediate)?;
+    symlink(&second, &intermediate)?;
+    assert_eq!(file.poll().expect("retargeted config")?.brightness, 25);
+    assert!(file.poll().is_none());
+    for path in [path, intermediate, first, second] {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn token_reader_rejects_a_publicly_readable_file() -> Result<()> {
@@ -655,6 +734,7 @@ type Write = (u8, Vec<u8>);
 #[derive(Clone, Default)]
 struct RecordingDeck {
     writes: Rc<RefCell<Vec<Write>>>,
+    brightness: Rc<RefCell<Vec<u8>>>,
 }
 
 impl RecordingDeck {
@@ -664,6 +744,11 @@ impl RecordingDeck {
 }
 
 impl Deck for RecordingDeck {
+    fn set_brightness(&mut self, brightness: u8) -> Result<()> {
+        self.brightness.borrow_mut().push(brightness);
+        Ok(())
+    }
+
     fn set_key_image(&mut self, index: u8, jpeg: &[u8]) -> Result<()> {
         self.writes.borrow_mut().push((index, jpeg.to_vec()));
         Ok(())
@@ -737,6 +822,17 @@ fn only_changed_keys_write_to_the_device() -> Result<()> {
         .title
         .push_str(" edited beyond the ellipsis");
     controller.update(Some(&view), now + Duration::from_secs(1))?;
+    assert!(deck.take().is_empty());
+
+    // Live edits can remove a key that previously opened a thread.
+    let mut edited = keys;
+    edited[6] = Key::Empty;
+    controller.set_keys(edited, Some(&view), now + Duration::from_secs(1))?;
+    assert_eq!(indices(&deck.take()), [6]);
+    assert!(targets.capture(6).is_none());
+
+    controller.set_brightness(35)?;
+    assert_eq!(deck.brightness.take(), [35]);
     assert!(deck.take().is_empty());
     Ok(())
 }

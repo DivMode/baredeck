@@ -147,17 +147,6 @@ pub fn runs_config(command: &str, config: &Path) -> bool {
     })
 }
 
-pub fn restart() -> Result<bool> {
-    let Some(command) = installed_definition()? else {
-        return Ok(false);
-    };
-    let (program, config) = parse_command_line(&command)
-        .with_context(|| format!("the BareDeck login item is not one install wrote: {command}"))?;
-    stop()?;
-    start(Path::new(program), Path::new(config))?;
-    Ok(true)
-}
-
 /// Windows has no other login item that starts BareDeck.
 pub fn other_agent() -> Result<Option<String>> {
     Ok(None)

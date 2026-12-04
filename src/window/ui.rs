@@ -1,7 +1,13 @@
 //! The BareDeck window: the deck as the hardware shows it, a panel that explains
 //! and edits the selected key, and Save.
 
-use std::{cell::Cell, env, io, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    env, io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use crate::{
     config::{Config, KEYS, Key},
@@ -103,7 +109,7 @@ impl AppView {
 
     /// Reads deck.toml and shows it, or first-run setup when there is none.
     fn open(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        self.screen = if !self.path.exists() {
+        self.screen = if config_is_missing(&self.path) {
             Screen::Setup(SetupScreen {
                 start_at_login: true,
                 busy: false,
@@ -288,8 +294,7 @@ impl AppView {
         let Some(deck) = self.deck().filter(|deck| deck.writable && !deck.saving) else {
             return;
         };
-        // With nothing edited there is nothing to write and no reason to
-        // restart the deck, but Save still retries a login item that failed.
+        // Save still retries a login item that failed when there are no edits.
         let changed = !deck.edits.same(&deck.file.saved);
         if changed {
             match deck.file.save(&deck.edits) {
@@ -347,16 +352,22 @@ impl AppView {
     /// Back in the window: show edits made to the file elsewhere, unless that
     /// would discard unsaved changes here.
     fn reload_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.screen {
+        let path = self.path.clone();
+        match &mut self.screen {
             Screen::Deck(deck) => {
                 let edited = !deck.edits.same(&deck.file.saved);
                 if !edited && !deck.file.unchanged_on_disk().unwrap_or(false) {
                     self.reload(window, cx);
+                } else if deck.writable != writable(&path) {
+                    // A link retargeted to a file with the same contents,
+                    // such as Home Manager moving the deck out of the store.
+                    deck.writable = !deck.writable;
+                    cx.notify();
                 }
             }
             Screen::Broken(_) => self.reload(window, cx),
             Screen::Setup(setup) => {
-                if !setup.busy && self.path.exists() {
+                if !setup.busy && !config_is_missing(&self.path) {
                     self.reload(window, cx);
                 }
             }
@@ -405,9 +416,12 @@ fn offline_status() -> String {
     "T3 Code is not connected. Open T3 Code; BareDeck connects by itself.".into()
 }
 
-/// After a save: make the login item match `start_at_login`, then, when the
-/// file changed, restart a running deck so it reads the new file.
-fn apply_login_item(path: &std::path::Path, changed: bool) -> Result<&'static str> {
+fn config_is_missing(path: &Path) -> bool {
+    matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Makes the login item match `start_at_login` after a Save.
+fn apply_login_item(path: &Path, changed: bool) -> Result<&'static str> {
     Ok(
         match service::apply(
             || env::current_exe().context("find the BareDeck program"),
@@ -417,12 +431,11 @@ fn apply_login_item(path: &std::path::Path, changed: bool) -> Result<&'static st
                 "Saved. BareDeck now starts at login and is running this deck."
             }
             Applied::OtherDeck => {
-                "Saved. Something else starts BareDeck at login (another deck file or login item), so it was left as it is; the deck shows this change once that one restarts."
+                "Saved. Something else starts BareDeck at login (another deck file or login item). If it runs this file, the deck shows the change."
             }
             Applied::Uninstalled => "Saved. BareDeck is stopped and no longer starts at login.",
             Applied::Unchanged { running: true } if changed => {
-                service::restart()?;
-                "Saved. The deck restarted to show the change."
+                "Saved. The running deck reloads this file automatically."
             }
             Applied::Unchanged { running: true } => "Saved. BareDeck starts at login.",
             Applied::Unchanged { running: false } => "Saved.",
@@ -432,7 +445,7 @@ fn apply_login_item(path: &std::path::Path, changed: bool) -> Result<&'static st
 
 /// Signs in and writes the deck. Once deck.toml exists the deck opens, even
 /// when starting at login failed; the notice says why.
-fn first_run(path: &std::path::Path, start: bool) -> Result<(String, u32)> {
+fn first_run(path: &Path, start: bool) -> Result<(String, u32)> {
     let directory = path.parent().context("the config path has no directory")?;
     setup::issue_token(&setup::t3_command()?, &directory.join(setup::TOKEN_FILE))?;
     setup::write_default_config(path, start)?;

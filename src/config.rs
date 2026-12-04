@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::OsStr,
-    fs,
+    fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::http::Uri;
 
 pub const KEYS: usize = 15;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub origin: String,
@@ -25,7 +25,7 @@ pub struct Config {
     pub keys: [Key; KEYS],
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Key {
     Count { state: Count },
@@ -41,7 +41,7 @@ pub enum Key {
     Empty,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum SendTemplate {
     Continue,
@@ -65,9 +65,12 @@ pub enum Provider {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let mut config: Self =
-            toml::from_str(&fs::read_to_string(path).context("read deck config")?)
-                .context("parse deck config")?;
+        Self::parse(path, &fs::read(path).context("read deck config")?)
+    }
+
+    fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(bytes).context("read deck config as UTF-8")?;
+        let mut config: Self = toml::from_str(text).context("parse deck config")?;
         ensure!(config.brightness <= 100, "brightness must be in 0..=100");
         let origin: Uri = config.origin.parse().context("parse T3 Code origin")?;
         ensure!(
@@ -102,12 +105,59 @@ impl Config {
         };
         ensure!(ip.is_loopback(), "origin must use a loopback address");
         config.origin = format!("http://{}", SocketAddr::new(ip, port));
+        // An empty path would resolve to the config's directory.
+        ensure!(
+            !config.token_file.as_os_str().is_empty(),
+            "token_file must name a file"
+        );
         config.token_file = resolve_token_file(
             &config.token_file,
             path,
             env::home_dir().as_deref().map(Path::as_os_str),
         )?;
         Ok(config)
+    }
+}
+
+/// Re-reads the original path so a replaced file or retargeted link is seen.
+pub struct ConfigFile {
+    path: PathBuf,
+    last: Result<Vec<u8>, (io::ErrorKind, Option<i32>)>,
+}
+
+impl ConfigFile {
+    pub fn open(path: PathBuf) -> Result<(Self, Config)> {
+        let bytes = fs::read(&path).context("read deck config")?;
+        let config = Config::parse(&path, &bytes)?;
+        Ok((
+            Self {
+                path,
+                last: Ok(bytes),
+            },
+            config,
+        ))
+    }
+
+    /// Reports each change once, including invalid bytes and read failures.
+    pub fn poll(&mut self) -> Option<Result<Config>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => {
+                if self.last.as_ref().is_ok_and(|last| *last == bytes) {
+                    return None;
+                }
+                let config = Config::parse(&self.path, &bytes);
+                self.last = Ok(bytes);
+                Some(config)
+            }
+            Err(error) => {
+                let failure = (error.kind(), error.raw_os_error());
+                if self.last.as_ref().is_err_and(|last| *last == failure) {
+                    return None;
+                }
+                self.last = Err(failure);
+                Some(Err(error).context("read deck config"))
+            }
+        }
     }
 }
 

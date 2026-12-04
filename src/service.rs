@@ -142,9 +142,8 @@ pub fn uninstall() -> Result<bool> {
 
 /// Installs or uninstalls the login item so it matches the config's
 /// `start_at_login`, the same whether the file was edited by hand or in the BareDeck window.
-/// A login item that runs another deck file is left alone: saving one deck must
-/// not stop or restart the deck that starts at login. `program` is asked for
-/// only when installing.
+/// A login item that runs another deck file is left alone. `program` is asked
+/// for only when installing.
 pub fn apply(program: impl FnOnce() -> Result<PathBuf>, config: &Path) -> Result<Applied> {
     let wanted = Config::load(config)?.start_at_login;
     let config = std::path::absolute(config)
@@ -166,10 +165,4 @@ pub fn apply(program: impl FnOnce() -> Result<PathBuf>, config: &Path) -> Result
         }
         (running, _) => Applied::Unchanged { running },
     })
-}
-
-/// Restarts BareDeck so it reads its config again. False when it is not
-/// installed.
-pub fn restart() -> Result<bool> {
-    platform::restart()
 }
