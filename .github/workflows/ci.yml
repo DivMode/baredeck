@@ -35,12 +35,8 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
-      # Each package alone: building the workspace unifies features and the
-      # daemon would carry Studio's dependencies.
-      - name: Build baredeck
-        run: cargo build --release --locked --package baredeck
-      - name: Build Studio
-        run: cargo build --release --locked --package baredeck-studio
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked

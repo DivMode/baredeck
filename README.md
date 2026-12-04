@@ -61,9 +61,13 @@ and the T3 Code desktop app running on the same computer (it serves on
 steps 2 and 3 for you.
 
 1. Install baredeck: `cargo install --locked --path .` from a checkout
-   (`--locked` keeps the dependency versions CI tested). On Linux, also
-   install `libudev-dev` (or your distribution's equivalent) and
-   `pkg-config` first, and let your user reach the Stream Deck with this udev
+   (`--locked` keeps the dependency versions CI tested). It is one program:
+   the deck and Studio. On macOS, building needs the Xcode Command Line Tools.
+   On Linux, first install `pkg-config`, `libudev-dev` and the X11, Wayland,
+   xkbcommon, fontconfig and Vulkan development packages Studio's window
+   needs (or your distribution's equivalents; the list is in
+   [`.github/workflows/ci.yml`](.github/workflows/ci.yml)), and let your user
+   reach the Stream Deck with this udev
    rule, saved as `/etc/udev/rules.d/70-streamdeck.rules`; then unplug the deck
    and plug it in again:
 
@@ -157,21 +161,18 @@ edited values and keeps your comments and layout. If the file changed since
 Studio read it, Save refuses and offers to reload it.
 
 ```sh
-cargo install --locked --path . && cargo install --locked --path studio
-baredeck-studio                      # ~/.config/baredeck/deck.toml
-baredeck-studio --config path/to/deck.toml
+baredeck                                    # ~/.config/baredeck/deck.toml
+baredeck studio --config path/to/deck.toml
 ```
 
-Install both, so they sit side by side: Studio sets up the `baredeck` next to
-it to start at login. Without a config, Studio offers a first-run setup that
+Studio is the same `baredeck` program, so the login item it sets up runs the
+program you opened it from. Without a config, Studio offers a first-run setup that
 asks T3 Code for a token and writes a starting `deck.toml`. After a Save,
 Studio applies `start_at_login` and restarts the running deck so it shows the
 change. A config Studio cannot write, such as one in the Nix store, opens
 read-only. Studio runs only while its window is open and never touches the
-Stream Deck itself. Building it needs the Xcode Command Line Tools on macOS;
-on Linux, the X11, Wayland, xkbcommon, fontconfig and Vulkan development
-packages (the list is in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-On Windows it opens no console window. See
+Stream Deck itself. Opened from Explorer on Windows, it closes the console
+window Windows gives it. See
 [`docs/adr/0002-studio.md`](docs/adr/0002-studio.md).
 
 ### T3 Code controls

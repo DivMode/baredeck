@@ -9,7 +9,15 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use tokio::time::{self, Instant};
 
-use baredeck::{config, controls, device, render, service, state, t3};
+mod config;
+mod controls;
+mod device;
+mod render;
+mod service;
+mod state;
+mod studio;
+mod t3;
+
 use config::Config;
 use render::Renderer;
 use serde::Deserialize;
@@ -19,12 +27,19 @@ use t3::protocol::{ServerConfig, Shell, Snapshot, Stamp};
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Without a command, baredeck opens Studio on the default deck.
     #[command(subcommand)]
-    command: Mode,
+    command: Option<Mode>,
 }
 
 #[derive(Subcommand)]
 enum Mode {
+    /// Open Studio, the window that shows the deck and edits deck.toml.
+    Studio {
+        /// The deck to edit [default: ~/.config/baredeck/deck.toml].
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Show live T3 Code state on a Stream Deck MK.2.
     Run {
         #[arg(long)]
@@ -49,15 +64,22 @@ enum Mode {
     Service(service::Service),
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    match Cli::parse().command {
+fn main() -> Result<()> {
+    match Cli::parse()
+        .command
+        .unwrap_or(Mode::Studio { config: None })
+    {
+        Mode::Studio { config } => studio(config),
         #[cfg(windows)]
         Mode::Run {
             config,
             keep_alive: true,
         } => service::supervise(&config),
-        Mode::Run { config, .. } => run(Config::load(&config)?).await,
+        Mode::Run { config, .. } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("start the deck's runtime")?
+            .block_on(run(Config::load(&config)?)),
         Mode::Preview {
             config,
             snapshot,
@@ -65,6 +87,18 @@ async fn main() -> Result<()> {
         } => preview(&Config::load(&config)?, &snapshot, &out),
         Mode::Service(service) => service::handle(service),
     }
+}
+
+/// GPUI runs on the main thread; only the deck builds a Tokio runtime.
+fn studio(config: Option<PathBuf>) -> Result<()> {
+    let path = match config {
+        Some(path) => path,
+        None => studio::default_config()?,
+    };
+    #[cfg(windows)]
+    service::leave_own_console();
+    studio::open(path);
+    Ok(())
 }
 
 async fn run(config: Config) -> Result<()> {

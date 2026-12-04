@@ -2,7 +2,7 @@
 //! follows the README's key tables, rewritten for someone who never edits
 //! the config by hand.
 
-use baredeck::config::{Count, Key, Provider, SendTemplate};
+use crate::config::{Count, Key, Provider, SendTemplate};
 
 /// A choice in the key type picker. `key` is what choosing it sets when the
 /// key had another type.

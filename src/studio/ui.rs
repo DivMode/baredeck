@@ -3,14 +3,14 @@
 
 use std::{cell::Cell, env, io, path::PathBuf, rc::Rc, sync::Arc};
 
-use anyhow::{Context as _, Result, bail};
-use baredeck::{
+use crate::{
     config::{Config, KEYS, Key},
     render::Renderer,
     service::{self, Applied},
     state::{Face, View},
     t3,
 };
+use anyhow::{Context as _, Result};
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, FontWeight, Hsla, Image, ImageFormat,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
@@ -18,7 +18,7 @@ use gpui::{
     px, relative, rgb, rgba,
 };
 
-use crate::{
+use super::{
     deck::{DeckFile, Edits, SaveError, same_key, writable},
     keys, setup,
 };
@@ -405,35 +405,29 @@ fn offline_status() -> String {
     "T3 Code is not connected. Open T3 Code; Studio connects by itself.".into()
 }
 
-/// The daemon Studio installs at login: the `baredeck` program beside Studio.
-fn daemon_program() -> Result<PathBuf> {
-    let studio = env::current_exe().context("find the Studio program")?;
-    let program = studio.with_file_name(format!("baredeck{}", env::consts::EXE_SUFFIX));
-    if !program.is_file() {
-        bail!(
-            "baredeck is not installed next to Studio ({}), so it cannot start at login",
-            program.display()
-        );
-    }
-    Ok(program)
-}
-
 /// After a save: make the login item match `start_at_login`, then, when the
 /// file changed, restart a running deck so it reads the new file.
 fn apply_login_item(path: &std::path::Path, changed: bool) -> Result<&'static str> {
-    Ok(match service::apply(daemon_program, path)? {
-        Applied::Installed(_) => "Saved. baredeck now starts at login and is running this deck.",
-        Applied::OtherDeck => {
-            "Saved. Something else starts baredeck at login (another deck file or login item), so it was left as it is; the deck shows this change once that one restarts."
-        }
-        Applied::Uninstalled => "Saved. baredeck is stopped and no longer starts at login.",
-        Applied::Unchanged { running: true } if changed => {
-            service::restart()?;
-            "Saved. The deck restarted to show the change."
-        }
-        Applied::Unchanged { running: true } => "Saved. baredeck starts at login.",
-        Applied::Unchanged { running: false } => "Saved.",
-    })
+    Ok(
+        match service::apply(
+            || env::current_exe().context("find the baredeck program"),
+            path,
+        )? {
+            Applied::Installed(_) => {
+                "Saved. baredeck now starts at login and is running this deck."
+            }
+            Applied::OtherDeck => {
+                "Saved. Something else starts baredeck at login (another deck file or login item), so it was left as it is; the deck shows this change once that one restarts."
+            }
+            Applied::Uninstalled => "Saved. baredeck is stopped and no longer starts at login.",
+            Applied::Unchanged { running: true } if changed => {
+                service::restart()?;
+                "Saved. The deck restarted to show the change."
+            }
+            Applied::Unchanged { running: true } => "Saved. baredeck starts at login.",
+            Applied::Unchanged { running: false } => "Saved.",
+        },
+    )
 }
 
 /// Signs in and writes the deck. Once deck.toml exists the deck opens, even
