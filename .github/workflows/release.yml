@@ -1,0 +1,132 @@
+name: release
+
+# A `v*` tag releases baredeck: binaries for macOS and Linux on a GitHub
+# release (the DivMode Homebrew tap installs those), then the crate on
+# crates.io through trusted publishing, so no registry token is stored
+# anywhere. crates.io accepts only this workflow file, in this repository,
+# running in the `release` environment, which only `v*` tags may use.
+#
+# A pull request that changes this file builds the binaries without releasing.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/release.yml"]
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag matches the crate version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          test "v$version" = "$TAG" || { echo "tag $TAG does not match version $version"; exit 1; }
+      - name: Draft the release
+        run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
+
+  binaries:
+    needs: draft
+    # Runs on pull requests too, where `draft` is skipped.
+    if: ${{ !failure() && !cancelled() }}
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      # Same list as ci.yml. Ubuntu 22.04 keeps the glibc the binary needs at 2.35.
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: >
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          pkg-config libudev-dev libxkbcommon-dev libxkbcommon-x11-dev
+          libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libvulkan-dev
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          name="baredeck-${TAG#v}-${{ matrix.target }}"
+          [[ "$TAG" == v* ]] || name="baredeck-pr-${{ matrix.target }}"
+          mkdir "$name"
+          cp "target/${{ matrix.target }}/release/baredeck" README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          cp -R LICENSES "$name/"
+          tar -czf "$name.tar.gz" "$name"
+          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+      - name: Upload to the draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: gh release upload "$TAG" "$ARCHIVE"
+
+  # crates.io installs resolve dependencies afresh unless the user passes
+  # --locked: check that such an install still builds on Linux.
+  unlocked:
+    needs: draft
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Linux libraries
+        run: >
+          sudo apt-get update && sudo apt-get install --yes --no-install-recommends
+          pkg-config libudev-dev libxkbcommon-dev libxkbcommon-x11-dev
+          libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libvulkan-dev
+      - name: Install without the lock file
+        run: cargo install --path . --root "$RUNNER_TEMP/unlocked"
+
+  publish-release:
+    needs: [binaries, unlocked]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checksums, then publish the release
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.tar.gz' --dir assets
+          (cd assets && sha256sum *.tar.gz > sha256sums.txt)
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" assets/sha256sums.txt
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+
+  crates-io:
+    needs: publish-release
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+        id: auth
+      - name: Publish
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

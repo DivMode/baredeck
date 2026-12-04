@@ -539,6 +539,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gpui",
  "image",
+ "libc",
  "polling",
  "serde",
  "serde_json",
