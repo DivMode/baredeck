@@ -40,9 +40,9 @@ a native Rust UI framework such as GPUI.
    runs as an opt-in bridge that starts Node only when such a plugin is
    configured, so users who do not use one pay nothing.
 6. **No resident UI.** A settings editor, if ever built, is a separate GPUI app
-   that runs only while editing. (Amended by ADR 0002: the editor is baredeck's own window, which runs
-   only while it is open and ships in the same program, opened by `baredeck`
-   with no command or, on macOS, by opening `baredeck.app`.)
+   that runs only while editing. (Amended by ADR 0002: the editor is baredeck's own window, which
+   runs only while it is open and ships in the same program, opened by
+   `baredeck` with no command or, on macOS, by opening `baredeck.app`.)
 
 ## Consequences
 
