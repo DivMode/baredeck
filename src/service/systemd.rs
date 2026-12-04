@@ -94,7 +94,7 @@ pub fn unit(program: &Path, config: &Path) -> Result<String> {
     Ok(format!(
         "# Written by baredeck service install; baredeck service uninstall removes it.
 [Unit]
-Description=baredeck: T3 Code on a Stream Deck
+Description=BareDeck: T3 Code on a Stream Deck
 
 [Service]
 ExecStart={program} run --config {config}

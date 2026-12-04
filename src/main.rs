@@ -57,7 +57,7 @@ enum Mode {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Start baredeck at login: a launchd agent, systemd user unit or Run key.
+    /// Start BareDeck at login: a launchd agent, systemd user unit or Run key.
     #[command(subcommand)]
     Service(service::Service),
 }

@@ -81,7 +81,7 @@ fn write_token(t3: &Path, partial: &Path) -> Result<()> {
             "session",
             "issue",
             "--label",
-            "baredeck",
+            "BareDeck",
             "--ttl",
             "365d",
             "--scope",

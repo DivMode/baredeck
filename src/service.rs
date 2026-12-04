@@ -36,12 +36,12 @@ pub use windows::{leave_own_console, supervise};
 
 #[derive(Subcommand)]
 pub enum Service {
-    /// Start baredeck now and at every login, with this config.
+    /// Start BareDeck now and at every login, with this config.
     Install {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Stop baredeck and remove it from login.
+    /// Stop BareDeck and remove it from login.
     Uninstall,
     /// Install or uninstall so the login item matches the config's start_at_login.
     Apply {
@@ -135,7 +135,7 @@ pub fn install(program: &Path, config: &Path) -> Result<Agent> {
     platform::install(program, &config)
 }
 
-/// Stops baredeck and removes it from login. False when it was not installed.
+/// Stops BareDeck and removes it from login. False when it was not installed.
 pub fn uninstall() -> Result<bool> {
     platform::uninstall()
 }

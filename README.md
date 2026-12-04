@@ -67,7 +67,10 @@ which does steps 2 and 3 for you.
      taps you trust). On macOS this installs `BareDeck.app`; Spotlight and
      Launchpad do not list a linked app, so to find it there copy it, again
      after each upgrade:
-     `ditto "$(brew --prefix)/opt/baredeck/BareDeck.app" ~/Applications/BareDeck.app`
+     `ditto "$(brew --prefix)/opt/baredeck/BareDeck.app" ~/Applications/BareDeck.app`.
+     Version 0.2.0 named the app `baredeck.app`: if you copied that one,
+     move it to the Trash first, then run `baredeck service install` again
+     if it started at login
    - macOS, by hand: the macOS archives on the
      [releases page](https://github.com/DivMode/baredeck/releases) hold
      `BareDeck.app`; its command is `BareDeck.app/Contents/MacOS/baredeck`.
@@ -100,7 +103,7 @@ which does steps 2 and 3 for you.
 
    ```sh
    mkdir -p ~/.config/baredeck
-   (umask 077; ~/.t3/bin/t3 auth session issue --label baredeck --ttl 365d \
+   (umask 077; ~/.t3/bin/t3 auth session issue --label BareDeck --ttl 365d \
      --scope orchestration:read --scope orchestration:operate \
      --token-only > ~/.config/baredeck/token)
    ```
@@ -109,7 +112,7 @@ which does steps 2 and 3 for you.
 
    ```powershell
    New-Item -ItemType Directory -Force "$HOME\.config\baredeck" | Out-Null
-   & "$HOME\.t3\bin\t3.cmd" auth session issue --label baredeck --ttl 365d `
+   & "$HOME\.t3\bin\t3.cmd" auth session issue --label BareDeck --ttl 365d `
      --scope orchestration:read --scope orchestration:operate `
      --token-only | Out-File -Encoding ascii "$HOME\.config\baredeck\token"
    ```
