@@ -4,6 +4,7 @@
 
 use std::{
     fs::{self, OpenOptions},
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
 
@@ -169,9 +170,20 @@ fn set_key(document: &mut DocumentMut, index: usize, key: &Key) -> Result<()> {
     Ok(())
 }
 
-/// Writes `deck.toml.new` beside the config, then renames it over the
-/// original, so a reader never sees a half-written file.
+/// Writes `deck.toml.new` beside the final target, then renames it over that
+/// file, so readers see a complete config and any links stay in place.
 pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
+    let target = match fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && matches!(fs::symlink_metadata(path), Err(error) if error.kind() == ErrorKind::NotFound) =>
+        {
+            path.to_owned()
+        }
+        Err(error) => return Err(error).with_context(|| format!("resolve {}", path.display())),
+    };
+    let path = target.as_path();
     let name = path
         .file_name()
         .context("deck config path has no file name")?;
@@ -194,19 +206,16 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the window may change this config. A config it cannot write, or a
-/// link to one kept elsewhere (Home Manager links into the read-only Nix
-/// store), is managed elsewhere; saving would replace the link.
+/// Whether the window can write the final file and replace it in its directory.
 pub fn writable(path: &Path) -> bool {
-    let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
-    let file_writable = OpenOptions::new().write(true).open(path).is_ok();
-    let directory = match path.parent() {
-        Some(directory) if !directory.as_os_str().is_empty() => directory,
-        _ => Path::new("."),
+    let Ok(target) = fs::canonicalize(path) else {
+        return false;
     };
-    let directory_writable =
-        fs::metadata(directory).is_ok_and(|meta| !meta.permissions().readonly());
-    !is_link && file_writable && directory_writable
+    let Some(directory) = target.parent() else {
+        return false;
+    };
+    OpenOptions::new().write(true).open(&target).is_ok()
+        && fs::metadata(directory).is_ok_and(|meta| !meta.permissions().readonly())
 }
 
 #[cfg(test)]
@@ -346,24 +355,66 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn read_only_files_directories_and_links_are_managed_elsewhere() -> Result<()> {
+    fn save_follows_the_link_chain_and_leaves_both_links_in_place() -> Result<()> {
+        let directory = scratch("linked-save")?;
+        let target_directory = directory.join("checkout");
+        let link_directory = directory.join("config");
+        fs::create_dir(&target_directory)?;
+        fs::create_dir(&link_directory)?;
+        let path = target_directory.join("deck.toml");
+        fs::write(&path, EXAMPLE)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let intermediate = link_directory.join("current.toml");
+        let link = link_directory.join("deck.toml");
+        symlink("../checkout/deck.toml", &intermediate)?;
+        symlink("current.toml", &link)?;
+
+        let mut deck = DeckFile::load(&link)?;
+        let mut edits = deck.saved;
+        edits.brightness = 35;
+        // A save must be able to write beside the target when the directory
+        // holding the links cannot be written.
+        fs::set_permissions(&link_directory, fs::Permissions::from_mode(0o555))?;
+        let can_edit = writable(&link);
+        let saved = deck.save(&edits);
+        fs::set_permissions(&link_directory, fs::Permissions::from_mode(0o755))?;
+        saved.map_err(|error| anyhow!("{error:?}"))?;
+        assert!(can_edit);
+        assert_eq!(Config::load(&path)?.brightness, 35);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_link(&link)?, Path::new("current.toml"));
+        assert_eq!(
+            fs::read_link(&intermediate)?,
+            Path::new("../checkout/deck.toml")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editability_follows_the_target_file_and_its_directory() -> Result<()> {
         let directory = scratch("read-only")?;
-        let path = directory.join("deck.toml");
+        let target_directory = directory.join("checkout");
+        fs::create_dir(&target_directory)?;
+        let path = target_directory.join("deck.toml");
         fs::write(&path, EXAMPLE)?;
         assert!(writable(&path));
 
         let link = directory.join("linked.toml");
         symlink(&path, &link)?;
-        assert!(!writable(&link));
+        assert!(writable(&link));
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
         assert!(!writable(&path));
+        assert!(!writable(&link));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
 
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o555))?;
+        fs::set_permissions(&target_directory, fs::Permissions::from_mode(0o555))?;
         let locked = writable(&path);
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+        let link_locked = writable(&link);
+        fs::set_permissions(&target_directory, fs::Permissions::from_mode(0o755))?;
         assert!(!locked);
+        assert!(!link_locked);
         Ok(())
     }
 }

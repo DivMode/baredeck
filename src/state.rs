@@ -866,8 +866,11 @@ impl Face {
             let Some(controls) = &view.controls else {
                 return Self::Offline;
             };
-            if let Some((key, review)) = &controls.review
-                && *key == index
+            // Only a send key reviews; after a reload changes this slot, a
+            // review left from its old send key is not this key's.
+            if matches!(key, Key::Send { .. })
+                && let Some((slot, review)) = &controls.review
+                && *slot == index
             {
                 return Self::ControlReview(review.clone());
             }
@@ -983,6 +986,15 @@ impl<D: Deck> Controller<D> {
         self.write(false, view)
     }
 
+    pub fn set_keys(&mut self, keys: [Key; KEYS], view: Option<&View>, now: Instant) -> Result<()> {
+        self.keys = keys;
+        self.update(view, now)
+    }
+
+    pub fn set_brightness(&mut self, brightness: u8) -> Result<()> {
+        self.deck.set_brightness(brightness)
+    }
+
     pub fn blink_deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -1013,26 +1025,28 @@ impl<D: Deck> Controller<D> {
             }
             // Publish the new destination after the corresponding image has
             // been written. The input thread captures it before queuing a press.
+            if blink_only {
+                continue;
+            }
             let key = self.keys[index];
-            if !blink_only && matches!(key, Key::Unseen | Key::MostUrgent) {
-                let target = view.and_then(|view| {
+            let target = if matches!(key, Key::Unseen | Key::MostUrgent) {
+                view.and_then(|view| {
                     view.target(key).map(|target| {
                         ButtonTarget::Open(ThreadLink {
                             environment_id: view.environment_id.clone(),
                             thread_id: target.id.clone(),
                         })
                     })
-                });
-                self.button_targets.show(index, target);
-            } else if !blink_only && let Some(control) = Control::for_key(key) {
-                let target = view
-                    .and_then(|view| view.controls.as_ref())
-                    .map(|controls| ButtonTarget::Control(control, controls.thread_id.clone()));
-                self.button_targets.show(index, target);
-            } else if !blink_only && matches!(key, Key::WeeklyLimit { .. }) {
-                self.button_targets
-                    .show(index, view.map(|_| ButtonTarget::Refresh));
-            }
+                })
+            } else if let Some(control) = Control::for_key(key) {
+                view.and_then(|view| view.controls.as_ref())
+                    .map(|controls| ButtonTarget::Control(control, controls.thread_id.clone()))
+            } else if matches!(key, Key::WeeklyLimit { .. }) {
+                view.map(|_| ButtonTarget::Refresh)
+            } else {
+                None
+            };
+            self.button_targets.show(index, target);
         }
         Ok(())
     }

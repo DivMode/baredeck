@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 use crate::{config::KEYS, controls::Control};
 
 pub trait Deck {
+    fn set_brightness(&mut self, brightness: u8) -> Result<()>;
     fn set_key_image(&mut self, index: u8, jpeg: &[u8]) -> Result<()>;
 }
 
@@ -101,11 +102,9 @@ pub fn connect(brightness: u8, targets: ButtonTargets) -> Result<(impl Deck, But
     // block for input while the writer sends reports, without polling.
     #[cfg(target_os = "macos")]
     hid.set_open_exclusive(false);
-    let writer = StreamDeck::connect(&hid, kind, &serial).context("open Stream Deck MK.2")?;
+    let mut writer = StreamDeck::connect(&hid, kind, &serial).context("open Stream Deck MK.2")?;
     let reader = StreamDeck::connect(&hid, kind, &serial).context("open MK.2 button input")?;
-    writer
-        .set_brightness(brightness)
-        .context("set MK.2 brightness")?;
+    Deck::set_brightness(&mut writer, brightness)?;
 
     let (send, receive) = mpsc::channel(KEYS);
     thread::Builder::new()
@@ -140,6 +139,10 @@ pub fn connect(brightness: u8, targets: ButtonTargets) -> Result<(impl Deck, But
 }
 
 impl Deck for StreamDeck {
+    fn set_brightness(&mut self, brightness: u8) -> Result<()> {
+        StreamDeck::set_brightness(self, brightness).context("set MK.2 brightness")
+    }
+
     fn set_key_image(&mut self, index: u8, jpeg: &[u8]) -> Result<()> {
         self.write_image(index, jpeg)
             .and_then(|()| self.flush())

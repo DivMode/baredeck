@@ -79,15 +79,6 @@ pub fn runs_config(plist: &str, config: &Path) -> bool {
     plist.contains(&argument)
 }
 
-pub fn restart() -> Result<bool> {
-    let target = format!("{}/{LABEL}", domain()?);
-    if !loaded(&target) {
-        return Ok(false);
-    }
-    launchctl(&["kickstart", "-k", &target])?;
-    Ok(true)
-}
-
 /// Another launchd job that starts BareDeck, such as a Nix-managed agent.
 pub fn other_agent() -> Result<Option<String>> {
     Ok(other_label(&launchctl_list()?).map(str::to_owned))

@@ -73,14 +73,6 @@ pub fn runs_config(unit: &str, config: &Path) -> bool {
     })
 }
 
-pub fn restart() -> Result<bool> {
-    if installed_definition()?.is_none() {
-        return Ok(false);
-    }
-    systemctl(&["restart", UNIT])?;
-    Ok(true)
-}
-
 /// A `baredeck.service` that is not ours: a link into a configuration manager.
 pub fn other_agent() -> Result<Option<String>> {
     let path = unit_path()?;
