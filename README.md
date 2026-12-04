@@ -62,7 +62,9 @@ steps 2 and 3 for you.
 
 1. Install baredeck, one program for the deck and Studio:
 
-   - macOS and Linux, with Homebrew: `brew install divmode/tap/baredeck`
+   - macOS and Linux, with Homebrew: `brew trust --tap divmode/tap`, then
+     `brew install divmode/tap/baredeck` (Homebrew loads formulae only from
+     taps you trust)
    - Any system, from crates.io: `cargo install --locked baredeck`
      (`--locked` keeps the dependency versions CI tested)
    - From a checkout: `cargo install --locked --path .`
