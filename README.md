@@ -65,11 +65,15 @@ which does steps 2 and 3 for you.
    - macOS and Linux, with Homebrew: `brew trust --tap divmode/tap`, then
      `brew install divmode/tap/baredeck` (Homebrew loads formulae only from
      taps you trust). On macOS this installs `baredeck.app`; to find it in
-     Spotlight and Launchpad, run
+     Spotlight and Launchpad, run `mkdir -p ~/Applications` and then
      `ln -s "$(brew --prefix)/opt/baredeck/baredeck.app" ~/Applications/`
    - macOS, by hand: the macOS archives on the
      [releases page](https://github.com/DivMode/baredeck/releases) hold
-     `baredeck.app`; its command is `baredeck.app/Contents/MacOS/baredeck`
+     `baredeck.app`; its command is `baredeck.app/Contents/MacOS/baredeck`.
+     The app is not notarized, so macOS blocks it the first time when the
+     archive came through a browser; allow it once in System Settings,
+     Privacy & Security, "Open Anyway"
+     ([Apple's instructions](https://support.apple.com/en-us/102445))
    - Any system, from crates.io: `cargo install --locked baredeck`
      (`--locked` keeps the dependency versions CI tested)
    - From a checkout: `cargo install --locked --path .`
