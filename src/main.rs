@@ -27,7 +27,12 @@ use t3::protocol::{ServerConfig, Shell, Snapshot, Stamp};
 // Without a command, baredeck opens its window, which shows the deck and
 // edits deck.toml.
 #[derive(Parser)]
-#[command(version, about, args_conflicts_with_subcommands = true)]
+#[command(
+    version,
+    about,
+    display_name = "BareDeck",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
     /// The deck to open [default: ~/.config/baredeck/deck.toml].
     #[arg(long)]
