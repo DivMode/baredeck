@@ -46,7 +46,7 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
   opt-in extra that costs nothing when unused.
 - **No resident UI.** If a settings editor is ever added, it is a separate
   native app (GPUI) that runs only while you edit.
-- **macOS first**, Linux and Windows later.
+- **macOS, Linux and Windows**, each checked by CI on every change.
 
 See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
 
@@ -55,13 +55,25 @@ independent project that works with their hardware.
 
 ## Running it
 
-You need macOS, a 15-key Stream Deck MK.2, a Rust toolchain, and the T3 Code
-desktop app running on this Mac (it serves on `http://127.0.0.1:3773`).
+You need macOS, Linux or Windows, a 15-key Stream Deck MK.2, a Rust toolchain,
+and the T3 Code desktop app running on the same computer (it serves on
+`http://127.0.0.1:3773`). The easiest way in is Studio (below), which does
+steps 2 and 3 for you.
 
-1. Install baredeck: `cargo install --path .` from a checkout.
+1. Install baredeck: `cargo install --locked --path .` from a checkout
+   (`--locked` keeps the dependency versions CI tested). On Linux, also
+   install `libudev-dev` (or your distribution's equivalent) and
+   `pkg-config` first, and let your user reach the Stream Deck with this udev
+   rule, saved as `/etc/udev/rules.d/70-streamdeck.rules`; then unplug the deck
+   and plug it in again:
+
+   ```
+   SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0fd9", TAG+="uaccess"
+   ```
+
 2. Give it a T3 Code token. The T3 Code desktop app installs a `t3` command in
-   `~/.t3/bin`; it issues the token and prints only the token, so it never
-   appears on screen if you redirect it:
+   `~/.t3/bin` (`t3.cmd` on Windows); it issues the token and prints only the
+   token, so it never appears on screen if you redirect it:
 
    ```sh
    mkdir -p ~/.config/baredeck
@@ -69,6 +81,17 @@ desktop app running on this Mac (it serves on `http://127.0.0.1:3773`).
      --scope orchestration:read --scope orchestration:operate \
      --token-only > ~/.config/baredeck/token)
    ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   New-Item -ItemType Directory -Force "$HOME\.config\baredeck" | Out-Null
+   & "$HOME\.t3\bin\t3.cmd" auth session issue --label baredeck --ttl 365d `
+     --scope orchestration:read --scope orchestration:operate `
+     --token-only | Out-File -Encoding ascii "$HOME\.config\baredeck\token"
+   ```
+
+   Your user folder is private to you on Windows, so the token is too.
 
    `orchestration:read` lets the deck show thread status and usage;
    `orchestration:operate` lets the control keys act (see below). Leave out
@@ -89,23 +112,34 @@ an unreachable T3 Code, or another app holding the deck.
 ### Start at login
 
 baredeck has no window, so nothing launches it unless you ask. Install the
-binary somewhere stable (`cargo install --path .` puts it in `~/.cargo/bin`),
+binary somewhere stable (`cargo install --locked --path .` puts it in `~/.cargo/bin`),
 then run:
 
 ```sh
 baredeck service install --config ~/.config/baredeck/deck.toml
 ```
 
-This checks that the config loads, writes a launchd agent to
-`~/Library/LaunchAgents/io.github.divmode.baredeck.plist` and starts it.
-launchd then starts baredeck at every login, and again within 30 seconds if it
-exits, for example while the Stream Deck is unplugged. Errors go to
-`~/Library/Logs/baredeck.log`. Run `install` again after moving the binary or
-the config. `baredeck service uninstall` stops it and removes the agent.
+This checks that the config loads, installs a login item and starts it.
+baredeck then starts at every login, and again within 30 seconds if it exits,
+for example while the Stream Deck is unplugged. Run `install` again after
+moving the binary or the config. `baredeck service uninstall` stops it and
+removes the login item.
+
+| System  | Login item | Log |
+| ------- | ---------- | --- |
+| macOS   | launchd agent `~/Library/LaunchAgents/io.github.divmode.baredeck.plist` | `~/Library/Logs/baredeck.log` |
+| Linux   | systemd user unit `~/.config/systemd/user/baredeck.service` | `journalctl --user -u baredeck` |
+| Windows | `baredeck` value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` | `%LOCALAPPDATA%\baredeck\baredeck.log` |
+
+On Windows the login item runs a small supervisor (`baredeck run --keep-alive`)
+that starts the deck without a console window and starts it again after it
+exits; `uninstall` and `install` stop it through a named event.
 
 If something else already starts baredeck, such as a Nix-managed agent, do not
 also install the service: two copies would drive the same deck. `install`
-refuses when `launchctl list` shows another baredeck agent.
+refuses when it finds one: another baredeck agent in `launchctl list` on
+macOS, or a `baredeck.service` that is a link (as Home Manager installs it)
+on Linux.
 
 The config can say this instead: with `start_at_login = true` in `deck.toml`,
 `baredeck service apply --config ~/.config/baredeck/deck.toml` installs the
@@ -123,7 +157,7 @@ edited values and keeps your comments and layout. If the file changed since
 Studio read it, Save refuses and offers to reload it.
 
 ```sh
-cargo install --path . && cargo install --path studio
+cargo install --locked --path . && cargo install --locked --path studio
 baredeck-studio                      # ~/.config/baredeck/deck.toml
 baredeck-studio --config path/to/deck.toml
 ```
@@ -134,7 +168,10 @@ asks T3 Code for a token and writes a starting `deck.toml`. After a Save,
 Studio applies `start_at_login` and restarts the running deck so it shows the
 change. A config Studio cannot write, such as one in the Nix store, opens
 read-only. Studio runs only while its window is open and never touches the
-Stream Deck itself. Building it needs the Xcode Command Line Tools. See
+Stream Deck itself. Building it needs the Xcode Command Line Tools on macOS;
+on Linux, the X11, Wayland, xkbcommon, fontconfig and Vulkan development
+packages (the list is in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+On Windows it opens no console window. See
 [`docs/adr/0002-studio.md`](docs/adr/0002-studio.md).
 
 ### T3 Code controls

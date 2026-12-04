@@ -102,8 +102,11 @@ impl Config {
         };
         ensure!(ip.is_loopback(), "origin must use a loopback address");
         config.origin = format!("http://{}", SocketAddr::new(ip, port));
-        config.token_file =
-            resolve_token_file(&config.token_file, path, env::var_os("HOME").as_deref())?;
+        config.token_file = resolve_token_file(
+            &config.token_file,
+            path,
+            env::home_dir().as_deref().map(Path::as_os_str),
+        )?;
         Ok(config)
     }
 }
@@ -113,7 +116,7 @@ impl Config {
 /// path is beside the config.
 fn resolve_token_file(token_file: &Path, config: &Path, home: Option<&OsStr>) -> Result<PathBuf> {
     if let Ok(rest) = token_file.strip_prefix("~") {
-        let home = home.context("token_file starts with ~ but HOME is not set")?;
+        let home = home.context("token_file starts with ~ but the home directory is unknown")?;
         return Ok(Path::new(home).join(rest));
     }
     Ok(match config.parent() {

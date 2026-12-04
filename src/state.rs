@@ -668,7 +668,7 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
             .iter()
             .find(|window| same_pool(window, order_window))
             .and_then(|window| {
-                let reported = window.reset()?.0;
+                let reported = window.reset()?;
                 if window.kind != "session" {
                     return Some(reported);
                 }
@@ -683,7 +683,7 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
                 let Some(spent) = spent else {
                     return Some(reported);
                 };
-                let weekly = spent.reset()?.0;
+                let weekly = spent.reset()?;
                 let cutoff =
                     Stamp::from_iso(&limits.checked_at).map_or(now, |checked| checked.max(now));
                 if reported <= cutoff || weekly <= cutoff {
@@ -741,12 +741,8 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
         .iter()
         .zip(&weights)
         .filter_map(|((_, _, window), weight)| {
-            let (stamp, date) = window.reset()?;
-            Some((
-                (window.used_percent * weight / total).round() < 1.0,
-                stamp,
-                date,
-            ))
+            let stamp = window.reset()?;
+            Some(((window.used_percent * weight / total).round() < 1.0, stamp))
         })
         .collect();
     let max_age = Duration::from_secs(15 * 60);
@@ -757,17 +753,13 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
         .min()
         .flatten()
         .map(|checked| checked.after(max_age));
-    let expiry = status_expiry.map(|age| {
-        resets
-            .iter()
-            .map(|(_, stamp, _)| *stamp)
-            .fold(age, Stamp::min)
-    });
+    let expiry =
+        status_expiry.map(|age| resets.iter().map(|(_, stamp)| *stamp).fold(age, Stamp::min));
     let stale = expiry.is_none_or(|expiry| expiry <= now);
     let reset_date = resets
         .into_iter()
         .min()
-        .and_then(|(_, stamp, date)| stamp.month_day(date));
+        .and_then(|(_, stamp)| stamp.month_day());
     Some((
         Weekly {
             left,

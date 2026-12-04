@@ -29,6 +29,11 @@ enum Mode {
     Run {
         #[arg(long)]
         config: PathBuf,
+        /// Run the deck as a child and start it again after it exits: the
+        /// Windows login item.
+        #[cfg(windows)]
+        #[arg(long, hide = true)]
+        keep_alive: bool,
     },
     /// Render a recorded shell snapshot to PNGs.
     Preview {
@@ -39,7 +44,7 @@ enum Mode {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Run baredeck at login as a launchd agent.
+    /// Start baredeck at login: a launchd agent, systemd user unit or Run key.
     #[command(subcommand)]
     Service(service::Service),
 }
@@ -47,7 +52,12 @@ enum Mode {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Mode::Run { config } => run(Config::load(&config)?).await,
+        #[cfg(windows)]
+        Mode::Run {
+            config,
+            keep_alive: true,
+        } => service::supervise(&config),
+        Mode::Run { config, .. } => run(Config::load(&config)?).await,
         Mode::Preview {
             config,
             snapshot,
@@ -113,8 +123,7 @@ fn open_thread(environment: &str, thread: &str) {
         t3::url_component(thread)
     );
     tokio::task::spawn_blocking(move || {
-        let result = Command::new("/usr/bin/open")
-            .arg(url)
+        let result = open_command(&url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -123,6 +132,25 @@ fn open_thread(environment: &str, thread: &str) {
             eprintln!("Could not open the T3 Code thread in the desktop app.");
         }
     });
+}
+
+/// The system's handler for a link: T3 Code registers itself for t3code:.
+fn open_command(url: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("/usr/bin/open");
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new("rundll32.exe");
+        command
+            .arg("url.dll,FileProtocolHandler")
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = Command::new("xdg-open");
+    command.arg(url);
+    command
 }
 
 #[derive(Deserialize)]
