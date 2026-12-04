@@ -69,8 +69,9 @@ which does steps 2 and 3 for you.
      after each upgrade:
      `ditto "$(brew --prefix)/opt/baredeck/BareDeck.app" ~/Applications/BareDeck.app`.
      Version 0.2.0 named the app `baredeck.app`: if you copied that one,
-     move it to the Trash first, then run `baredeck service install` again
-     if it started at login
+     move it to the Trash first. If it started at login, install the login
+     item again from the new copy:
+     `~/Applications/BareDeck.app/Contents/MacOS/baredeck service install --config ~/.config/baredeck/deck.toml`
    - macOS, by hand: the macOS archives on the
      [releases page](https://github.com/DivMode/baredeck/releases) hold
      `BareDeck.app`; its command is `BareDeck.app/Contents/MacOS/baredeck`.
