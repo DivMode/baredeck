@@ -1,17 +1,18 @@
 name: release
 
-# A `v*` tag releases baredeck: binaries for macOS and Linux on a GitHub
-# release (the DivMode Homebrew tap installs those), then the crate on
-# crates.io through trusted publishing, so no registry token is stored
-# anywhere. crates.io accepts only this workflow file, in this repository,
+# A `v*` tag releases baredeck: baredeck.app for macOS and binaries for
+# Linux on a GitHub release (the DivMode Homebrew tap installs those), then
+# the crate on crates.io through trusted publishing, so no registry token is
+# stored anywhere. crates.io accepts only this workflow file, in this repository,
 # running in the `release` environment, which only `v*` tags may use.
 #
-# A pull request that changes this file builds the binaries without releasing.
+# A pull request that changes this file or the macOS app builds the binaries
+# without releasing.
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml"]
+    paths: [".github/workflows/release.yml", "macos/**", "assets/icon.svg"]
 
 permissions:
   contents: read
@@ -64,14 +65,28 @@ jobs:
           sudo apt-get update && sudo apt-get install --yes --no-install-recommends
           pkg-config libudev-dev libxkbcommon-dev libxkbcommon-x11-dev
           libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libvulkan-dev
+      # rsvg-convert renders the app icon.
+      - name: macOS tools
+        if: runner.os == 'macOS'
+        run: brew install librsvg
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+      # On macOS the program ships as baredeck.app, ad-hoc signed; the
+      # command is its Contents/MacOS/baredeck.
       - name: Package
         run: |
           name="baredeck-${TAG#v}-${{ matrix.target }}"
           [[ "$TAG" == v* ]] || name="baredeck-pr-${{ matrix.target }}"
+          binary="target/${{ matrix.target }}/release/baredeck"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/baredeck" README.md LICENSE-MIT LICENSE-APACHE "$name/"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            macos/bundle.sh "$binary" "$name"
+            codesign --force --sign - "$name/baredeck.app"
+            codesign --verify --strict "$name/baredeck.app"
+          else
+            cp "$binary" "$name/"
+          fi
+          cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
           cp -R LICENSES "$name/"
           tar -czf "$name.tar.gz" "$name"
           echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"

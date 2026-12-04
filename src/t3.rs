@@ -229,7 +229,7 @@ fn command_channel() -> io::Result<(Commands, CommandQueue)> {
 }
 
 /// Who is watching: the deck, which acts on key presses and keeps weekly
-/// limits fresh, or a viewer such as Studio, which only reads.
+/// limits fresh, or a viewer such as the baredeck window, which only reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Deck,

@@ -18,7 +18,7 @@ pub struct Config {
     pub origin: String,
     pub token_file: PathBuf,
     pub brightness: u8,
-    /// Whether baredeck starts at login. `baredeck service apply` and Studio's
+    /// Whether baredeck starts at login. `baredeck service apply` and the window's
     /// Save make the launchd agent match it; `run` ignores it.
     #[serde(default)]
     pub start_at_login: bool,

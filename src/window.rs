@@ -1,4 +1,4 @@
-//! baredeck Studio: see what each Stream Deck key does and change it. It edits
+//! The baredeck window: see what each Stream Deck key does and change it. It edits
 //! deck.toml and nothing else, and runs only while its window is open.
 
 mod deck;
@@ -14,13 +14,13 @@ use gpui::{
     size,
 };
 
-/// `~/.config/baredeck/deck.toml`, the deck Studio opens without `--config`.
+/// `~/.config/baredeck/deck.toml`, the deck the window opens without `--config`.
 pub fn default_config() -> Result<PathBuf> {
     let home = env::home_dir().context("the home directory is unknown")?;
     Ok(home.join(".config").join("baredeck").join("deck.toml"))
 }
 
-/// Opens the Studio window on `path` and returns once it is closed.
+/// Opens the baredeck window on `path` and returns once it is closed.
 pub fn open(path: PathBuf) {
     Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
@@ -33,7 +33,7 @@ pub fn open(path: PathBuf) {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("baredeck Studio".into()),
+                title: Some("baredeck".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(14.), px(14.))),
             }),
@@ -41,9 +41,9 @@ pub fn open(path: PathBuf) {
             ..Default::default()
         };
         if let Err(error) = cx.open_window(options, |window, cx| {
-            cx.new(|cx| ui::Studio::new(path, window, cx))
+            cx.new(|cx| ui::AppView::new(path, window, cx))
         }) {
-            eprintln!("Could not open the Studio window: {error:#}");
+            eprintln!("Could not open the baredeck window: {error:#}");
             cx.quit();
         }
         cx.activate(true);

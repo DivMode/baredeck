@@ -1,4 +1,4 @@
-//! deck.toml is the deck. Studio reads what it shows from the file and writes
+//! deck.toml is the deck. The window reads what it shows from the file and writes
 //! back only the values that were edited, in place, so comments, ordering and
 //! formatting written by hand survive a save.
 
@@ -11,7 +11,7 @@ use crate::config::{Config, KEYS, Key};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml_edit::{DocumentMut, Item, Value};
 
-/// The fields of deck.toml that Studio edits.
+/// The fields of deck.toml that the window edits.
 #[derive(Clone, Copy, Debug)]
 pub struct Edits {
     pub keys: [Key; KEYS],
@@ -35,7 +35,7 @@ pub fn same_key(a: &Key, b: &Key) -> bool {
     format!("{a:?}") == format!("{b:?}")
 }
 
-/// The config file as Studio last read or wrote it.
+/// The config file as the window last read or wrote it.
 pub struct DeckFile {
     pub path: PathBuf,
     /// The exact contents, to tell whether something else changed the file.
@@ -47,7 +47,7 @@ pub struct DeckFile {
 /// Why a save did not happen.
 #[derive(Debug)]
 pub enum SaveError {
-    /// The file on disk is no longer what Studio loaded.
+    /// The file on disk is no longer what the window loaded.
     ChangedOnDisk,
     Failed(anyhow::Error),
 }
@@ -81,7 +81,7 @@ impl DeckFile {
         })
     }
 
-    /// Whether the file on disk still holds what Studio loaded.
+    /// Whether the file on disk still holds what the window loaded.
     pub fn unchanged_on_disk(&self) -> Result<bool> {
         Ok(fs::read(&self.path).context("read deck config")? == self.text.as_bytes())
     }
@@ -194,9 +194,9 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether Studio may change this config. A config Studio cannot write, or a
+/// Whether the window may change this config. A config it cannot write, or a
 /// link to one kept elsewhere (Home Manager links into the read-only Nix
-/// store), is managed outside Studio; saving would replace the link.
+/// store), is managed elsewhere; saving would replace the link.
 pub fn writable(path: &Path) -> bool {
     let is_link = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
     let file_writable = OpenOptions::new().write(true).open(path).is_ok();
@@ -222,7 +222,7 @@ mod tests {
 
     fn scratch(name: &str) -> Result<PathBuf> {
         let directory =
-            std::env::temp_dir().join(format!("baredeck-studio-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("baredeck-window-{name}-{}", std::process::id()));
         if directory.exists() {
             #[cfg(unix)]
             fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;

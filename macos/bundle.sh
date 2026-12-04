@@ -1,0 +1,23 @@
+#!/bin/sh
+# Wraps a built baredeck binary in baredeck.app: the one layout the release and
+# Nix both install. Needs rsvg-convert (librsvg) and iconutil.
+# Usage: macos/bundle.sh <binary> <directory to put baredeck.app in>
+set -eu
+binary=$1
+app=$2/baredeck.app
+root=$(cd "$(dirname "$0")/.." && pwd)
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
+
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary" "$app/Contents/MacOS/baredeck"
+sed "s/@VERSION@/$version/g" "$root/macos/Info.plist" > "$app/Contents/Info.plist"
+
+# The icon is generated from assets/icon.svg, never committed.
+work=$(mktemp -d)
+trap 'rm -r "$work"' EXIT
+mkdir "$work/baredeck.iconset"
+for size in 16 32 128 256 512; do
+  rsvg-convert -w "$size" -h "$size" -o "$work/baredeck.iconset/icon_${size}x${size}.png" "$root/assets/icon.svg"
+  rsvg-convert -w "$((size * 2))" -h "$((size * 2))" -o "$work/baredeck.iconset/icon_${size}x${size}@2x.png" "$root/assets/icon.svg"
+done
+iconutil -c icns -o "$app/Contents/Resources/baredeck.icns" "$work/baredeck.iconset"

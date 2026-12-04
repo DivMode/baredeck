@@ -7,7 +7,7 @@ shows has changed.
 
 > Status: early. The first integration being built is T3 Code (live thread
 > status, keys that blink when an agent is waiting on you, new thread, model,
-> effort, weekly usage). Nothing is released yet.
+> effort, weekly usage).
 
 ## Why
 
@@ -44,8 +44,8 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 - **Integrations in Rust.** Built in, not plugins running in a JavaScript
   runtime. Support for Elgato's JavaScript plugins may come later as an
   opt-in extra that costs nothing when unused.
-- **No resident UI.** Studio, the editor (GPUI), is the same program and runs
-  only while its window is open; the deck itself has no window.
+- **Nothing heavy in the background.** baredeck draws no UI while it drives
+  the deck; its window (GPUI) exists only while you have it open.
 - **macOS, Linux and Windows**, each checked by CI on every change.
 
 See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
@@ -57,21 +57,31 @@ independent project that works with their hardware.
 
 You need macOS, Linux or Windows, a 15-key Stream Deck MK.2, a Rust toolchain,
 and the T3 Code desktop app running on the same computer (it serves on
-`http://127.0.0.1:3773`). The easiest way in is Studio (below), which does
-steps 2 and 3 for you.
+`http://127.0.0.1:3773`). The easiest way in is to open baredeck (below),
+which does steps 2 and 3 for you.
 
-1. Install baredeck, one program for the deck and Studio:
+1. Install baredeck:
 
    - macOS and Linux, with Homebrew: `brew trust --tap divmode/tap`, then
      `brew install divmode/tap/baredeck` (Homebrew loads formulae only from
-     taps you trust)
+     taps you trust). On macOS this installs `baredeck.app`; Spotlight and
+     Launchpad do not list a linked app, so to find it there copy it, again
+     after each upgrade:
+     `ditto "$(brew --prefix)/opt/baredeck/baredeck.app" ~/Applications/baredeck.app`
+   - macOS, by hand: the macOS archives on the
+     [releases page](https://github.com/DivMode/baredeck/releases) hold
+     `baredeck.app`; its command is `baredeck.app/Contents/MacOS/baredeck`.
+     Move it into Applications before opening it. The app is not notarized,
+     so macOS blocks it the first time when the archive came through a
+     browser; allow it once in System Settings, Privacy & Security, "Open
+     Anyway" ([Apple's instructions](https://support.apple.com/en-us/102445))
    - Any system, from crates.io: `cargo install --locked baredeck`
      (`--locked` keeps the dependency versions CI tested)
    - From a checkout: `cargo install --locked --path .`
 
    Building with cargo needs the Xcode Command Line Tools on macOS, and on
    Linux `pkg-config`, `libudev-dev` and the X11, Wayland, xkbcommon,
-   fontconfig and Vulkan development packages Studio's window needs (or your
+   fontconfig and Vulkan development packages the window needs (or your
    distribution's equivalents; the list is in
    [`.github/workflows/ci.yml`](.github/workflows/ci.yml)). The Linux
    binaries from Homebrew need the same libraries' runtime packages, and
@@ -124,9 +134,8 @@ an unreachable T3 Code, or another app holding the deck.
 
 ### Start at login
 
-The deck has no window, so nothing launches it unless you ask. Install the
-binary somewhere stable (Homebrew and `cargo install` both do),
-then run:
+Nothing starts baredeck at login unless you ask. Install it somewhere stable
+(Homebrew and `cargo install` both do), then run:
 
 ```sh
 baredeck service install --config ~/.config/baredeck/deck.toml
@@ -158,31 +167,31 @@ The config can say this instead: with `start_at_login = true` in `deck.toml`,
 `baredeck service apply --config ~/.config/baredeck/deck.toml` installs the
 agent, and with `false` (or no line) it uninstalls it.
 
-### Studio
+### Editing the deck
 
-`deck.toml` is the deck, and baredeck Studio edits it. Studio is a small
-native window that shows the 15 keys exactly as the Stream Deck draws them,
-live from T3 Code, explains what each key shows and does, and lets you change
-a key's type, the brightness and whether baredeck starts at login. It has no
-settings of its own: everything it shows comes from the file, and everything
-it changes is a line you could also edit by hand. Save changes only the
-edited values and keeps your comments and layout. If the file changed since
-Studio read it, Save refuses and offers to reload it.
+`deck.toml` is the deck. Open baredeck to see and change it: its window shows
+the 15 keys exactly as the Stream Deck draws them, live from T3 Code,
+explains what each key shows and does, and lets you change a key's type, the
+brightness and whether baredeck starts at login. It has no settings of its
+own: everything it shows comes from the file, and everything it changes is a
+line you could also edit by hand. Save changes only the edited values and
+keeps your comments and layout. If the file changed since the window read it,
+Save refuses and offers to reload it.
+
+Open `baredeck.app` on macOS, or run:
 
 ```sh
-baredeck                                    # ~/.config/baredeck/deck.toml
-baredeck studio --config path/to/deck.toml
+baredeck                             # ~/.config/baredeck/deck.toml
+baredeck --config path/to/deck.toml
 ```
 
-Studio is the same `baredeck` program, so the login item it sets up runs the
-program you opened it from. Without a config, Studio offers a first-run setup that
-asks T3 Code for a token and writes a starting `deck.toml`. After a Save,
-Studio applies `start_at_login` and restarts the running deck so it shows the
-change. A config Studio cannot write, such as one in the Nix store, opens
-read-only. Studio runs only while its window is open and never touches the
-Stream Deck itself. Opened from Explorer on Windows, it closes the console
-window Windows gives it. See
-[`docs/adr/0002-studio.md`](docs/adr/0002-studio.md).
+The login item it sets up runs the baredeck you opened. Without a config, it
+offers a first-run setup that asks T3 Code for a token and writes a starting
+`deck.toml`. After a Save, it applies `start_at_login` and restarts the
+running deck so it shows the change. A config it cannot write, such as one in
+the Nix store, opens read-only. Opened from Explorer on Windows, it closes the
+console window Windows gives it. See
+[`docs/adr/0002-window.md`](docs/adr/0002-window.md).
 
 ### T3 Code controls
 

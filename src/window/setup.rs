@@ -29,7 +29,7 @@ pub const NO_T3: &str = "Open T3 Code once, then try again.";
 
 /// Asks T3 Code for a token and writes it to `token`, mode 0600. The token
 /// goes from t3's standard output straight into the file: it is never held in
-/// Studio's memory, shown, logged or passed as an argument.
+/// the window's memory, shown, logged or passed as an argument.
 pub fn issue_token(t3: &Path, token: &Path) -> Result<()> {
     if !t3.is_file() {
         bail!(NO_T3);
@@ -132,7 +132,7 @@ mod tests {
 
     fn scratch(name: &str) -> Result<PathBuf> {
         let directory =
-            std::env::temp_dir().join(format!("baredeck-studio-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("baredeck-window-{name}-{}", std::process::id()));
         if directory.exists() {
             fs::remove_dir_all(&directory)?;
         }

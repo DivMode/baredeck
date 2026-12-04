@@ -141,7 +141,7 @@ pub fn uninstall() -> Result<bool> {
 }
 
 /// Installs or uninstalls the login item so it matches the config's
-/// `start_at_login`, the same whether the file was edited by hand or in Studio.
+/// `start_at_login`, the same whether the file was edited by hand or in the baredeck window.
 /// A login item that runs another deck file is left alone: saving one deck must
 /// not stop or restart the deck that starts at login. `program` is asked for
 /// only when installing.

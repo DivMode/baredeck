@@ -1,9 +1,12 @@
-# ADR 0002: baredeck Studio, an editor for deck.toml
+# ADR 0002: The baredeck window, which edits deck.toml
 
 - Status: accepted
 - Date: 2026-12-03
-- Amended: 2026-12-04, Studio and the deck are one program (#11): decisions 2
-  and 11 and the first consequence.
+- Amended: 2026-12-04, the window and the deck are one program (#11):
+  decisions 2 and 11 and the first consequence.
+- Amended: 2026-12-04, the product has one name, baredeck (#16): the window
+  has no name of its own, `baredeck` with no command opens it, and on macOS
+  the program ships as `baredeck.app`.
 
 ## Context
 
@@ -15,20 +18,22 @@ document the deck in its comments, like infrastructure as code.
 
 ## Decision
 
-1. **deck.toml is the deck; Studio only edits it.** Studio has no settings of
-   its own. Everything it shows comes from the file, and everything it can
+1. **deck.toml is the deck; the window only edits it.** The window has no
+   settings of its own. Everything it shows comes from the file, and everything it can
    change is a field a person can also edit by hand with the same effect:
    `keys`, `brightness` and `start_at_login`. Window size and position are not
    kept anywhere.
 2. **One crate, one program.** baredeck is one product, so it is one
-   package building one binary, `baredeck`. With no arguments, or as
-   `baredeck studio [--config <path>]`, it opens Studio; `baredeck run
+   package building one binary, `baredeck`. With no command, or as
+   `baredeck --config <path>`, it opens the window; `baredeck run
    --config <path>` is the deck, and `preview` and `service` are unchanged.
-   Studio lives in `src/studio.rs` and `src/studio/`, next to the deck's
-   modules; there is no library target and no workspace. Studio runs GPUI on
+   The window lives in `src/window.rs` and `src/window/`, next to the deck's
+   modules; there is no library target and no workspace. The window runs GPUI on
    the main thread, so only `run` builds the deck's single-threaded Tokio
-   runtime. (Originally Studio was a separate workspace member and binary,
-   `baredeck-studio`, sharing a library with the daemon.)
+   runtime. (Originally the window was a separate workspace member and binary,
+   sharing a library with the daemon.) On macOS the binary ships inside
+   `baredeck.app`, whose `Contents/MacOS/baredeck` is the same program;
+   opening the app passes no arguments, so it opens the window.
 3. **Keys drawn by the daemon's renderer.** Each face is drawn by
    `render::Renderer` and returned as PNG bytes with every pixel enlarged to a
    3×3 block (`Renderer::png_bytes`). GPUI samples images with linear
@@ -36,19 +41,19 @@ document the deck in its comments, like infrastructure as code.
    points is one image pixel per screen pixel on a Retina display. A key is
    drawn again only when its `Face` changes, and the old image is released.
    Blinking faces are shown in their first frame.
-4. **Live faces through the daemon's own connection.** Studio calls
+4. **Live faces through the daemon's own connection.** The window calls
    `t3::watch`, the same function `baredeck run` uses, which reads T3 Code on
-   its own thread. Studio watches as `Role::Viewer`: it subscribes to
+   its own thread. The window watches as `Role::Viewer`: it subscribes to
    everything any key can show, so an unsaved key edit previews live, and it
    never asks T3 Code to refresh providers, which the running deck already
    does; with no deck running, weekly limits age to STALE as they would on
-   the deck. Saving does not reconnect. Studio awaits its view channel on GPUI's main-thread
+   the deck. Saving does not reconnect. The window awaits its view channel on GPUI's main-thread
    executor, so it does no work until a view arrives. It never opens the
    Stream Deck, so it runs beside the daemon, and it never sends a command:
    clicking a key selects it for editing. When the token file is missing or
    unusable, or T3 Code is not connected, the keys show what the deck shows
    then and one status line says why.
-5. **Saving keeps the file as written.** Studio edits the parsed document with
+5. **Saving keeps the file as written.** The window edits the parsed document with
    `toml_edit` and replaces only the values that changed, keeping each value's
    surrounding comments and spacing; comments, ordering and formatting
    elsewhere are untouched. A new key is written with the `Serialize` that the
@@ -56,22 +61,23 @@ document the deck in its comments, like infrastructure as code.
    result goes to `deck.toml.new` in the same directory, which is then renamed
    over `deck.toml`. `origin` and `token_file` are never rewritten, and the
    token file is never touched by Save.
-6. **Never overwrite edits made elsewhere.** Studio keeps the exact text it
+6. **Never overwrite edits made elsewhere.** The window keeps the exact text it
    loaded. Save compares it with the file's current contents and refuses on any
    difference, offering "Reload from file". When the window becomes active
-   again and there are no unsaved changes, Studio reloads a file that changed.
-   There is no polling and no file watcher, in Studio or in the daemon.
+   again and there are no unsaved changes, the window reloads a file that
+   changed. There is no polling and no file watcher, in the window or in the
+   daemon.
 7. **Start at login is in the file too.** `start_at_login = true|false` is an
    optional top-level field, false when absent, which `baredeck run` ignores.
    `service::apply` installs the launchd agent when the field is true and the
-   agent is not installed, and uninstalls it when false and installed. Studio
-   calls it after every Save; `baredeck service apply --config <path>` calls it
+   agent is not installed, and uninstalls it when false and installed. The
+   window calls it after every Save; `baredeck service apply --config <path>` calls it
    from the command line, so a hand-edited file has the same effect.
    An agent that runs a different deck file is left alone, so saving one deck
    never stops or restarts the deck that starts at login. When the agent stays
    installed for this file, Save restarts it (`launchctl kickstart -k`) so the deck reads the
    new file; that restart is the only reload mechanism.
-8. **One daemon at a time.** Installing, from Studio or
+8. **One daemon at a time.** Installing, from the window or
    `baredeck service install`, refuses when `launchctl list` shows
    another label containing "baredeck", such as a Nix-managed
    `org.nix-community.home.baredeck`: two daemons would fight over the deck.
@@ -80,30 +86,30 @@ document the deck in its comments, like infrastructure as code.
    links configs into the read-only Nix store, and the atomic rename would
    replace the link with a file), editing is off and a banner says the deck is
    managed elsewhere. Explaining keys still works.
-10. **First run.** With no config file, Studio offers setup instead of the
+10. **First run.** With no config file, the window offers setup instead of the
     deck. "Connect to T3 Code" runs T3 Code's own `~/.t3/bin/t3 auth session
     issue … --token-only` with its standard output connected directly to
-    `token.new` beside the config, which Studio creates mode 0600 (and sets to
+    `token.new` beside the config, which the window creates mode 0600 (and sets to
     0600 again, whatever the umask) in a 0700 directory, then renames to
-    `token`. The token is never read into Studio, shown, logged or put in an
+    `token`. The token is never read into the window, shown, logged or put in an
     argument. Setup then writes `deck.toml` from `examples/t3-deck.toml`, with
     its comments, `token_file = "token"` and, unless the user turned the switch
     off, `start_at_login = true`, which it applies at once.
-11. **Studio installs its own program.** The login item runs
-    `env::current_exe()` with `run --config <path>`, the same program Studio
-    is running as, so there is no second binary to find or to be missing.
+11. **The window installs its own program.** The login item runs
+    `env::current_exe()` with `run --config <path>`, the same program the
+    window is running as, so there is no second binary to find or to be missing.
 12. **Platform code stays in two places.** launchd, `/usr/bin/id` and the
     agent plist live in `service.rs`; the `~/.t3/bin/t3` path lives in
-    Studio's `src/studio/setup.rs`. Both are plain functions, so Linux and Windows
+    the window's `src/window/setup.rs`. Both are plain functions, so Linux and Windows
     backends can be added there later.
 13. **Runtime shaders.** gpui's `runtime_shaders` feature compiles its Metal
-    shaders when the app starts, so building Studio needs only the Command
+    shaders when the app starts, so building the window needs only the Command
     Line Tools, not Xcode's `metal` tool.
 
 ## Consequences
 
-- The deck carries Studio's code and links GPUI's frameworks, but runs
-  none of it: GPUI starts only in `baredeck studio`. Measured 2026-12-04 on
+- The deck carries the window's code and links GPUI's frameworks, but runs
+  none of it: GPUI starts only when `baredeck` runs with no command. Measured 2026-12-04 on
   macOS (Apple silicon), release builds: the binary is 17,245,888 bytes
   against 5,364,000 for the deck alone. Held alive after loading the same
   config, the process is 9.8 MB resident against 8.8 MB (physical footprint
@@ -111,10 +117,9 @@ document the deck in its comments, like infrastructure as code.
   hidapi. About 12 MB on disk and 1 MB of memory buy one install, one
   program on the login item, and no second binary to go missing. Had memory
   risen materially, the fallback was one package building two binaries.
-- Building baredeck now needs what Studio needs: the Xcode Command Line Tools
+- Building baredeck now needs what the window needs: the Xcode Command Line Tools
   on macOS, and the X11, Wayland, xkbcommon, fontconfig and Vulkan
   development packages on Linux.
-- Studio shows a blinking key in one frame only.
+- The window shows a blinking key in one frame only.
 - A deck whose `keys` are written as `[[keys]]` tables is edited in that form;
   inline arrays, as in the example, are edited in place element by element.
-- macOS only for now.

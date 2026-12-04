@@ -43,11 +43,11 @@ launchd agent for starting at login, and `/usr/bin/open` for thread links.
      wait for its named mutex to go; nothing searches for processes by name.
 5. **Links open with the system's handler:** `open` on macOS, `xdg-open` on
    Linux, `url.dll,FileProtocolHandler` on Windows.
-6. **Studio leaves its console on Windows.** Studio and the deck are one
-   console program (ADR 0002, amended), so the command line keeps its output;
-   opened from Explorer, Studio leaves the console window Windows gave it,
+6. **The window leaves its console on Windows.** The window and the deck are
+   one console program (ADR 0002, amended), so the command line keeps its
+   output; opened from Explorer, the window leaves the console Windows gave it,
    as the supervisor does at login, and runs `t3.cmd` without a console.
-   (Studio was first a separate window program, `windows_subsystem =
+   (The window was first a separate program, `windows_subsystem =
    "windows"`.) T3 Code installs its command line as
    `~/.t3/bin/t3.cmd` on Windows (`launcherPath` in T3 Code's
    `apps/desktop/src/app/DesktopCliShim.ts`).
@@ -60,7 +60,7 @@ launchd agent for starting at login, and `/usr/bin/open` for thread links.
 - The daemon gains `polling` and `getrandom` and drops `libc`; on Windows it
   also links `windows-sys`.
 - On Windows a console window can flash for a moment at login before the
-  supervisor leaves it, and when Studio is opened from Explorer.
+  supervisor leaves it, and when the window is opened from Explorer.
 - On Linux the user needs a udev rule to reach the deck without root; the
   README gives it.
 - Login on Linux and Windows is tested by CI only as far as the login item's
