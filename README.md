@@ -56,7 +56,8 @@ independent project that works with their hardware.
 ## Running it
 
 Copy [the example config](examples/t3-deck.toml), set `token_file` to a plain-text
-T3 Code bearer token with `orchestration:read` stored outside the checkout, then run
+T3 Code bearer token stored outside the checkout (scopes: `orchestration:read`, plus
+`orchestration:operate` for the control keys; see below), then run
 `cargo run --release -- run --config path/to/deck.toml`.
 Relative token paths are resolved beside the config. Use `[::1]` for IPv6.
 Create the token file with mode `0600`.
