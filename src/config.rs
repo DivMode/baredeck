@@ -27,7 +27,18 @@ pub enum Key {
     MostUrgent,
     Overview,
     WeeklyLimit { provider: Provider },
+    New,
+    Model,
+    Effort,
+    Send { template: SendTemplate },
+    Plan,
     Empty,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendTemplate {
+    Continue,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]

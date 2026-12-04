@@ -1,5 +1,7 @@
 use std::path::Path;
 
+mod controls;
+
 use anyhow::{Result, anyhow};
 use elgato_streamdeck::{images::convert_image, info::Kind};
 use fontdue::{Font, FontSettings};
@@ -8,7 +10,7 @@ use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
 
 use crate::{
     config::{Count, Provider},
-    state::{Attention, Face},
+    state::{Attention, Face, Trouble},
 };
 
 const SIZE: u32 = 72;
@@ -62,6 +64,9 @@ impl Renderer {
                 self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
                 self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
             }
+            Face::Control(control) => self.control(&mut tile, control),
+            Face::ControlResult(label) => self.control_result(&mut tile, label),
+            Face::ControlReview(review) => self.control_review(&mut tile, review),
             Face::Count(state, count) => {
                 let (label, accent) = match state {
                     Count::Working => ("WORKING", BLUE),
@@ -151,11 +156,27 @@ impl Renderer {
                     self.text(&mut tile, label, 8.0, (x + 16, y + 29), 30.0, accent);
                 }
             }
-            Face::Weekly(provider, weekly) => {
-                let label = match provider {
-                    Provider::Codex => "CODEX",
-                    Provider::ClaudeAgent => "CLAUDE",
+            Face::WeeklyTrouble(provider, trouble) => {
+                let (text, accent) = match trouble {
+                    Trouble::SignedOut => ("SIGNED OUT", AMBER),
+                    Trouble::Error => ("ERROR", RED),
+                    Trouble::Down => ("DOWN", RED),
+                    Trouble::NoAccess => ("NO ACCESS", AMBER),
                 };
+                self.panel(&mut tile, accent, false);
+                self.text(
+                    &mut tile,
+                    provider_label(*provider),
+                    10.0,
+                    (36, 15),
+                    64.0,
+                    accent,
+                );
+                self.text(&mut tile, text, 14.0, (36, 43), 60.0, TEXT);
+                self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
+            }
+            Face::Weekly(provider, weekly) => {
+                let label = provider_label(*provider);
                 let accent = match weekly
                     .as_ref()
                     .filter(|weekly| !weekly.stale)
@@ -293,6 +314,13 @@ impl Renderer {
             self.text(tile, &line, FONT, (36, baseline + row * 12), WIDTH, TEXT);
             rest = rest[end..].trim_start();
         }
+    }
+}
+
+fn provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "CODEX",
+        Provider::ClaudeAgent => "CLAUDE",
     }
 }
 

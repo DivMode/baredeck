@@ -4,12 +4,16 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stamp(i64);
 
 impl Stamp {
+    pub fn from_millis(millis: i64) -> Self {
+        Self(millis)
+    }
+
     pub fn now() -> Self {
         Self(
             SystemTime::now()
@@ -173,6 +177,8 @@ impl Status {
 pub struct Snapshot {
     snapshot_sequence: u64,
     threads: Vec<Thread>,
+    #[serde(default)]
+    projects: Vec<Project>,
 }
 
 #[derive(Deserialize)]
@@ -195,8 +201,10 @@ pub enum ShellItem {
         location: Location,
         thread_id: String,
     },
-    #[serde(rename = "project.updated", alias = "project.removed")]
-    Project { sequence: u64 },
+    #[serde(rename = "project.updated")]
+    ProjectUpdated { sequence: u64, project: Project },
+    #[serde(rename = "project.removed", rename_all = "camelCase")]
+    ProjectRemoved { sequence: u64, project_id: String },
     #[serde(rename = "synchronized")]
     Synchronized,
     #[serde(rename = "snapshot-required")]
@@ -214,6 +222,7 @@ pub enum Location {
 pub struct Shell {
     pub sequence: Option<u64>,
     pub threads: BTreeMap<String, Thread>,
+    pub projects: BTreeMap<String, Project>,
 }
 
 impl Shell {
@@ -227,6 +236,11 @@ impl Shell {
             );
         }
         self.threads = threads;
+        self.projects = snapshot
+            .projects
+            .into_iter()
+            .map(|project| (project.id.clone(), project))
+            .collect();
         self.sequence = Some(snapshot.snapshot_sequence);
         Ok(())
     }
@@ -244,7 +258,8 @@ impl Shell {
             }
             ShellItem::Updated { sequence, .. }
             | ShellItem::Removed { sequence, .. }
-            | ShellItem::Project { sequence } => Some(*sequence),
+            | ShellItem::ProjectUpdated { sequence, .. }
+            | ShellItem::ProjectRemoved { sequence, .. } => Some(*sequence),
         };
         if let Some(next) = sequence {
             let current = self
@@ -280,6 +295,12 @@ impl Shell {
             } => {
                 return Ok(self.threads.remove(&thread_id).is_some());
             }
+            ShellItem::ProjectUpdated { project, .. } => {
+                self.projects.insert(project.id.clone(), project);
+            }
+            ShellItem::ProjectRemoved { project_id, .. } => {
+                return Ok(self.projects.remove(&project_id).is_some());
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -295,6 +316,10 @@ pub struct Thread {
     pub lineage: Lineage,
     pub creation_source: Option<String>,
     pub interaction_mode: String,
+    pub project_id: Option<String>,
+    pub model_selection: Option<ModelSelection>,
+    #[serde(default, deserialize_with = "present")]
+    pub opens: Option<Option<Opens>>,
     pub latest_run_id: Option<String>,
     pub active_run_id: Option<String>,
     pub active_provider_thread_id: Option<String>,
@@ -314,13 +339,81 @@ pub struct Thread {
     pub has_actionable_proposed_plan: bool,
     #[serde(default)]
     pub pending_background_tasks: Vec<Task>,
-    pub updated_at: Stamp,
+    pub updated_at: WireStamp,
     pub deleted_at: Option<Stamp>,
     pub archived_at: Option<Stamp>,
     pub settled_override: Option<String>,
     pub snoozed_until: Option<Stamp>,
     pub snoozed_at: Option<Stamp>,
     pub limit_recovery: Option<Recovery>,
+}
+
+pub struct WireStamp {
+    pub stamp: Stamp,
+    pub iso: String,
+}
+
+impl<'de> Deserialize<'de> for WireStamp {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let iso = String::deserialize(deserializer)?;
+        let stamp = Stamp::from_iso(&iso).ok_or_else(|| D::Error::custom("invalid timestamp"))?;
+        Ok(Self { stamp, iso })
+    }
+}
+
+impl Thread {
+    pub fn opened_at(&self) -> Option<Stamp> {
+        match &self.opens {
+            Some(opens) => opens
+                .as_ref()
+                .map(|opens| Stamp::from_millis(opens.opened_at)),
+            None => self.last_visited_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Opens {
+    opened_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    id: String,
+    pub default_model_selection: Option<ModelSelection>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelection {
+    pub instance_id: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ModelOption>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub value: OptionValue,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum OptionValue {
+    Text(String),
+    Toggle(bool),
+}
+
+impl OptionValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) => Some(value),
+            Self::Toggle(_) => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -358,6 +451,9 @@ pub struct ServerConfig {
     pub environment: Environment,
     pub providers: Vec<ProviderStatus>,
     pub usage_limit_sources: Option<Vec<LimitSource>>,
+    pub scratch_workspace_root: Option<String>,
+    #[serde(default)]
+    pub settings: ServerSettings,
 }
 
 impl ServerConfig {
@@ -382,6 +478,48 @@ impl ServerConfig {
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
     pub environment_id: String,
+    #[serde(default)]
+    pub capabilities: Capabilities,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Capabilities {
+    pub server_resolved_command_context: bool,
+    pub thread_visited_tracking: bool,
+    pub thread_settlement: bool,
+    pub thread_snooze: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServerSettings {
+    pub default_model_selection: Option<ModelSelection>,
+    pub default_runtime_mode: Option<String>,
+    pub project_settings_overrides: BTreeMap<String, ProjectSettings>,
+    pub favorites: Option<Vec<Favorite>>,
+    pub provider_model_preferences: Option<BTreeMap<String, ModelPreferences>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSettings {
+    pub default_model_selection: Option<ModelSelection>,
+    pub default_runtime_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct Favorite {
+    pub provider: String,
+    pub model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
+pub struct ModelPreferences {
+    pub hidden_models: Vec<String>,
+    pub model_order: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -393,6 +531,8 @@ pub enum ConfigItem {
     Providers { payload: Providers },
     #[serde(rename = "usageLimitSourcesUpdated")]
     Sources { payload: Sources },
+    #[serde(rename = "settingsUpdated")]
+    Settings { payload: Settings },
     #[serde(other)]
     Other,
 }
@@ -421,9 +561,18 @@ impl ConfigItem {
                 config.usage_limit_sources = Some(payload.sources);
                 Ok(true)
             }
+            (Self::Settings { payload }, Some(config)) => {
+                config.settings = payload.settings;
+                Ok(true)
+            }
             _ => Ok(false),
         }
     }
+}
+
+#[derive(Deserialize)]
+pub struct Settings {
+    settings: ServerSettings,
 }
 
 #[derive(Deserialize)]
@@ -447,6 +596,64 @@ pub struct ProviderStatus {
     pub availability: Option<String>,
     pub auth: AccountIdentity,
     pub usage_limits: Option<Limits>,
+    pub status: Option<String>,
+    pub accent_color: Option<String>,
+    pub show_interaction_mode_toggle: Option<bool>,
+    #[serde(default)]
+    pub models: Vec<Model>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Model {
+    pub slug: String,
+    pub name: String,
+    pub short_name: Option<String>,
+    pub sub_provider: Option<String>,
+    #[serde(default)]
+    pub is_custom: bool,
+    #[serde(default)]
+    pub is_legacy: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    pub capabilities: Option<ModelCapabilities>,
+}
+
+impl Model {
+    pub fn options(&self) -> &[OptionDescriptor] {
+        self.capabilities
+            .as_ref()
+            .map_or(&[], |capabilities| &capabilities.option_descriptors)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    #[serde(default)]
+    option_descriptors: Vec<OptionDescriptor>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionDescriptor {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub options: Vec<OptionChoice>,
+    pub current_value: Option<OptionValue>,
+    #[serde(default)]
+    pub prompt_injected_values: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptionChoice {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 #[derive(Deserialize)]
@@ -455,12 +662,15 @@ pub struct AccountIdentity {
     pub email: Option<String>,
     pub workspace_id: Option<String>,
     pub label: Option<String>,
+    /// `ServerProviderAuth.status`; a hub account has none.
+    pub status: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct LimitSource {
     pub id: String,
     pub accounts: Vec<SourceAccount>,
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -481,6 +691,8 @@ pub struct Limits {
     pub credential_fingerprint: Option<String>,
     pub windows: Vec<Window>,
     pub unavailable: Option<Unavailable>,
+    #[serde(default)]
+    pub needs_usage_access: bool,
 }
 
 #[derive(Deserialize)]
