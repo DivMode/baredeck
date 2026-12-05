@@ -13,7 +13,7 @@ use std::{
 };
 
 use crate::{
-    config::{Config, ConfigFile, KEYS, Key},
+    config::{Config, ConfigFile, FileState, KEYS, Key, Reading},
     deck::{self, Command},
     render::Renderer,
     service::{self, LoginItem},
@@ -24,8 +24,8 @@ use anyhow::{Context as _, Result};
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, FontWeight, Hsla, Image, ImageFormat,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
-    RenderImage, SharedString, Styled, Subscription, Task, Window, WindowHandle, canvas, div, img,
-    prelude::*, px, relative, rgb, rgba,
+    RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div, img, prelude::*,
+    px, relative, rgb, rgba,
 };
 
 use super::{
@@ -52,7 +52,13 @@ const RED: u32 = 0xff8189;
 /// How long Quit waits for the deck to turn the Stream Deck off.
 const QUIT_LIMIT: Duration = Duration::from_secs(3);
 
+/// How long a read of deck.toml may take before the window and the log say
+/// BareDeck is waiting for it.
+const WAIT_NOTICE: Duration = Duration::from_secs(3);
+
 const CHANGED_ON_DISK: &str = "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.";
+
+const CONNECTED: &str = "Connected. This is your deck; click a key to see what it does.";
 
 #[cfg(target_os = "macos")]
 const SHOW_ICON: &str = "Show the icon in the menu bar";
@@ -77,8 +83,14 @@ pub struct AppView {
     deck_error: Option<String>,
     /// Why this deck's token can't reach T3 Code, when it can't.
     token_problem: Option<String>,
-    /// Read again every 500 ms for edits made elsewhere.
-    file: ConfigFile,
+    /// How long the `deck.toml` thread's read has been outstanding; `None`
+    /// when the thread could not start.
+    reading: Option<Reading>,
+    /// Whether that read has taken longer than `WAIT_NOTICE`.
+    waiting: bool,
+    /// deck.toml as last read, when it is not shown yet because that would
+    /// discard unsaved changes here, or setup is still writing it.
+    pending: Option<FileState<Loaded>>,
     /// The switches of the deck file last loaded.
     settings: Option<Settings>,
     login: Login,
@@ -87,7 +99,24 @@ pub struct AppView {
     /// flipped.
     tray_error: Option<String>,
     slider: Rc<Cell<Bounds<Pixels>>>,
-    _activation: Option<Subscription>,
+}
+
+/// What the `deck.toml` thread makes of the file each time it changes.
+struct Loaded {
+    file: DeckFile,
+    /// Why this deck's token can't reach T3 Code, when it can't.
+    token_problem: Option<String>,
+}
+
+impl Loaded {
+    /// Runs on the `deck.toml` thread: reads the deck and its token file.
+    fn load(path: &Path) -> Result<Self> {
+        let file = DeckFile::load(path)?;
+        Ok(Self {
+            token_problem: token_problem(&file.config),
+            file,
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -116,6 +145,8 @@ struct Login {
 }
 
 enum Screen {
+    /// Until the first read of deck.toml finishes.
+    Reading,
     Setup(SetupScreen),
     Deck(Box<DeckScreen>),
     Broken(String),
@@ -124,6 +155,8 @@ enum Screen {
 struct SetupScreen {
     start_at_login: bool,
     busy: bool,
+    /// Setup wrote the deck; it is shown once the watcher reads it.
+    connected: bool,
     message: Option<String>,
 }
 
@@ -143,10 +176,10 @@ impl AppView {
         // build itself is broken.
         let renderer = Renderer::new().expect("load the embedded key font");
         let mut app = Self {
-            file: ConfigFile::watch(path.clone()),
-            path,
-            program,
-            screen: Screen::Broken(String::new()),
+            reading: None,
+            waiting: false,
+            pending: None,
+            screen: Screen::Reading,
             renderer,
             images: Default::default(),
             window: None,
@@ -160,9 +193,30 @@ impl AppView {
             tray: None,
             tray_error: None,
             slider: Rc::new(Cell::new(Bounds::default())),
-            _activation: None,
+            program,
+            path,
         };
-        app.open(None, cx);
+        // Every read of deck.toml and its token file happens on the
+        // `deck.toml` thread: a read can block indefinitely, and the icon,
+        // the window and Quit must keep working meanwhile (ADR 0004).
+        match ConfigFile::watch(app.path.clone(), writable, Loaded::load) {
+            Ok((mut states, reading)) => {
+                app.reading = Some(reading);
+                cx.spawn(async move |this, cx| {
+                    while let Some(state) = states.recv().await {
+                        if this
+                            .update(cx, |app, cx| app.file_changed(state, cx))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => app.screen = Screen::Broken(format!("{error:#}")),
+        }
+        app.show_icon();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(deck::RELOAD_INTERVAL).await;
@@ -178,18 +232,12 @@ impl AppView {
     /// The window opened on this state.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window = window.window_handle().downcast::<Self>();
-        self._activation = Some(cx.observe_window_activation(window, |app, window, cx| {
-            if window.is_window_active() {
-                app.reload_if_changed(Some(window), cx);
-            }
-        }));
         self.refresh_images(Some(window), cx);
     }
 
     /// The window closed; the deck, the icon and unsaved edits stay.
     pub fn detach(&mut self, cx: &mut Context<Self>) {
         self.window = None;
-        self._activation = None;
         self.refresh_images(None, cx);
     }
 
@@ -201,30 +249,88 @@ impl AppView {
         self.tray = None;
     }
 
-    /// Reads deck.toml and shows it, or first-run setup when there is none.
-    fn open(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+    /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
+    /// unless that would discard unsaved changes here or setup is writing it.
+    fn file_changed(&mut self, state: FileState<Loaded>, cx: &mut Context<Self>) {
+        if !self.keeps_screen() {
+            self.pending = None;
+            self.use_state(state, cx);
+            return;
+        }
+        // The switches and writability still follow the file.
+        if let FileState::Loaded { file, writable } = &state {
+            self.settings = Some(Settings::of(&file.file.config));
+            self.show_icon();
+            self.apply_login(cx);
+            if let Screen::Deck(deck) = &mut self.screen
+                && deck.writable != *writable
+            {
+                deck.writable = *writable;
+                cx.notify();
+            }
+        }
+        self.pending = Some(state);
+    }
+
+    /// Whether a change to deck.toml waits to be shown: it would discard
+    /// unsaved changes here, or setup is still writing the file.
+    fn keeps_screen(&self) -> bool {
+        match &self.screen {
+            Screen::Deck(deck) => !deck.edits.same(&deck.file.saved),
+            Screen::Setup(setup) => setup.busy && !setup.connected,
+            Screen::Reading | Screen::Broken(_) => false,
+        }
+    }
+
+    /// Shows deck.toml as last read, once nothing here keeps it waiting.
+    fn show_pending(&mut self, cx: &mut Context<Self>) {
+        if !self.keeps_screen()
+            && let Some(state) = self.pending.take()
+        {
+            self.use_state(state, cx);
+        }
+    }
+
+    /// Shows deck.toml as read, or first-run setup when there is none.
+    fn use_state(&mut self, state: FileState<Loaded>, cx: &mut Context<Self>) {
+        let (selected, notice) = match (&self.screen, &state) {
+            (Screen::Deck(deck), FileState::Loaded { file, .. }) => (
+                deck.selected,
+                // BareDeck's own save shows the same deck, and keeps saying so.
+                deck.notice
+                    .clone()
+                    .filter(|_| shows_same(&deck.file, &file.file)),
+            ),
+            (Screen::Setup(setup), _) if setup.connected => (None, Some((CONNECTED.into(), MUTED))),
+            _ => (None, None),
+        };
         self.token_problem = None;
-        self.screen = if config_is_missing(&self.path) {
-            Screen::Setup(SetupScreen {
+        self.screen = match state {
+            FileState::Missing => Screen::Setup(SetupScreen {
                 start_at_login: true,
                 busy: false,
+                connected: false,
                 message: None,
-            })
-        } else {
-            match DeckFile::load(&self.path) {
-                Ok(file) => {
-                    self.settings = Some(Settings::of(&file.config));
-                    self.token_problem = token_problem(&file.config);
-                    Screen::Deck(Box::new(DeckScreen {
-                        edits: file.saved,
-                        writable: writable(&self.path),
+            }),
+            FileState::Unreadable(reason) => Screen::Broken(reason),
+            FileState::Loaded {
+                file:
+                    Loaded {
                         file,
-                        selected: None,
-                        notice: None,
-                        conflict: false,
-                    }))
-                }
-                Err(error) => Screen::Broken(format!("{error:#}")),
+                        token_problem,
+                    },
+                writable,
+            } => {
+                self.settings = Some(Settings::of(&file.config));
+                self.token_problem = token_problem;
+                Screen::Deck(Box::new(DeckScreen {
+                    edits: file.saved,
+                    writable,
+                    file,
+                    selected,
+                    notice,
+                    conflict: false,
+                }))
             }
         };
         self.use_edits(cx);
@@ -232,7 +338,7 @@ impl AppView {
         if matches!(self.screen, Screen::Deck(_)) {
             self.apply_login(cx);
         }
-        self.refresh_images(window, cx);
+        self.refresh_images(None, cx);
         cx.notify();
     }
 
@@ -306,6 +412,8 @@ impl AppView {
 
     fn short_status(&self) -> &'static str {
         match &self.screen {
+            Screen::Reading if self.waiting => "Waiting to read deck.toml",
+            Screen::Reading => "Reading deck.toml",
             Screen::Setup(_) if self.deck.is_none() => "Not set up yet",
             Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem",
             _ if self.deck.is_none() => "Deck stopped",
@@ -318,6 +426,9 @@ impl AppView {
     /// One line on the deck and T3 Code, in plain words, and whether all is
     /// well.
     fn status(&self) -> (String, bool) {
+        if self.waiting {
+            return (format!("{}.", self.waiting_message()), false);
+        }
         if let Some(error) = &self.deck_error {
             return (format!("The deck is not running: {error}."), false);
         }
@@ -341,22 +452,27 @@ impl AppView {
         }
     }
 
-    /// Every 500 ms: deck.toml changed elsewhere takes effect.
+    /// Every 500 ms: says so while a read of deck.toml is taking long, and
+    /// shows a change that waited once nothing keeps it waiting.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let Some(changed) = self.file.poll() else {
-            return;
-        };
-        // A reload applies the file's switches itself.
-        if self.reload_if_changed(None, cx) {
-            return;
+        let waiting = self
+            .reading
+            .as_ref()
+            .and_then(Reading::outstanding)
+            .is_some_and(|outstanding| outstanding >= WAIT_NOTICE);
+        if waiting != self.waiting {
+            self.waiting = waiting;
+            if waiting {
+                eprintln!("{}", self.waiting_message());
+            }
+            self.show_status();
+            cx.notify();
         }
-        // Kept unsaved edits, or BareDeck's own write: the switches still
-        // follow the file.
-        if let Ok(config) = changed {
-            self.settings = Some(Settings::of(&config));
-            self.show_icon();
-            self.apply_login(cx);
-        }
+        self.show_pending(cx);
+    }
+
+    fn waiting_message(&self) -> String {
+        format!("Waiting to read deck.toml ({})", self.path.display())
     }
 
     /// Shows or hides the icon as the deck file says; shown until a deck file
@@ -501,6 +617,8 @@ impl AppView {
         match deck.file.set(switch, on) {
             Ok(()) => {
                 self.settings = Some(Settings::of(&deck.file.config));
+                // As after Save: the file is what this window wrote.
+                self.pending = None;
                 match switch {
                     Switch::StartAtLogin => self.apply_login(cx),
                     Switch::ShowMenuBarIcon => {
@@ -561,47 +679,27 @@ impl AppView {
                 deck.edits = deck.file.saved;
                 deck.conflict = false;
                 deck.notice = Some(("Saved.".into(), MUTED));
+                // The file is now what this window wrote, newer than any
+                // read that waited.
+                self.pending = None;
             }
         }
         self.refresh_images(Some(window), cx);
         cx.notify();
     }
 
-    fn reload(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let selected = self.deck().and_then(|deck| deck.selected);
-        self.open(window, cx);
-        if let Some(deck) = self.deck() {
-            deck.selected = selected;
-        }
-    }
-
-    /// Shows edits made to the file elsewhere, unless that would discard
-    /// unsaved changes here.
-    /// True when it reloaded the file.
-    fn reload_if_changed(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
-        let path = self.path.clone();
-        let reload = match &mut self.screen {
-            Screen::Deck(deck) => {
-                let edited = !deck.edits.same(&deck.file.saved);
-                if !edited && !deck.file.unchanged_on_disk().unwrap_or(false) {
-                    true
-                } else {
-                    if deck.writable != writable(&path) {
-                        // A link retargeted to a file with the same contents,
-                        // such as Home Manager moving the deck out of the store.
-                        deck.writable = !deck.writable;
-                        cx.notify();
-                    }
-                    false
-                }
-            }
-            Screen::Broken(_) => true,
-            Screen::Setup(setup) => !setup.busy && !config_is_missing(&path),
+    /// Reload from file: discards the unsaved changes and shows deck.toml as
+    /// the `deck.toml` thread last read it, or as it next reads it.
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(deck) = self.deck() else {
+            return;
         };
-        if reload {
-            self.reload(window, cx);
-        }
-        reload
+        deck.edits = deck.file.saved;
+        deck.notice = None;
+        self.use_edits(cx);
+        self.show_pending(cx);
+        self.refresh_images(Some(window), cx);
+        cx.notify();
     }
 
     fn connect_t3(&mut self, cx: &mut Context<Self>) {
@@ -622,14 +720,11 @@ impl AppView {
             let _ = this.update(cx, |app, cx| {
                 match result {
                     Ok(()) => {
-                        app.open(None, cx);
-                        if let Some(deck) = app.deck() {
-                            deck.notice = Some((
-                                "Connected. This is your deck; click a key to see what it does."
-                                    .into(),
-                                MUTED,
-                            ));
+                        // Shown once the `deck.toml` thread has read it.
+                        if let Screen::Setup(setup) = &mut app.screen {
+                            setup.connected = true;
                         }
+                        app.show_pending(cx);
                     }
                     Err(error) => {
                         if let Screen::Setup(setup) = &mut app.screen {
@@ -646,8 +741,11 @@ impl AppView {
     }
 }
 
-fn config_is_missing(path: &Path) -> bool {
-    matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+/// Whether two reads of deck.toml show the same deck and switches.
+fn shows_same(a: &DeckFile, b: &DeckFile) -> bool {
+    a.saved.same(&b.saved)
+        && a.config.start_at_login == b.config.start_at_login
+        && a.config.show_menu_bar_icon == b.config.show_menu_bar_icon
 }
 
 /// Why T3 Code won't accept this deck's token, in plain words.
@@ -775,6 +873,17 @@ impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement =
             match &self.screen {
+                Screen::Reading => div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if self.waiting {
+                        text(14., AMBER).child(self.waiting_message())
+                    } else {
+                        text(14., MUTED).child("Reading deck.toml…")
+                    })
+                    .into_any_element(),
                 Screen::Setup(setup) => self.render_setup(setup, cx).into_any_element(),
                 Screen::Deck(deck) => self.render_deck(deck, cx).into_any_element(),
                 Screen::Broken(error) => div()
@@ -1103,7 +1212,7 @@ impl AppView {
                 })
                 .when(deck.conflict, |this| {
                     this.child(button("reload", "Reload from file", false).on_click(
-                        cx.listener(|app, _: &ClickEvent, window, cx| app.reload(Some(window), cx)),
+                        cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
                     ))
                 })
                 .child(div().flex_1().min_w(px(0.)).child(message));
