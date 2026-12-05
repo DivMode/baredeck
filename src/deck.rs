@@ -1,0 +1,333 @@
+//! The deck: live T3 Code state on a Stream Deck MK.2, and its keys acting on
+//! T3 Code. `baredeck run` runs it on the main thread and the app on its
+//! `deck` thread, both on a single-threaded Tokio runtime (ADR 0004
+//! decision 1). A missing or unplugged Stream Deck is a state, not an exit:
+//! the deck looks for one every few seconds.
+
+use std::{
+    future::pending,
+    process::{Command as Process, Stdio},
+    sync::mpsc as std_mpsc,
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow};
+use tokio::{
+    sync::{mpsc, watch},
+    time::{self, Instant},
+};
+
+use crate::{
+    config::{Config, ConfigFile},
+    device::{self, ButtonEvent, ButtonEvents, ButtonTargets, Deck},
+    state::{Controller, View},
+    t3,
+};
+
+/// How often deck.toml is read again for edits made elsewhere.
+pub const RELOAD_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the deck looks for a Stream Deck while none is open.
+const DEVICE_RETRY: Duration = Duration::from_secs(3);
+
+/// What the app asks of its running deck.
+pub enum Command {
+    /// Show this config from now on: the window's edits as they are made, or
+    /// deck.toml after it changed.
+    Use(Config),
+    /// Clear every key, turn the brightness to 0 and stop.
+    Quit,
+}
+
+/// What the deck is doing, for the window and the menu bar icon.
+#[derive(Clone, Default)]
+pub struct State {
+    /// What T3 Code shows now; `None` while it is not connected.
+    pub view: Option<View>,
+    /// Whether a Stream Deck MK.2 is open.
+    pub device: bool,
+}
+
+/// The app's deck, on its own thread.
+pub struct Running {
+    pub commands: mpsc::UnboundedSender<Command>,
+    pub state: watch::Receiver<State>,
+    /// Disconnects once the thread has finished.
+    finished: std_mpsc::Receiver<()>,
+}
+
+impl Running {
+    /// Starts the deck on its `deck` thread, showing `config`.
+    pub fn start(config: Config) -> Result<Self> {
+        let (commands, received) = mpsc::unbounded_channel();
+        let (publish, state) = watch::channel(State::default());
+        let (finishing, finished) = std_mpsc::channel::<()>();
+        thread::Builder::new()
+            .name("deck".into())
+            .spawn(move || {
+                // Dropped last, however the deck ends.
+                let _finishing = finishing;
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("start the deck's runtime")
+                    .and_then(|runtime| runtime.block_on(run(config, None, received, publish)));
+                if let Err(error) = result {
+                    eprintln!("The deck stopped: {error:#}");
+                }
+            })
+            .context("start the deck thread")?;
+        Ok(Self {
+            commands,
+            state,
+            finished,
+        })
+    }
+
+    /// Turns the Stream Deck off and waits, at most `limit`, for the deck's
+    /// thread to finish.
+    pub fn stop(self, limit: Duration) {
+        if self.commands.send(Command::Quit).is_ok() {
+            let _ = self.finished.recv_timeout(limit);
+        }
+    }
+}
+
+/// The deck's loop. `file` is deck.toml when the deck reads it itself, as
+/// `baredeck run` does; the app sends each config with `Command::Use`.
+pub async fn run(
+    mut config: Config,
+    mut file: Option<ConfigFile>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    state: watch::Sender<State>,
+) -> Result<()> {
+    let targets = ButtonTargets::default();
+    let mut device: Option<(Controller<_>, ButtonEvents)> = None;
+    // Each reason the Stream Deck can't be used is logged once.
+    let mut device_trouble = String::new();
+    let mut t3 = t3::watch(config.clone())?;
+    let mut reload = time::interval(RELOAD_INTERVAL);
+    reload.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut retry = time::interval(DEVICE_RETRY);
+    retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        let blink = device
+            .as_ref()
+            .and_then(|(controller, _)| controller.blink_deadline());
+        // An error from the Stream Deck means it is gone: look for one again.
+        let used = tokio::select! {
+            result = t3.views.changed() => {
+                result.context("T3 Code socket reader stopped")?;
+                let shown = t3.views.borrow_and_update().clone();
+                let used = match device.as_mut() {
+                    Some((controller, _)) => controller.update(shown.as_ref(), Instant::now()),
+                    None => Ok(()),
+                };
+                state.send_modify(|state| state.view = shown);
+                used
+            }
+            button = next_button(&mut device) => match button {
+                Some(Ok(event)) => {
+                    press(event, &t3);
+                    Ok(())
+                }
+                Some(Err(error)) => Err(error),
+                None => Err(anyhow!("MK.2 button reader stopped")),
+            },
+            target = t3.opens.recv() => {
+                let target = target.context("T3 Code socket reader stopped")?;
+                open_thread(&target.environment_id, &target.thread_id);
+                Ok(())
+            }
+            _ = reload.tick(), if file.is_some() => match file.as_mut().and_then(ConfigFile::poll) {
+                Some(Ok(next)) => {
+                    let used = reconfigure(next, &mut config, &mut t3, &mut device, &state)?;
+                    eprintln!("Loaded the changed deck.toml.");
+                    used
+                }
+                Some(Err(error)) => {
+                    let reason = format!("{error:#}").replace(['\r', '\n'], " ");
+                    eprintln!("deck.toml changed but could not be used, so the deck keeps the last version that worked: {reason}");
+                    Ok(())
+                }
+                None => Ok(()),
+            },
+            command = commands.recv() => match command {
+                Some(Command::Use(next)) => reconfigure(next, &mut config, &mut t3, &mut device, &state)?,
+                Some(Command::Quit) | None => {
+                    if let Some((controller, _)) = device.as_mut()
+                        && let Err(error) = controller.turn_off(Instant::now())
+                    {
+                        eprintln!("Could not turn the Stream Deck off: {error:#}");
+                    }
+                    return Ok(());
+                }
+            },
+            () = blink_wait(blink) => match device.as_mut() {
+                Some((controller, _)) => controller.tick(Instant::now()),
+                None => Ok(()),
+            },
+            _ = retry.tick(), if device.is_none() => {
+                match open(&config, &targets, t3.views.borrow().as_ref()) {
+                    Ok(opened) => {
+                        device = Some(opened);
+                        if !device_trouble.is_empty() {
+                            eprintln!("Found the Stream Deck MK.2.");
+                            device_trouble.clear();
+                        }
+                        state.send_modify(|state| state.device = true);
+                    }
+                    Err(error) => {
+                        let reason = format!("{error:#}");
+                        if reason != device_trouble {
+                            eprintln!("No Stream Deck MK.2 to use ({reason}); looking again every few seconds.");
+                            device_trouble = reason;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        };
+        if let Err(error) = used {
+            device_trouble = format!("{error:#}");
+            eprintln!(
+                "The Stream Deck MK.2 stopped working ({device_trouble}); looking for it again."
+            );
+            device = None;
+            state.send_modify(|state| state.device = false);
+        }
+    }
+}
+
+/// Opens the Stream Deck and shows `config` on it.
+fn open(
+    config: &Config,
+    targets: &ButtonTargets,
+    view: Option<&View>,
+) -> Result<(Controller<impl Deck + use<>>, ButtonEvents)> {
+    let (deck, buttons) = device::connect(config.brightness, targets.clone())?;
+    let mut controller = Controller::new(deck, config.keys, targets.clone())?;
+    controller.update(view, Instant::now())?;
+    Ok((controller, buttons))
+}
+
+/// Uses `next` from now on, watching T3 Code again only when what the deck
+/// subscribes to changed. The inner result is the Stream Deck's.
+fn reconfigure<D: Deck>(
+    next: Config,
+    config: &mut Config,
+    t3: &mut t3::Connection,
+    device: &mut Option<(Controller<D>, ButtonEvents)>,
+    state: &watch::Sender<State>,
+) -> Result<Result<()>> {
+    let reconnect = next.origin != config.origin
+        || next.token_file != config.token_file
+        || t3::subscriptions(&next) != t3::subscriptions(config);
+    if reconnect {
+        *t3 = t3::watch(next.clone())?;
+        state.send_modify(|state| state.view = None);
+    }
+    let used = match device.as_mut() {
+        Some((controller, _)) => {
+            let brightness = if next.brightness == config.brightness {
+                Ok(())
+            } else {
+                controller.set_brightness(next.brightness)
+            };
+            brightness.and_then(|()| {
+                if reconnect || next.keys != config.keys {
+                    let shown = t3.views.borrow_and_update().clone();
+                    controller.set_keys(next.keys, shown.as_ref(), Instant::now())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        None => Ok(()),
+    };
+    *config = next;
+    Ok(used)
+}
+
+fn press(event: ButtonEvent, t3: &t3::Connection) {
+    match event {
+        ButtonEvent::Open(target) => {
+            open_thread(&target.environment_id, &target.thread_id);
+            let _ = t3.commands.send(t3::Input::Select(target));
+        }
+        ButtonEvent::Refresh => {
+            if let Err(error) = t3.commands.send(t3::Input::Refresh) {
+                eprintln!("{error}");
+            }
+        }
+        ButtonEvent::Control {
+            index,
+            control,
+            thread,
+            held,
+        } => {
+            if let Err(error) = t3.commands.send(t3::Input::Press {
+                index,
+                control,
+                thread,
+                held,
+            }) {
+                eprintln!("{error}");
+            }
+        }
+    }
+}
+
+async fn next_button<D>(
+    device: &mut Option<(Controller<D>, ButtonEvents)>,
+) -> Option<Result<ButtonEvent>> {
+    match device {
+        Some((_, buttons)) => buttons.recv().await,
+        None => pending().await,
+    }
+}
+
+async fn blink_wait(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => pending().await,
+    }
+}
+
+fn open_thread(environment: &str, thread: &str) {
+    // Turnkey (MIT), src/core/commands.ts. The desktop handles this link.
+    let url = format!(
+        "t3code://threads/{}/{}",
+        t3::url_component(environment),
+        t3::url_component(thread)
+    );
+    tokio::task::spawn_blocking(move || {
+        let result = open_command(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !result.is_ok_and(|status| status.success()) {
+            eprintln!("Could not open the T3 Code thread in the desktop app.");
+        }
+    });
+}
+
+/// The system's handler for a link: T3 Code registers itself for t3code:.
+fn open_command(url: &str) -> Process {
+    #[cfg(target_os = "macos")]
+    let mut command = Process::new("/usr/bin/open");
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut command = Process::new("rundll32.exe");
+        command
+            .arg("url.dll,FileProtocolHandler")
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = Process::new("xdg-open");
+    command.arg(url);
+    command
+}

@@ -1,26 +1,24 @@
 //! Windows: a value under the user's `Run` registry key starts
-//! `baredeck run --config <deck> --keep-alive` at login. That process is a
-//! small supervisor: it runs the deck as a child, starts it again 30 seconds
-//! after it exits, and appends the child's output to a log. Stopping it is a
-//! named event the supervisor waits on, so nothing searches for processes.
+//! `baredeck --hidden --config <deck> --keep-alive` at login. That process is
+//! a small supervisor: it runs the app hidden as a child, starts it again 30
+//! seconds after it fails, and appends the child's output to a log. The app's
+//! Quit exits 0, which ends the supervisor too.
 
 use std::{
     env,
     ffi::OsStr,
     fs::{self, OpenOptions},
     io,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
+    os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    ptr,
+    ptr, thread,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::{
-    Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
-        WAIT_ABANDONED, WAIT_OBJECT_0,
-    },
+    Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0},
     Storage::FileSystem::SYNCHRONIZE,
     System::{
         Console::{FreeConsole, GetConsoleProcessList},
@@ -29,34 +27,40 @@ use windows_sys::Win32::{
             RegSetKeyValueW,
         },
         Threading::{
-            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CreateEventW, CreateMutexW,
-            DETACHED_PROCESS, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenMutexW, ReleaseMutex,
-            ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+            CREATE_NO_WINDOW, EVENT_MODIFY_STATE, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
+            WaitForSingleObject,
         },
     },
 };
 
-use super::Agent;
-
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "baredeck";
-/// Held by the running supervisor; it is gone once the supervisor has exited.
+/// Held by 0.3's running supervisor; it is gone once that has exited.
 const RUNNING: &str = r"Local\io.github.divmode.baredeck.running";
-/// Set to ask the supervisor to stop its deck and exit.
+/// Set to ask 0.3's supervisor to stop its deck and exit.
 const STOP: &str = r"Local\io.github.divmode.baredeck.stop";
-const RESTART_DELAY_MS: u32 = 30_000;
+const RESTART_DELAY: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT_MS: u32 = 10_000;
 
-/// Writes the `Run` value for an absolute, loadable `config` and starts it now.
-pub fn install(program: &Path, config: &Path) -> Result<Agent> {
-    let command = command_line(program, config)?;
+/// The `Run` value for an absolute `config`.
+pub fn definition(program: &Path, config: &Path) -> Result<String> {
+    command_line(program, config)
+}
+
+/// Writes the `Run` value; Windows runs it at the next login. `headless` says
+/// the value there now starts 0.3's `baredeck run`, whose supervisor is
+/// stopped first.
+pub fn install(command: &str, headless: bool) -> Result<()> {
+    if headless {
+        stop()?;
+    }
     let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             wide(RUN_KEY).as_ptr(),
             wide(VALUE).as_ptr(),
             REG_SZ,
-            wide(&command).as_ptr().cast(),
+            wide(command).as_ptr().cast(),
             u32::try_from((command.encode_utf16().count() + 1) * 2)?,
         )
     };
@@ -64,31 +68,29 @@ pub fn install(program: &Path, config: &Path) -> Result<Agent> {
         return Err(io::Error::from_raw_os_error(status as i32))
             .context("write the BareDeck login item to the registry");
     }
-    // Replace a running copy so it picks up the new config or binary.
-    stop()?;
-    start(program, config)?;
-    Ok(Agent {
-        definition: format!(r"HKEY_CURRENT_USER\{RUN_KEY}\{VALUE}"),
-        log: log_path()?.display().to_string(),
-    })
+    Ok(())
 }
 
-pub fn uninstall() -> Result<bool> {
-    let installed = installed_definition()?.is_some();
-    if installed {
-        let status = unsafe {
-            RegDeleteKeyValueW(
-                HKEY_CURRENT_USER,
-                wide(RUN_KEY).as_ptr(),
-                wide(VALUE).as_ptr(),
-            )
-        };
-        if status != 0 && status != ERROR_FILE_NOT_FOUND {
-            return Err(io::Error::from_raw_os_error(status as i32))
-                .context("remove the BareDeck login item from the registry");
-        }
+/// Removes the `Run` value. A running supervisor is stopped only when it is
+/// 0.3's: the app's own supervisor is this process's parent.
+pub fn uninstall(headless: bool) -> Result<()> {
+    if headless {
+        stop()?;
     }
-    Ok(stop()? || installed)
+    // SAFETY: both names are NUL-terminated UTF-16 buffers that live until
+    // the call returns.
+    let status = unsafe {
+        RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            wide(RUN_KEY).as_ptr(),
+            wide(VALUE).as_ptr(),
+        )
+    };
+    if status != 0 && status != ERROR_FILE_NOT_FOUND {
+        return Err(io::Error::from_raw_os_error(status as i32))
+            .context("remove the BareDeck login item from the registry");
+    }
+    Ok(())
 }
 
 /// The command line in our `Run` value.
@@ -137,14 +139,20 @@ pub fn installed_definition() -> Result<Option<String>> {
     Ok(Some(String::from_utf16_lossy(&buffer[..length])))
 }
 
-/// Whether a `Run` value written by `install` runs this absolute config.
-/// Windows paths ignore case, so `c:\deck.toml` is `C:\deck.toml`.
+/// Whether a `Run` value BareDeck wrote, in this form or 0.3's, runs this
+/// absolute config. Windows paths ignore case, so `c:\deck.toml` is
+/// `C:\deck.toml`.
 pub fn runs_config(command: &str, config: &Path) -> bool {
-    parse_command_line(command).is_some_and(|(_, installed)| {
+    parse_command_line(command).is_some_and(|parsed| {
         config
             .to_str()
-            .is_some_and(|config| installed.to_lowercase() == config.to_lowercase())
+            .is_some_and(|config| parsed.config.to_lowercase() == config.to_lowercase())
     })
+}
+
+/// Whether a `Run` value starts 0.3's `baredeck run` rather than the app.
+pub fn runs_headless(command: &str) -> bool {
+    parse_command_line(command).is_some_and(|parsed| parsed.headless)
 }
 
 /// Windows has no other login item that starts BareDeck.
@@ -152,8 +160,8 @@ pub fn other_agent() -> Result<Option<String>> {
     Ok(None)
 }
 
-/// `"<program>" run --config "<config>" --keep-alive`. Windows paths cannot
-/// contain `"`, so quoting each path is enough.
+/// `"<program>" --hidden --config "<config>" --keep-alive`. Windows paths
+/// cannot contain `"`, so quoting each path is enough.
 fn command_line(program: &Path, config: &Path) -> Result<String> {
     for path in [program, config] {
         if path.to_str().is_none() {
@@ -161,17 +169,33 @@ fn command_line(program: &Path, config: &Path) -> Result<String> {
         }
     }
     Ok(format!(
-        "\"{}\" run --config \"{}\" --keep-alive",
+        "\"{}\" --hidden --config \"{}\" --keep-alive",
         program.display(),
         config.display()
     ))
 }
 
-fn parse_command_line(command: &str) -> Option<(&str, &str)> {
+#[derive(Debug, PartialEq, Eq)]
+struct Parsed<'a> {
+    program: &'a str,
+    config: &'a str,
+    /// 0.3's `"<program>" run --config "<config>" --keep-alive`.
+    headless: bool,
+}
+
+fn parse_command_line(command: &str) -> Option<Parsed<'_>> {
     let rest = command.strip_prefix('"')?;
-    let (program, rest) = rest.split_once("\" run --config \"")?;
+    let (program, rest) = rest.split_once('"')?;
+    let (headless, rest) = match rest.strip_prefix(" run --config \"") {
+        Some(rest) => (true, rest),
+        None => (false, rest.strip_prefix(" --hidden --config \"")?),
+    };
     let config = rest.strip_suffix("\" --keep-alive")?;
-    Some((program, config))
+    Some(Parsed {
+        program,
+        config,
+        headless,
+    })
 }
 
 fn log_path() -> Result<PathBuf> {
@@ -179,90 +203,47 @@ fn log_path() -> Result<PathBuf> {
     Ok(PathBuf::from(local).join("baredeck").join("baredeck.log"))
 }
 
-/// Starts the supervisor with no console window, apart from this process.
-fn start(program: &Path, config: &Path) -> Result<()> {
-    Command::new(program)
-        .args([
-            OsStr::new("run"),
-            OsStr::new("--config"),
-            config.as_os_str(),
-        ])
-        .arg("--keep-alive")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-        .spawn()
-        .with_context(|| format!("start {}", program.display()))?;
-    Ok(())
-}
-
-/// Asks a running supervisor to stop and waits until it has. False when none
-/// was running.
-fn stop() -> Result<bool> {
+/// Asks 0.3's running supervisor to stop and waits until it has.
+fn stop() -> Result<()> {
     let running = Handle(unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(RUNNING).as_ptr()) });
     if running.0.is_null() {
-        return Ok(false);
+        return Ok(());
     }
     // The supervisor creates the event before the mutex, so it exists.
     let event = Handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(STOP).as_ptr()) });
     if event.0.is_null() || unsafe { SetEvent(event.0) } == 0 {
-        return Err(io::Error::last_os_error()).context("ask BareDeck to stop");
+        return Err(io::Error::last_os_error()).context("ask BareDeck 0.3 to stop");
     }
     match unsafe { WaitForSingleObject(running.0, STOP_TIMEOUT_MS) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => {
             unsafe { ReleaseMutex(running.0) };
-            Ok(true)
+            Ok(())
         }
-        _ => bail!("BareDeck is still running after it was asked to stop; try again"),
+        _ => bail!("BareDeck 0.3 is still running after it was asked to stop; try again"),
     }
 }
 
-/// `run --keep-alive`: runs `run --config <config>` as a child until asked to
-/// stop, starting it again 30 seconds after it exits.
+/// `--hidden --keep-alive`: runs `--hidden --config <config>` as a child,
+/// starting it again 30 seconds after it fails. A child that exits 0 was quit,
+/// or found BareDeck already running, so the supervisor ends too.
 pub fn supervise(config: &Path) -> Result<()> {
     leave_own_console();
-    // Create the stop event before the mutex: `stop` finds the mutex first.
-    let stop_event = Handle(unsafe { CreateEventW(ptr::null(), 1, 0, wide(STOP).as_ptr()) });
-    if stop_event.0.is_null() {
-        return Err(io::Error::last_os_error()).context("create the BareDeck stop event");
-    }
-    if !Handle(unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(RUNNING).as_ptr()) })
-        .0
-        .is_null()
-    {
-        bail!("BareDeck is already running at login");
-    }
-    // A stop left over from before is not meant for this supervisor. Clear it
-    // before the mutex exists: `stop` cannot ask before it finds the mutex.
-    unsafe { ResetEvent(stop_event.0) };
-    let running = Handle(unsafe { CreateMutexW(ptr::null(), 1, wide(RUNNING).as_ptr()) });
-    if running.0.is_null() {
-        return Err(io::Error::last_os_error()).context("create the BareDeck running mutex");
-    }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        bail!("BareDeck is already running at login");
-    }
     let program = env::current_exe().context("find the BareDeck executable")?;
     let log = log_path()?;
     loop {
         // Like launchd and systemd, keep trying: a failed start (the binary
         // being replaced, the log locked) is retried after the delay.
-        match run_once(&program, config, &log, &stop_event) {
-            Ok(true) => break,
+        match run_once(&program, config, &log) {
+            Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => append_to_log(&log, &format!("BareDeck: {error:#}\n")),
         }
-        if unsafe { WaitForSingleObject(stop_event.0, RESTART_DELAY_MS) } == WAIT_OBJECT_0 {
-            break;
-        }
+        thread::sleep(RESTART_DELAY);
     }
-    unsafe { ReleaseMutex(running.0) };
-    Ok(())
 }
 
-/// Runs the deck until it exits (false) or a stop is asked for (true).
-fn run_once(program: &Path, config: &Path, log: &Path, stop_event: &Handle) -> Result<bool> {
+/// Runs the app hidden until it exits. True when it exited 0.
+fn run_once(program: &Path, config: &Path, log: &Path) -> Result<bool> {
     fs::create_dir_all(log.parent().context("log path")?)
         .with_context(|| format!("create {}", log.display()))?;
     let output = OpenOptions::new()
@@ -270,9 +251,9 @@ fn run_once(program: &Path, config: &Path, log: &Path, stop_event: &Handle) -> R
         .append(true)
         .open(log)
         .with_context(|| format!("open {}", log.display()))?;
-    let mut child = Command::new(program)
+    let status = Command::new(program)
         .args([
-            OsStr::new("run"),
+            OsStr::new("--hidden"),
             OsStr::new("--config"),
             config.as_os_str(),
         ])
@@ -280,18 +261,9 @@ fn run_once(program: &Path, config: &Path, log: &Path, stop_event: &Handle) -> R
         .stdout(output.try_clone()?)
         .stderr(output)
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .with_context(|| format!("start {}", program.display()))?;
-    let handles: [HANDLE; 2] = [stop_event.0, child.as_raw_handle()];
-    let woke = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
-    if woke == WAIT_OBJECT_0 {
-        // Asked to stop: the child is ours, started above.
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(true);
-    }
-    child.wait().context("wait for the deck")?;
-    Ok(false)
+        .status()
+        .with_context(|| format!("run {}", program.display()))?;
+    Ok(status.success())
 }
 
 fn append_to_log(log: &Path, line: &str) {
@@ -313,11 +285,12 @@ pub fn leave_own_console() {
     }
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub fn wide(text: &str) -> Vec<u16> {
     OsStr::new(text).encode_wide().chain(Some(0)).collect()
 }
 
-struct Handle(HANDLE);
+/// A kernel handle, closed when dropped.
+pub struct Handle(pub HANDLE);
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -330,6 +303,7 @@ impl Drop for Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{Plan, plan};
 
     #[test]
     fn the_login_item_runs_only_the_deck_it_was_installed_with() -> Result<()> {
@@ -338,7 +312,7 @@ mod tests {
         let command = command_line(program, deck)?;
         assert_eq!(
             command,
-            r#""C:\Users\me\.cargo\bin\baredeck.exe" run --config "C:\Users\me\R&D decks\deck.toml" --keep-alive"#
+            r#""C:\Users\me\.cargo\bin\baredeck.exe" --hidden --config "C:\Users\me\R&D decks\deck.toml" --keep-alive"#
         );
         assert!(runs_config(&command, deck));
         assert!(runs_config(
@@ -354,11 +328,25 @@ mod tests {
         assert!(!runs_config(&command, Path::new(r"C:\Users\me\R&D decks")));
         assert_eq!(
             parse_command_line(&command),
-            Some((
-                r"C:\Users\me\.cargo\bin\baredeck.exe",
-                r"C:\Users\me\R&D decks\deck.toml"
-            ))
+            Some(Parsed {
+                program: r"C:\Users\me\.cargo\bin\baredeck.exe",
+                config: r"C:\Users\me\R&D decks\deck.toml",
+                headless: false,
+            })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_0_3_login_item_is_rewritten_to_start_the_app_and_stopped_first() -> Result<()> {
+        let deck = Path::new(r"C:\Users\me\deck.toml");
+        let old = r#""C:\Users\me\.cargo\bin\baredeck.exe" run --config "C:\Users\me\deck.toml" --keep-alive"#;
+        let command = command_line(Path::new(r"C:\Users\me\.cargo\bin\baredeck.exe"), deck)?;
+        assert!(runs_headless(old));
+        assert!(!runs_headless(&command));
+        assert_eq!(plan(Some(old), &command, deck, true), Plan::Write);
+        assert_eq!(plan(Some(old), &command, deck, false), Plan::Remove);
+        assert_eq!(plan(Some(&command), &command, deck, true), Plan::Keep);
         Ok(())
     }
 }

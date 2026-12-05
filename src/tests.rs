@@ -2,13 +2,14 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use image::GenericImageView;
 use serde_json::{Value, json};
+use tokio::time::Instant;
 
 use super::*;
 use crate::{
     config::{KEYS, Key, Provider},
     controls::{Action, Board, Control, Cue, Icon},
     device::{ButtonTarget, ButtonTargets, Deck},
-    state::{Attention, Trouble, Weekly},
+    state::{Attention, Controller, Trouble, Weekly},
     t3::protocol::{ConfigItem, OptionValue, ShellItem},
 };
 
@@ -919,7 +920,7 @@ fn service_agent_keeps_paths_with_xml_characters_intact() -> Result<()> {
     let path = scratch_file("agent.plist")?;
     fs::write(&path, service::agent_plist(program, config, log))?;
     // macOS's own parser is the contract launchd reads the file with.
-    let output = Command::new("/usr/bin/plutil")
+    let output = std::process::Command::new("/usr/bin/plutil")
         .args(["-convert", "json", "-o", "-"])
         .arg(&path)
         .output()?;
@@ -931,7 +932,7 @@ fn service_agent_keeps_paths_with_xml_characters_intact() -> Result<()> {
         agent["ProgramArguments"],
         serde_json::json!([
             "/Users/a&b/bin/baredeck",
-            "run",
+            "--hidden",
             "--config",
             "/Users/a&b/decks/<main>.toml"
         ])
@@ -940,7 +941,12 @@ fn service_agent_keeps_paths_with_xml_characters_intact() -> Result<()> {
         agent["StandardErrorPath"],
         "/Users/a&b/Library/Logs/baredeck.log"
     );
-    assert_eq!(agent["KeepAlive"], true);
+    // Started again after a crash, never after Quit's exit status 0.
+    assert_eq!(
+        agent["KeepAlive"],
+        serde_json::json!({ "SuccessfulExit": false })
+    );
+    assert_eq!(agent["ThrottleInterval"], 30);
     Ok(())
 }
 
@@ -951,11 +957,16 @@ fn no_command_opens_the_window_and_config_belongs_to_it() {
     let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied());
 
     let bare = parse(&["baredeck"]).unwrap();
-    assert!(bare.config.is_none() && bare.command.is_none());
+    assert!(bare.config.is_none() && bare.command.is_none() && !bare.hidden);
 
     let window = parse(&["baredeck", "--config", "deck.toml"]).unwrap();
     assert_eq!(window.config, Some(PathBuf::from("deck.toml")));
     assert!(window.command.is_none());
+
+    // The login item's command line: the app without its window.
+    let hidden = parse(&["baredeck", "--hidden", "--config", "deck.toml"]).unwrap();
+    assert!(hidden.hidden && hidden.command.is_none());
+    assert_eq!(hidden.config, Some(PathBuf::from("deck.toml")));
 
     let run = parse(&["baredeck", "run", "--config", "deck.toml"]).unwrap();
     assert!(run.config.is_none() && matches!(run.command, Some(Mode::Run { .. })));

@@ -18,11 +18,18 @@ pub struct Config {
     pub origin: String,
     pub token_file: PathBuf,
     pub brightness: u8,
-    /// Whether baredeck starts at login. `baredeck service apply` and the window's
-    /// Save make the launchd agent match it; `run` ignores it.
+    /// Whether BareDeck starts at login. The app makes its login item match it
+    /// whenever it loads the file; `run` ignores it.
     #[serde(default)]
     pub start_at_login: bool,
+    /// Whether the app shows its icon in the menu bar or tray; `run` ignores it.
+    #[serde(default = "shown")]
+    pub show_menu_bar_icon: bool,
     pub keys: [Key; KEYS],
+}
+
+fn shown() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -68,7 +75,7 @@ impl Config {
         Self::parse(path, &fs::read(path).context("read deck config")?)
     }
 
-    fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
+    pub fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(bytes).context("read deck config as UTF-8")?;
         let mut config: Self = toml::from_str(text).context("parse deck config")?;
         ensure!(config.brightness <= 100, "brightness must be in 0..=100");
@@ -138,6 +145,13 @@ impl ConfigFile {
         ))
     }
 
+    /// Watches `path` from what is there now, which may be missing or invalid:
+    /// the app's deck file before first-run setup writes it.
+    pub fn watch(path: PathBuf) -> Self {
+        let last = fs::read(&path).map_err(|error| (error.kind(), error.raw_os_error()));
+        Self { path, last }
+    }
+
     /// Reports each change once, including invalid bytes and read failures.
     pub fn poll(&mut self) -> Option<Result<Config>> {
         match fs::read(&self.path) {
@@ -193,6 +207,22 @@ mod tests {
         // Only `~` itself is the home directory, never `~name`.
         assert_eq!(resolve("~other/token")?, Path::new("/decks/~other/token"));
         assert!(resolve_token_file(Path::new("~/token"), config, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_deck_without_show_menu_bar_icon_shows_the_icon() -> Result<()> {
+        let example = include_str!("../examples/t3-deck.toml");
+        let path = Path::new("/decks/deck.toml");
+        let without: String = example
+            .lines()
+            .filter(|line| !line.starts_with("show_menu_bar_icon"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_ne!(without, example, "the example sets show_menu_bar_icon");
+        assert!(Config::parse(path, without.as_bytes())?.show_menu_bar_icon);
+        let hidden = example.replace("show_menu_bar_icon = true", "show_menu_bar_icon = false");
+        assert!(!Config::parse(path, hidden.as_bytes())?.show_menu_bar_icon);
         Ok(())
     }
 }

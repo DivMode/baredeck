@@ -995,6 +995,13 @@ impl<D: Deck> Controller<D> {
         self.deck.set_brightness(brightness)
     }
 
+    /// Quit: the backlight off, then every key cleared, so the deck is dark
+    /// until BareDeck runs again.
+    pub fn turn_off(&mut self, now: Instant) -> Result<()> {
+        self.deck.set_brightness(0)?;
+        self.set_keys([Key::Empty; KEYS], None, now)
+    }
+
     pub fn blink_deadline(&self) -> Option<Instant> {
         self.deadline
     }
