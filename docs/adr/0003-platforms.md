@@ -2,6 +2,8 @@
 
 - Status: accepted
 - Date: 2026-12-03
+- Superseded in part: 2026-12-04, ADR 0004 decision 8: login items restart
+  BareDeck only after a crash.
 
 ## Context
 

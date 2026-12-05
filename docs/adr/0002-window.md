@@ -13,6 +13,9 @@
   formula, repository and `~/.config/baredeck`.
 - Amended: 2026-12-04, Save writes through writable links and the running deck
   reloads changes itself (#19).
+- Superseded in part: 2026-12-04, BareDeck is one app with a menu bar icon
+  (#24). ADR 0004 replaces decisions 4, 7, 8 and 11 and the runtime half of
+  decision 2.
 
 ## Context
 
