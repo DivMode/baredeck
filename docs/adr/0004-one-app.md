@@ -39,6 +39,20 @@ Windows.
    goes. Edits reach the running deck as they are made; Save writes
    `deck.toml`, which stays the record that is kept. The deck still rereads
    the file every 500 ms (ADR 0002 decision 6) for edits made elsewhere.
+
+   The app loads `deck.toml`, checks whether it can write it and reads its
+   token file on a third thread, `deck.toml`, which rereads the file every
+   500 ms and sends each change to the main thread through a Tokio channel
+   (#26). Opening a file can block indefinitely: a held-back privacy check,
+   stalled sandbox or TCC daemons, a network or external volume, a FIFO. On
+   2026-12-05 a login item sat for ten hours in `open(deck.toml)` on the main
+   thread, with no icon, no window and no log line, and a restart had to
+   force-quit it. The main thread never waits on the `deck.toml` thread, so
+   the icon, the window and Quit work while a read is outstanding; a read
+   outstanding for more than 3 seconds is shown and logged as "Waiting to
+   read deck.toml (<path>)", and Quit exits without joining the thread. Save
+   and the two switches still check and write the file on the main thread
+   when clicked.
 2. **The deck waits for its Stream Deck.** A missing or unplugged Stream Deck
    is a state the app shows, not an exit: the deck retries until one appears.
    `baredeck run` shares the loop and behaves the same.

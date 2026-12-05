@@ -4,11 +4,17 @@ use std::{
     fs, io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::http::Uri;
+
+use crate::deck::RELOAD_INTERVAL;
 
 pub const KEYS: usize = 15;
 
@@ -126,10 +132,40 @@ impl Config {
     }
 }
 
+/// Why a read failed, as far as telling one failure from the next needs.
+type ReadFailure = (io::ErrorKind, Option<i32>);
+
 /// Re-reads the original path so a replaced file or retargeted link is seen.
 pub struct ConfigFile {
     path: PathBuf,
-    last: Result<Vec<u8>, (io::ErrorKind, Option<i32>)>,
+    /// The last read; `None` before the first.
+    last: Option<Result<Vec<u8>, ReadFailure>>,
+}
+
+/// deck.toml as the app's watcher last read it.
+pub enum FileState<T> {
+    /// There is no file yet: first-run setup writes it.
+    Missing,
+    /// It could not be read or used, and why.
+    Unreadable(String),
+    /// What `load` made of it, and whether the app can change it.
+    Loaded { file: T, writable: bool },
+}
+
+/// When the watcher's read under way started, while one is.
+#[derive(Clone, Default)]
+pub struct Reading(Arc<Mutex<Option<Instant>>>);
+
+impl Reading {
+    /// How long the read under way has taken so far.
+    pub fn outstanding(&self) -> Option<Duration> {
+        let started = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        started.map(|started| started.elapsed())
+    }
+
+    fn set(&self, started: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = started;
+    }
 }
 
 impl ConfigFile {
@@ -139,37 +175,115 @@ impl ConfigFile {
         Ok((
             Self {
                 path,
-                last: Ok(bytes),
+                last: Some(Ok(bytes)),
             },
             config,
         ))
     }
 
-    /// Watches `path` from what is there now, which may be missing or invalid:
-    /// the app's deck file before first-run setup writes it.
-    pub fn watch(path: PathBuf) -> Self {
-        let last = fs::read(&path).map_err(|error| (error.kind(), error.raw_os_error()));
-        Self { path, last }
+    /// Watches `path` for the app on a thread of its own, `deck.toml`, which
+    /// reads it every 500 ms and sends what it holds whenever that changes.
+    /// Opening a file can block indefinitely (a held-back privacy prompt, a
+    /// stalled sandbox daemon, a network volume, a FIFO), so the app never
+    /// reads it on its main thread; `Reading` tells how long a read has been
+    /// outstanding. `writable` is checked on every read, since a link can be
+    /// retargeted to a file with the same contents; `load` makes what the app
+    /// shows each time the file or its writability changes. The thread stops
+    /// once the receiver is gone, and never holds up the process's exit.
+    pub fn watch<T: Send + 'static>(
+        path: PathBuf,
+        writable: fn(&Path) -> bool,
+        mut load: impl FnMut(&Path) -> Result<T> + Send + 'static,
+    ) -> Result<(mpsc::UnboundedReceiver<FileState<T>>, Reading)> {
+        let (send, states) = mpsc::unbounded_channel();
+        let reading = Reading::default();
+        let clock = reading.clone();
+        thread::Builder::new()
+            .name("deck.toml".into())
+            .spawn(move || {
+                let mut file = Self { path, last: None };
+                let mut shown = None;
+                loop {
+                    clock.set(Some(Instant::now()));
+                    let state = file.next(writable, &mut shown, &mut load);
+                    clock.set(None);
+                    if let Some(state) = state
+                        && send.send(state).is_err()
+                    {
+                        return;
+                    }
+                    thread::sleep(RELOAD_INTERVAL);
+                }
+            })
+            .context("start the deck.toml thread")?;
+        Ok((states, reading))
+    }
+
+    /// The watcher's read: what the file holds, when that or its writability
+    /// (`shown`, as last sent) changed.
+    fn next<T>(
+        &mut self,
+        writable: fn(&Path) -> bool,
+        shown: &mut Option<bool>,
+        load: &mut impl FnMut(&Path) -> Result<T>,
+    ) -> Option<FileState<T>> {
+        let changed = match self.reread() {
+            Some(Err(error)) => {
+                let missing = error.kind() == io::ErrorKind::NotFound
+                    && matches!(self.path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound);
+                return Some(if missing {
+                    FileState::Missing
+                } else {
+                    FileState::Unreadable(format!(
+                        "{:#}",
+                        anyhow::Error::new(error).context("read deck config")
+                    ))
+                });
+            }
+            Some(Ok(_)) => true,
+            None if matches!(self.last, Some(Err(_))) => return None,
+            None => false,
+        };
+        let now = writable(&self.path);
+        if !changed && *shown == Some(now) {
+            return None;
+        }
+        *shown = Some(now);
+        Some(match load(&self.path) {
+            Ok(file) => FileState::Loaded {
+                file,
+                writable: now,
+            },
+            Err(error) => FileState::Unreadable(format!("{error:#}")),
+        })
     }
 
     /// Reports each change once, including invalid bytes and read failures.
     pub fn poll(&mut self) -> Option<Result<Config>> {
+        Some(match self.reread()? {
+            Ok(bytes) => Config::parse(&self.path, &bytes),
+            Err(error) => Err(error).context("read deck config"),
+        })
+    }
+
+    /// Reads the file again: its bytes or why it can't be read, or `None`
+    /// when it reads as it did last time.
+    fn reread(&mut self) -> Option<io::Result<Vec<u8>>> {
         match fs::read(&self.path) {
             Ok(bytes) => {
-                if self.last.as_ref().is_ok_and(|last| *last == bytes) {
+                if matches!(&self.last, Some(Ok(last)) if *last == bytes) {
                     return None;
                 }
-                let config = Config::parse(&self.path, &bytes);
-                self.last = Ok(bytes);
-                Some(config)
+                self.last = Some(Ok(bytes.clone()));
+                Some(Ok(bytes))
             }
             Err(error) => {
                 let failure = (error.kind(), error.raw_os_error());
-                if self.last.as_ref().is_err_and(|last| *last == failure) {
+                if matches!(&self.last, Some(Err(last)) if *last == failure) {
                     return None;
                 }
-                self.last = Err(failure);
-                Some(Err(error).context("read deck config"))
+                self.last = Some(Err(failure));
+                Some(Err(error))
             }
         }
     }

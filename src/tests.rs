@@ -713,6 +713,111 @@ fn config_poll_follows_a_retargeted_link_in_the_chain() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn the_deck_toml_thread_sends_each_state_of_the_file_once() -> Result<()> {
+    use crate::config::FileState;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static WRITABLE: AtomicBool = AtomicBool::new(true);
+    let path = scratch_file("watched.toml")?;
+    let _ = fs::remove_file(&path);
+    let (mut states, _) = ConfigFile::watch(
+        path.clone(),
+        |_| WRITABLE.load(Ordering::SeqCst),
+        Config::load,
+    )?;
+    // Replaced whole, so the thread never reads a half-written file.
+    let put = |text: &str| -> Result<()> {
+        let new = path.with_extension("new");
+        fs::write(&new, text)?;
+        fs::rename(new, &path)?;
+        Ok(())
+    };
+
+    assert!(matches!(
+        next_state(&mut states).await,
+        Some(FileState::Missing)
+    ));
+    put("keys = [")?;
+    assert!(matches!(
+        next_state(&mut states).await,
+        Some(FileState::Unreadable(reason)) if reason.starts_with("parse deck config")
+    ));
+    let example = include_str!("../examples/t3-deck.toml");
+    put(example)?;
+    assert!(matches!(
+        next_state(&mut states).await,
+        Some(FileState::Loaded { file, writable: true }) if file.brightness == 60
+    ));
+    // Same contents, no longer writable: a link retargeted into a read-only store.
+    WRITABLE.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        next_state(&mut states).await,
+        Some(FileState::Loaded {
+            writable: false,
+            ..
+        })
+    ));
+    // Nothing changed: nothing is sent.
+    put(example)?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), states.recv())
+            .await
+            .is_err()
+    );
+    fs::remove_file(&path)?;
+    assert!(matches!(
+        next_state(&mut states).await,
+        Some(FileState::Missing)
+    ));
+    Ok(())
+}
+
+/// The next state the `deck.toml` thread sends, within five seconds.
+async fn next_state<T>(
+    states: &mut tokio::sync::mpsc::UnboundedReceiver<crate::config::FileState<T>>,
+) -> Option<crate::config::FileState<T>> {
+    tokio::time::timeout(Duration::from_secs(5), states.recv())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// A read that never returns, as when macOS holds back its file-access check,
+/// is reported as outstanding and sends nothing until it completes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_blocked_read_is_outstanding_until_the_file_can_be_read() -> Result<()> {
+    use crate::config::FileState;
+
+    let path = scratch_file("blocked.toml")?;
+    let _ = fs::remove_file(&path);
+    let made = std::process::Command::new("mkfifo").arg(&path).status()?;
+    assert!(made.success());
+    // Opening the FIFO blocks until something opens it for writing.
+    let (mut states, reading) = ConfigFile::watch(path.clone(), |_| true, |_| Ok(()))?;
+    let started = std::time::Instant::now();
+    while reading
+        .outstanding()
+        .is_none_or(|outstanding| outstanding < Duration::from_millis(300))
+    {
+        assert!(started.elapsed() < Duration::from_secs(5), "no read began");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(states.try_recv().is_err());
+
+    let writer = std::thread::spawn({
+        let path = path.clone();
+        move || fs::write(path, "anything")
+    });
+    let state = tokio::time::timeout(Duration::from_secs(5), states.recv()).await?;
+    assert!(matches!(state, Some(FileState::Loaded { .. })));
+    writer.join().expect("FIFO writer")?;
+    // The thread's next read blocks again; removing the FIFO leaves it there.
+    fs::remove_file(&path)?;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn token_reader_rejects_a_publicly_readable_file() -> Result<()> {
