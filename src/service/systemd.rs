@@ -36,10 +36,15 @@ pub fn install(unit: &str, headless: bool) -> Result<()> {
     fs::create_dir_all(path.parent().context("systemd user unit path")?)
         .context("create the systemd user unit directory")?;
     fs::write(&path, unit).with_context(|| format!("write {}", path.display()))?;
-    systemctl(&["daemon-reload"])?;
     // reenable drops the links of the unit written before, such as 0.3's
     // default.target one, and makes those its [Install] section asks for.
-    systemctl(&["reenable", UNIT])
+    let enabled = systemctl(&["daemon-reload"]).and_then(|()| systemctl(&["reenable", UNIT]));
+    // A unit systemd did not take would read back as installed and starting
+    // at login.
+    if enabled.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    enabled
 }
 
 /// Disables and removes the unit. A running unit is stopped only when it is

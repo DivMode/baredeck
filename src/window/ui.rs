@@ -68,6 +68,10 @@ pub struct AppView {
     images: [Option<(Face, Arc<RenderImage>)>; KEYS],
     /// The window while it is open.
     pub window: Option<WindowHandle<AppView>>,
+    /// Linux: the window was minimized by its close button, so Show replaces
+    /// it (see `window::show`).
+    #[cfg(target_os = "linux")]
+    pub minimized: bool,
     /// The deck, on its own thread, once a deck file has loaded.
     deck: Option<deck::Running>,
     /// What the deck reports, followed by `_following`.
@@ -150,6 +154,8 @@ impl AppView {
             renderer,
             images: Default::default(),
             window: None,
+            #[cfg(target_os = "linux")]
+            minimized: false,
             deck: None,
             state: deck::State::default(),
             _following: None,

@@ -148,14 +148,18 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
 
 /// Brings the window to the front, opening it when it is closed.
 fn show(view: &Entity<ui::AppView>, cx: &mut App) {
-    // On Linux the window is minimized rather than closed, and Wayland
-    // compositors refuse to raise a window for an app that asks without an
-    // activation token, so a fresh window replaces it: opened first, so GPUI
-    // never sees its last window close.
+    // On Linux closing the window minimizes it, and Wayland compositors
+    // refuse to raise a window for an app that asks without an activation
+    // token, so a fresh window replaces a minimized one: opened first, so
+    // GPUI never sees its last window close. A window still on screen is
+    // only brought forward.
     #[cfg(target_os = "linux")]
-    let minimized = view.read(cx).window;
+    let minimized = view.read(cx).window.filter(|_| view.read(cx).minimized);
+    #[cfg(target_os = "linux")]
+    let open = view.read(cx).window.filter(|_| minimized.is_none());
     #[cfg(not(target_os = "linux"))]
-    if let Some(handle) = view.read(cx).window
+    let open = view.read(cx).window;
+    if let Some(handle) = open
         && handle
             .update(cx, |_, window, _| window.activate_window())
             .is_ok()
@@ -181,11 +185,21 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
         // GPUI on Linux ends its event loop when the last window closes, so
         // closing the window minimizes it instead.
         #[cfg(target_os = "linux")]
-        window.on_window_should_close(cx, |window, _| {
-            window.minimize_window();
-            false
+        {
+            let closing = root.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                window.minimize_window();
+                closing.update(cx, |app, _| app.minimized = true);
+                false
+            });
+        }
+        root.update(cx, |app, cx| {
+            #[cfg(target_os = "linux")]
+            {
+                app.minimized = false;
+            }
+            app.attach(window, cx)
         });
-        root.update(cx, |app, cx| app.attach(window, cx));
         root
     }) {
         eprintln!("Could not open the BareDeck window: {error:#}");
