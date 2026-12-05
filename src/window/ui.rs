@@ -214,9 +214,14 @@ impl AppView {
                 })
                 .detach();
             }
-            Err(error) => app.screen = Screen::Broken(format!("{error:#}")),
+            Err(error) => {
+                app.screen = Screen::Broken(format!("{error:#}"));
+                app.show_icon();
+            }
         }
-        app.show_icon();
+        // Otherwise the icon comes with the first read, as the file says, or
+        // once that read has been waited on (`tick`): one turned off in the
+        // file isn't flashed at every launch.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(deck::RELOAD_INTERVAL).await;
@@ -412,7 +417,7 @@ impl AppView {
 
     fn short_status(&self) -> &'static str {
         match &self.screen {
-            Screen::Reading if self.waiting => "Waiting to read deck.toml",
+            _ if self.waiting => "Waiting to read deck.toml",
             Screen::Reading => "Reading deck.toml",
             Screen::Setup(_) if self.deck.is_none() => "Not set up yet",
             Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem",
@@ -464,6 +469,8 @@ impl AppView {
             self.waiting = waiting;
             if waiting {
                 eprintln!("{}", self.waiting_message());
+                // Quit stays at hand while the read is stuck.
+                self.show_icon();
             }
             self.show_status();
             cx.notify();
@@ -901,6 +908,7 @@ impl Render for AppView {
                     .child(text(14., MUTED).child(
                         "Fix the file; BareDeck reads it again by itself. Until then the deck shows the last version that worked.",
                     ))
+                    .when(self.waiting, |this| this.child(text(14., AMBER).child(self.waiting_message())))
                     .into_any_element(),
             };
         div()
@@ -998,7 +1006,8 @@ impl AppView {
                                 .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.connect_t3(cx))),
                             ),
                     )
-                    .children(setup.message.clone().map(|message| text(14., AMBER).child(message))),
+                    .children(setup.message.clone().map(|message| text(14., AMBER).child(message)))
+                    .when(self.waiting, |this| this.child(text(14., AMBER).child(self.waiting_message()))),
             )
     }
 
