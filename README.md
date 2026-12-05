@@ -44,8 +44,9 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 - **Integrations in Rust.** Built in, not plugins running in a JavaScript
   runtime. Support for Elgato's JavaScript plugins may come later as an
   opt-in extra that costs nothing when unused.
-- **Nothing heavy in the background.** BareDeck draws no UI while it drives
-  the deck; its window (GPUI) exists only while you have it open.
+- **Nothing heavy in the background.** One process drives the deck and shows
+  a menu bar or tray icon; its window (GPUI) exists only while you have it
+  open.
 - **macOS, Linux and Windows**, each checked by CI on every change.
 
 See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
@@ -126,57 +127,11 @@ which does steps 2 and 3 for you.
    deck kept in a shared repository can say `token_file =
    "~/.config/baredeck/token"`. Use `[::1]` in `origin` for IPv6.
 4. Quit any other application using the Stream Deck, such as Elgato's app or
-   OpenDeck, then run `baredeck run --config ~/.config/baredeck/deck.toml`.
+   OpenDeck, then open BareDeck (below).
 
-The Unseen and Most urgent keys open threads in T3 Code desktop. If the deck
-stays dark, run it in a terminal and read what it prints: a refused token,
-an unreachable T3 Code, or another app holding the deck.
+The Unseen and Most urgent keys open threads in T3 Code desktop.
 
-### Start at login
-
-Nothing starts BareDeck at login unless you ask. Install it somewhere stable
-(Homebrew and `cargo install` both do), then run:
-
-```sh
-baredeck service install --config ~/.config/baredeck/deck.toml
-```
-
-This checks that the config loads, installs a login item and starts it.
-BareDeck then starts at every login, and again within 30 seconds if it exits,
-for example while the Stream Deck is unplugged. Run `install` again after
-moving the binary or the config. `baredeck service uninstall` stops it and
-removes the login item.
-
-| System  | Login item | Log |
-| ------- | ---------- | --- |
-| macOS   | launchd agent `~/Library/LaunchAgents/io.github.divmode.baredeck.plist` | `~/Library/Logs/baredeck.log` |
-| Linux   | systemd user unit `~/.config/systemd/user/baredeck.service` | `journalctl --user -u baredeck` |
-| Windows | `baredeck` value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` | `%LOCALAPPDATA%\baredeck\baredeck.log` |
-
-On Windows the login item runs a small supervisor (`baredeck run --keep-alive`)
-that starts the deck without a console window and starts it again after it
-exits; `uninstall` and `install` stop it through a named event.
-
-If something else already starts BareDeck, such as a Nix-managed agent, do not
-also install the service: two copies would drive the same deck. `install`
-refuses when it finds one: another BareDeck agent in `launchctl list` on
-macOS, or a `baredeck.service` that is a link (as Home Manager installs it)
-on Linux.
-
-The config can say this instead: with `start_at_login = true` in `deck.toml`,
-`baredeck service apply --config ~/.config/baredeck/deck.toml` installs the
-agent, and with `false` (or no line) it uninstalls it.
-
-### Editing the deck
-
-`deck.toml` is the deck. Open BareDeck to see and change it: its window shows
-the 15 keys exactly as the Stream Deck draws them, live from T3 Code,
-explains what each key shows and does, and lets you change a key's type, the
-brightness and whether BareDeck starts at login. It has no settings of its
-own: everything it shows comes from the file, and everything it changes is a
-line you could also edit by hand. Save changes only the edited values and
-keeps your comments and layout. If the file changed since the window read it,
-Save refuses and offers to reload it.
+### Opening BareDeck
 
 Open `BareDeck.app` on macOS, or run:
 
@@ -185,17 +140,103 @@ baredeck                             # ~/.config/baredeck/deck.toml
 baredeck --config path/to/deck.toml
 ```
 
-The login item it sets up runs the BareDeck you opened. Without a config, it
-offers a first-run setup that asks T3 Code for a token and writes a starting
-`deck.toml`. After a Save, it applies `start_at_login`. A running deck checks
-the config every 500 ms and applies changes from the window or a text editor.
-If an edit is invalid or the file is temporarily unavailable, the deck keeps
-the last valid version and logs the reason. Save follows symbolic links and
-writes to the final target. Both the target file and its directory must be
-writable, so a deck in the read-only Nix store still opens read-only. Opened
-from Explorer on Windows, BareDeck closes the console window Windows gives it.
-See
+Without a config, BareDeck offers a first-run setup that asks T3 Code for a
+token and writes a starting `deck.toml`. Then it drives the deck and shows its
+window and an icon in the menu bar (macOS) or the system tray (Linux,
+Windows). The icon's menu says what the deck is doing (Deck connected, T3 Code
+offline, Stream Deck unplugged) and has Show BareDeck and Quit BareDeck.
+
+Closing the window leaves the deck running, with the icon; on Linux the window
+minimizes instead. Show BareDeck, or opening BareDeck again, brings the
+window back: only one BareDeck runs at a time. Quit BareDeck, from the icon,
+the button at the top right of the window, or Cmd-Q on macOS, clears the keys,
+turns the deck's backlight off and exits. An unplugged Stream Deck does not
+stop BareDeck: it finds the deck again within a few seconds of plugging it in.
+
+The window's "Show the icon in the menu bar" switch ("in the tray" on Linux
+and Windows; `show_menu_bar_icon` in `deck.toml`) hides the icon. Without it,
+open BareDeck again to show the window, and quit with the window's button. On
+Linux the icon is a StatusNotifierItem: KDE, most other desktops and GNOME
+with the AppIndicator extension show it; a desktop with no tray shows none.
+See [`docs/adr/0004-one-app.md`](docs/adr/0004-one-app.md).
+
+If the deck stays dark, the status line at the bottom of the window says why:
+a missing token, T3 Code not connected, or no Stream Deck (another app may be
+holding it). Run `baredeck` in a terminal to read the details, such as a
+refused token.
+
+### Editing the deck
+
+`deck.toml` is the deck. The window shows the 15 keys exactly as the Stream
+Deck draws them, live from T3 Code, explains what each key shows and does,
+and lets you change a key's type and the brightness. It has no settings of its
+own: everything it shows comes from the file, and everything it changes is a
+line you could also edit by hand.
+
+Edits show on the Stream Deck as you make them; Save writes them to
+`deck.toml`, changing only the edited values and keeping your comments and
+layout. Unsaved edits stay when you close the window, until you save them,
+reload the file or quit. If the file changed since the window read it, Save
+refuses and offers to reload it. The two switches, "Start when I log in" and
+the icon's, take effect and are written to the file as soon as you flip them,
+without Save.
+
+BareDeck checks the file every 500 ms and applies changes made in a text
+editor. If an edit is invalid or the file is temporarily unavailable, the deck
+keeps the last valid version. Save follows symbolic links and writes to the
+final target. Both the target file and its directory must be writable, so a
+deck in the read-only Nix store still opens read-only. Opened from Explorer on
+Windows, BareDeck closes the console window Windows gives it. See
 [`docs/adr/0002-window.md`](docs/adr/0002-window.md).
+
+### Start at login
+
+Nothing starts BareDeck at login unless you ask. Install it somewhere stable
+(Homebrew and `cargo install` both do), then turn on "Start when I log in" in
+the window, or put `start_at_login = true` in `deck.toml`. BareDeck applies the
+setting whenever it loads the file: on, it adds a login item that starts
+`baredeck --hidden --config <your deck>`, the deck and the icon without the
+window; off, or with no line, it removes it. The login item runs the BareDeck
+you opened, so after moving it, open it once from its new place.
+
+| System  | Login item | Log |
+| ------- | ---------- | --- |
+| macOS   | launchd agent `~/Library/LaunchAgents/io.github.divmode.baredeck.plist` | `~/Library/Logs/baredeck.log` |
+| Linux   | systemd user unit `~/.config/systemd/user/baredeck.service` | `journalctl --user -u baredeck` |
+| Windows | `baredeck` value under `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run` | `%LOCALAPPDATA%\baredeck\baredeck.log` |
+
+On Linux the systemd user unit starts with the desktop's
+`graphical-session.target`, which GNOME and KDE Plasma reach; on a desktop or
+window manager that does not, leave the switch off and add
+`baredeck --hidden` to its own autostart instead.
+
+If BareDeck exits with an error, the login item starts it again 30 seconds
+later; after Quit it stays quit until the next login. On Windows the login
+item runs a small supervisor that starts BareDeck without a console window
+and does this.
+
+BareDeck 0.3's login item (`baredeck run`, from `baredeck service install`)
+is replaced the first time this BareDeck opens that deck: its deck is stopped,
+`start_at_login = true` is written to `deck.toml`, and the login item is
+rewritten to start the app.
+A login item that starts another deck file is left alone. So is one BareDeck
+did not write, such as a Nix-managed agent: another BareDeck agent in
+`launchctl list` on macOS, or a `baredeck.service` that is a link (as Home
+Manager installs it) on Linux. The switch then stays off and says so.
+
+### Without a desktop
+
+On a machine with no desktop, run the deck alone:
+
+```sh
+baredeck run --config ~/.config/baredeck/deck.toml
+```
+
+It has no window, icon or login item, and refuses to start while BareDeck is
+already running. It checks the config every 500 ms like the app, logs why an
+edit could not be used, and waits for the Stream Deck when it is unplugged.
+Start it at boot with the machine's own service manager, such as a systemd
+unit you write.
 
 ### T3 Code controls
 

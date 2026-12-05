@@ -12,23 +12,37 @@ use crate::config::{Config, KEYS, Key};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml_edit::{DocumentMut, Item, Value};
 
-/// The fields of deck.toml that the window edits.
+/// The fields of deck.toml that the window edits and Save writes.
 #[derive(Clone, Copy, Debug)]
 pub struct Edits {
     pub keys: [Key; KEYS],
     pub brightness: u8,
-    pub start_at_login: bool,
 }
 
 impl Edits {
     pub fn same(&self, other: &Self) -> bool {
         self.brightness == other.brightness
-            && self.start_at_login == other.start_at_login
             && self
                 .keys
                 .iter()
                 .zip(&other.keys)
                 .all(|(a, b)| same_key(a, b))
+    }
+}
+
+/// The switches the window writes as soon as they are flipped, without Save.
+#[derive(Clone, Copy, Debug)]
+pub enum Switch {
+    StartAtLogin,
+    ShowMenuBarIcon,
+}
+
+impl Switch {
+    fn field(self) -> &'static str {
+        match self {
+            Self::StartAtLogin => "start_at_login",
+            Self::ShowMenuBarIcon => "show_menu_bar_icon",
+        }
     }
 }
 
@@ -42,6 +56,8 @@ pub struct DeckFile {
     /// The exact contents, to tell whether something else changed the file.
     text: String,
     document: DocumentMut,
+    /// The file as the deck uses it.
+    pub config: Config,
     pub saved: Edits,
 }
 
@@ -67,9 +83,7 @@ impl DeckFile {
 
     fn parse(path: &Path, text: String) -> Result<Self> {
         let document: DocumentMut = text.parse().context("parse deck config")?;
-        let config: Config =
-            toml_edit::de::from_document(document.clone()).context("parse deck config")?;
-        ensure!(config.brightness <= 100, "brightness must be in 0..=100");
+        let config = Config::parse(path, text.as_bytes())?;
         Ok(Self {
             path: path.to_owned(),
             text,
@@ -77,8 +91,8 @@ impl DeckFile {
             saved: Edits {
                 keys: config.keys,
                 brightness: config.brightness,
-                start_at_login: config.start_at_login,
             },
+            config,
         })
     }
 
@@ -100,17 +114,30 @@ impl DeckFile {
                 i64::from(edits.brightness).into(),
             )?;
         }
-        if edits.start_at_login != self.saved.start_at_login {
-            match document.get_mut("start_at_login") {
-                Some(item) => replace_value(item, edits.start_at_login.into())?,
-                None => document["start_at_login"] = toml_edit::value(edits.start_at_login),
-            }
-        }
         for (index, key) in edits.keys.iter().enumerate() {
             if !same_key(key, &self.saved.keys[index]) {
                 set_key(&mut document, index, key)?;
             }
         }
+        self.write(&document)
+    }
+
+    /// Writes one switch at once, in place, leaving unsaved edits unsaved;
+    /// refuses, like Save, when the file changed since it was loaded.
+    pub fn set(&mut self, switch: Switch, on: bool) -> Result<(), SaveError> {
+        if !self.unchanged_on_disk()? {
+            return Err(SaveError::ChangedOnDisk);
+        }
+        let mut document = self.document.clone();
+        let field = switch.field();
+        match document.get_mut(field) {
+            Some(item) => replace_value(item, on.into())?,
+            None => document[field] = toml_edit::value(on),
+        }
+        self.write(&document)
+    }
+
+    fn write(&mut self, document: &DocumentMut) -> Result<(), SaveError> {
         let text = document.to_string();
         let saved = Self::parse(&self.path, text.clone())?;
         write_atomically(&self.path, &text)?;
@@ -258,7 +285,6 @@ mod tests {
             state: Count::Failed,
         };
         edits.brightness = 35;
-        edits.start_at_login = true;
         deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
 
         let text = fs::read_to_string(&path)?;
@@ -267,8 +293,8 @@ mod tests {
         assert!(text.contains(r#"token_file = "token""#));
         assert!(text.contains(r#"{ type = "weekly-limit", provider = "claudeAgent" },"#));
         assert!(!directory.join("deck.toml.new").exists());
-        // Apart from the three edited values and the one added line, the
-        // file is byte for byte what was there.
+        // Apart from the three edited values, the file is byte for byte what
+        // was there.
         let expected = original
             .replace("brightness = 60", "brightness = 35")
             .replace(
@@ -279,25 +305,60 @@ mod tests {
                 r#"{ type = "empty" }"#,
                 r#"{ type = "count", state = "failed" }"#,
             );
-        assert_eq!(
-            text.lines()
-                .filter(|line| *line == "start_at_login = true")
-                .count(),
-            1
-        );
+        assert_eq!(text, expected);
+
+        let after = Config::load(&path)?;
+        assert_eq!(after.brightness, 35);
+        assert_eq!(after.origin, before.origin);
+        assert_eq!(after.token_file, before.token_file);
+        assert_eq!(format!("{:?}", after.keys), format!("{:?}", edits.keys));
+        Ok(())
+    }
+
+    #[test]
+    fn a_switch_is_written_at_once_in_place_and_leaves_unsaved_edits_alone() -> Result<()> {
+        let directory = scratch("switches")?;
+        let path = directory.join("deck.toml");
+        fs::write(&path, EXAMPLE)?;
+        let mut deck = DeckFile::load(&path)?;
+        let mut edits = deck.saved;
+        edits.brightness = 20;
+
+        // In the example: replaced where it is, comment and all.
+        deck.set(Switch::ShowMenuBarIcon, false)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        // Not in the example: one line added.
+        deck.set(Switch::StartAtLogin, true)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        let text = fs::read_to_string(&path)?;
+        let added: Vec<&str> = text
+            .lines()
+            .filter(|line| *line == "start_at_login = true")
+            .collect();
+        assert_eq!(added.len(), 1);
         let without_added: String = text
             .lines()
             .filter(|line| *line != "start_at_login = true")
             .map(|line| format!("{line}\n"))
             .collect();
-        assert_eq!(without_added, expected);
-
+        assert_eq!(
+            without_added,
+            EXAMPLE.replace("show_menu_bar_icon = true", "show_menu_bar_icon = false")
+        );
         let after = Config::load(&path)?;
-        assert_eq!(after.brightness, 35);
         assert!(after.start_at_login);
-        assert_eq!(after.origin, before.origin);
-        assert_eq!(after.token_file, before.token_file);
-        assert_eq!(format!("{:?}", after.keys), format!("{:?}", edits.keys));
+        assert!(!after.show_menu_bar_icon);
+        // The unsaved brightness stays unsaved.
+        assert_eq!(after.brightness, 60);
+        assert!(!edits.same(&deck.saved));
+
+        let by_hand = text.replace("brightness = 60", "brightness = 80");
+        fs::write(&path, &by_hand)?;
+        assert!(matches!(
+            deck.set(Switch::StartAtLogin, false),
+            Err(SaveError::ChangedOnDisk)
+        ));
+        assert_eq!(fs::read_to_string(&path)?, by_hand);
         Ok(())
     }
 

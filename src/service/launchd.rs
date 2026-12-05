@@ -1,5 +1,5 @@
-//! macOS: a launchd agent. launchd starts it when you log in and starts it
-//! again within 30 seconds if it exits.
+//! macOS: a launchd agent. launchd loads it when you log in and starts it
+//! again 30 seconds after it exits with an error.
 
 use std::{
     env, fs,
@@ -10,8 +10,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-
-use super::Agent;
 
 pub const LABEL: &str = "io.github.divmode.baredeck";
 
@@ -29,54 +27,61 @@ fn domain() -> Result<String> {
     Ok(format!("gui/{}", user_id()?))
 }
 
-/// Writes and loads the agent for an absolute, loadable `config`.
-pub fn install(program: &Path, config: &Path) -> Result<Agent> {
-    let home = home()?;
-    let plist = plist_path(&home);
-    let domain = domain()?;
-    let log = home.join("Library/Logs/baredeck.log");
-    fs::create_dir_all(plist.parent().context("LaunchAgents path")?)
+/// The agent plist for an absolute `config`.
+pub fn definition(program: &Path, config: &Path) -> Result<String> {
+    let log = home()?.join("Library/Logs/baredeck.log");
+    Ok(agent_plist(program, config, &log))
+}
+
+/// Writes the agent; launchd loads it at the next login. `headless` says the
+/// agent there now runs 0.3's `baredeck run`, which is stopped first.
+pub fn install(plist: &str, headless: bool) -> Result<()> {
+    let path = plist_path(&home()?);
+    if headless {
+        stop(&domain()?)?;
+    }
+    fs::create_dir_all(path.parent().context("LaunchAgents path")?)
         .context("create ~/Library/LaunchAgents")?;
-    fs::write(&plist, agent_plist(program, config, &log))
-        .with_context(|| format!("write {}", plist.display()))?;
-    // Replace a running copy so it picks up the new config or binary.
-    stop(&domain)?;
-    launchctl(&["bootstrap", &domain, path_str(&plist)?])?;
-    Ok(Agent {
-        definition: plist.display().to_string(),
-        log: log.display().to_string(),
-    })
+    fs::write(&path, plist).with_context(|| format!("write {}", path.display()))
 }
 
-pub fn uninstall() -> Result<bool> {
-    let plist = plist_path(&home()?);
-    // Keep the plist while the job still runs, so uninstall can be retried.
-    stop(&domain()?)?;
-    match fs::remove_file(&plist) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("remove {}", plist.display())),
+/// Removes the agent. A job launchd already loaded is booted out only when it
+/// is 0.3's `baredeck run`: the app's own job is this process.
+pub fn uninstall(headless: bool) -> Result<()> {
+    let path = plist_path(&home()?);
+    // Keep the plist while 0.3's job still runs, so this can be retried.
+    if headless {
+        stop(&domain()?)?;
+    }
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
     }
 }
 
-/// The plist of our agent when launchd has it loaded.
+/// The plist of our agent, loaded or waiting for the next login.
 pub fn installed_definition() -> Result<Option<String>> {
-    if !loaded(&format!("{}/{LABEL}", domain()?)) {
-        return Ok(None);
+    let path = plist_path(&home()?);
+    match fs::read_to_string(&path) {
+        Ok(plist) => Ok(Some(plist)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
     }
-    // A loaded agent whose plist cannot be read is not known to be ours.
-    Ok(Some(
-        fs::read_to_string(plist_path(&home()?)).unwrap_or_default(),
-    ))
 }
 
-/// Whether an agent plist written by `install` runs this absolute config.
+/// Whether an agent plist BareDeck wrote runs this absolute config.
 pub fn runs_config(plist: &str, config: &Path) -> bool {
     let argument = format!(
         "<string>--config</string>\n    <string>{}</string>",
         xml_escape(&config.to_string_lossy())
     );
     plist.contains(&argument)
+}
+
+/// Whether an agent plist runs 0.3's `baredeck run` rather than the app.
+pub fn runs_headless(plist: &str) -> bool {
+    plist.contains("\n    <string>run</string>\n")
 }
 
 /// Another launchd job that starts BareDeck, such as a Nix-managed agent.
@@ -99,11 +104,16 @@ fn launchctl_list() -> Result<String> {
 fn other_label(list: &str) -> Option<&str> {
     list.lines()
         .filter_map(|line| line.split_whitespace().nth(2))
-        .find(|label| label.contains("baredeck") && *label != LABEL)
+        // macOS lists every app opened from Finder, the Dock or Spotlight as
+        // `application.<bundle id>.<n>.<n>`: that is BareDeck itself.
+        .find(|label| {
+            label.contains("baredeck") && *label != LABEL && !label.starts_with("application.")
+        })
 }
 
 /// The launchd agent definition. Paths are XML-escaped: a home directory or
-/// config path may contain `&` or `<`.
+/// config path may contain `&` or `<`. An exit with status 0 is Quit, so
+/// launchd starts BareDeck again only after any other exit.
 pub fn agent_plist(program: &Path, config: &Path, log: &Path) -> String {
     let string = |path: &Path| format!("<string>{}</string>", xml_escape(&path.to_string_lossy()));
     format!(
@@ -116,14 +126,17 @@ pub fn agent_plist(program: &Path, config: &Path, log: &Path) -> String {
   <key>ProgramArguments</key>
   <array>
     {program}
-    <string>run</string>
+    <string>--hidden</string>
     <string>--config</string>
     {config}
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>ThrottleInterval</key>
   <integer>30</integer>
   <key>ProcessType</key>
@@ -148,10 +161,6 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn path_str(path: &Path) -> Result<&str> {
-    path.to_str().context("path is not valid UTF-8")
-}
-
 fn user_id() -> Result<String> {
     let output = Command::new("/usr/bin/id")
         .arg("-u")
@@ -164,9 +173,8 @@ fn user_id() -> Result<String> {
         .to_owned())
 }
 
-/// Boots the agent out and waits until launchd no longer lists it: a
-/// bootstrap issued while the old job is still exiting fails with
-/// "Bootstrap failed: 5: Input/output error".
+/// Boots the agent out and waits until launchd no longer lists it, so its
+/// deck has let go of the Stream Deck.
 fn stop(domain: &str) -> Result<()> {
     let target = format!("{domain}/{LABEL}");
     if !loaded(&target) {
@@ -180,7 +188,7 @@ fn stop(domain: &str) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    bail!("BareDeck is still running after launchctl bootout {target}; try again")
+    bail!("BareDeck 0.3 is still running after launchctl bootout {target}; try again")
 }
 
 fn loaded(target: &str) -> bool {
@@ -206,6 +214,7 @@ fn launchctl(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::{Plan, plan};
 
     #[test]
     fn another_agent_that_starts_baredeck_blocks_install_but_ours_does_not() {
@@ -214,6 +223,9 @@ mod tests {
 
         let ours = format!("PID\tStatus\tLabel\n412\t0\t{LABEL}\n-\t0\tcom.apple.progressd\n");
         assert_eq!(other_label(&ours), None);
+        // BareDeck.app itself, opened from Finder, as this Mac listed it.
+        let app = "PID\tStatus\tLabel\n46400\t0\tapplication.io.github.divmode.baredeck.1891264596.1909794292\n";
+        assert_eq!(other_label(app), None);
         assert_eq!(other_label("PID\tStatus\tLabel\n"), None);
     }
 
@@ -230,5 +242,59 @@ mod tests {
         ));
         assert!(!runs_config(&plist, Path::new("/Users/me/R&D <decks>")));
         Ok(())
+    }
+
+    /// The agent `baredeck service install` wrote in 0.3.
+    const AGENT_0_3: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>io.github.divmode.baredeck</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/bin/baredeck</string>
+    <string>run</string>
+    <string>--config</string>
+    <string>/Users/me/deck.toml</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Users/me/Library/Logs/baredeck.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/me/Library/Logs/baredeck.log</string>
+</dict>
+</plist>
+"#;
+
+    #[test]
+    fn the_0_3_agent_is_rewritten_to_start_the_app_and_stopped_first() {
+        let deck = Path::new("/Users/me/deck.toml");
+        let plist = agent_plist(
+            Path::new("/opt/bin/baredeck"),
+            deck,
+            Path::new("/Users/me/Library/Logs/baredeck.log"),
+        );
+        assert!(runs_headless(AGENT_0_3));
+        assert!(!runs_headless(&plist));
+        assert_eq!(plan(Some(AGENT_0_3), &plist, deck, true), Plan::Write);
+        assert_eq!(plan(Some(AGENT_0_3), &plist, deck, false), Plan::Remove);
+        assert_eq!(plan(Some(&plist), &plist, deck, true), Plan::Keep);
+        assert_eq!(
+            plan(
+                Some(AGENT_0_3),
+                &plist,
+                Path::new("/Users/me/other.toml"),
+                true
+            ),
+            Plan::Other
+        );
     }
 }

@@ -73,6 +73,9 @@ Windows.
    - Linux: GPUI ends its event loop when the last window closes and maps
      every window it opens, so there is no window to hide behind. Starting
      hidden opens no window; once opened, closing the window minimizes it.
+     Showing it again opens a fresh window and then removes the minimized
+     one, because Wayland compositors refuse to raise a window for an app
+     that asks without an activation token.
    Unsaved edits live in the app, not the window, so reopening shows them.
    The window has a Quit button, so the app works fully without the icon.
 6. **One copy per user.** At start the app takes an exclusive lock on a file
@@ -98,8 +101,10 @@ Windows.
    `baredeck service` goes: nothing needs it once the app applies the field.
 8. **Restart only on a crash.** Quit exits 0, and a login item must not undo
    it. launchd: `KeepAlive = { SuccessfulExit = false; }`. systemd:
-   `Restart=on-failure`. Windows: the `--keep-alive` supervisor starts the
-   app again only after a non-zero exit. Each keeps its 30-second delay.
+   `Restart=on-failure`, in a user unit wanted by `graphical-session.target`,
+   since BareDeck needs the desktop. Windows: the `--keep-alive` supervisor
+   starts the app again only after a non-zero exit. Each keeps its 30-second
+   delay.
 9. **`baredeck run` stays** as the headless deck for machines with no
    desktop. It has no window, icon or login item; such a machine runs it under
    its own service manager.

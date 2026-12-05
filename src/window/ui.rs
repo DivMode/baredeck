@@ -1,32 +1,36 @@
-//! The BareDeck window: the deck as the hardware shows it, a panel that explains
-//! and edits the selected key, and Save.
+//! BareDeck's state and its window: the deck as the hardware shows it, a
+//! panel that explains and edits the selected key, Save, and the switches.
+//! The state lives in the app, not the window, so closing the window keeps
+//! unsaved edits (ADR 0004 decision 5).
 
 use std::{
     cell::Cell,
-    env, io,
+    io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 use crate::{
-    config::{Config, KEYS, Key},
+    config::{Config, ConfigFile, KEYS, Key},
+    deck::{self, Command},
     render::Renderer,
-    service::{self, Applied},
-    state::{Face, View},
+    service::{self, LoginItem},
+    state::Face,
     t3,
 };
 use anyhow::{Context as _, Result};
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, FontWeight, Hsla, Image, ImageFormat,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
-    RenderImage, SharedString, Styled, Subscription, Task, Window, canvas, div, img, prelude::*,
-    px, relative, rgb, rgba,
+    RenderImage, SharedString, Styled, Subscription, Task, Window, WindowHandle, canvas, div, img,
+    prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{
-    deck::{DeckFile, Edits, SaveError, same_key, writable},
-    keys, setup,
+    deck::{DeckFile, Edits, SaveError, Switch, same_key, writable},
+    keys, setup, tray,
 };
 
 /// Each key image pixel becomes a 3×3 block: 216 pixels, shown at 108 points,
@@ -45,18 +49,70 @@ const ACCENT: u32 = 0x82b2ff;
 const AMBER: u32 = 0xffc260;
 const RED: u32 = 0xff8189;
 
+/// How long Quit waits for the deck to turn the Stream Deck off.
+const QUIT_LIMIT: Duration = Duration::from_secs(3);
+
+const CHANGED_ON_DISK: &str = "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.";
+
+#[cfg(target_os = "macos")]
+const SHOW_ICON: &str = "Show the icon in the menu bar";
+#[cfg(not(target_os = "macos"))]
+const SHOW_ICON: &str = "Show the icon in the tray";
+
 pub struct AppView {
     path: PathBuf,
+    /// This program, as the login item starts it.
+    program: PathBuf,
     screen: Screen,
     renderer: Renderer,
     images: [Option<(Face, Arc<RenderImage>)>; KEYS],
-    view: Option<View>,
-    /// The live T3 Code connection; dropping it ends the subscription.
-    live: Option<(t3::Connection, Task<()>)>,
-    /// One line on the T3 Code connection, in plain words.
-    status: String,
+    /// The window while it is open.
+    pub window: Option<WindowHandle<AppView>>,
+    /// The deck, on its own thread, once a deck file has loaded.
+    deck: Option<deck::Running>,
+    /// What the deck reports, followed by `_following`.
+    state: deck::State,
+    _following: Option<Task<()>>,
+    /// Why there is no deck, when it stopped or could not start.
+    deck_error: Option<String>,
+    /// Why this deck's token can't reach T3 Code, when it can't.
+    token_problem: Option<String>,
+    /// Read again every 500 ms for edits made elsewhere.
+    file: ConfigFile,
+    /// The switches of the deck file last loaded.
+    settings: Option<Settings>,
+    login: Login,
+    tray: Option<tray::Tray>,
+    /// Why the icon could not be shown. It is tried again when its switch is
+    /// flipped.
+    tray_error: Option<String>,
     slider: Rc<Cell<Bounds<Pixels>>>,
-    _activation: Subscription,
+    _activation: Option<Subscription>,
+}
+
+#[derive(Clone, Copy)]
+struct Settings {
+    start_at_login: bool,
+    show_menu_bar_icon: bool,
+}
+
+impl Settings {
+    fn of(config: &Config) -> Self {
+        Self {
+            start_at_login: config.start_at_login,
+            show_menu_bar_icon: config.show_menu_bar_icon,
+        }
+    }
+}
+
+/// The login item, made to match `start_at_login` in the background.
+#[derive(Default)]
+struct Login {
+    item: Option<LoginItem>,
+    busy: bool,
+    /// Asked for again while busy: the file changed meanwhile.
+    again: bool,
+    error: Option<String>,
 }
 
 enum Screen {
@@ -79,36 +135,75 @@ struct DeckScreen {
     notice: Option<(String, u32)>,
     /// deck.toml changed outside this window; Save is refused until it is reloaded.
     conflict: bool,
-    saving: bool,
 }
 
 impl AppView {
-    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: PathBuf, program: PathBuf, cx: &mut Context<Self>) -> Self {
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
         let renderer = Renderer::new().expect("load the embedded key font");
-        let activation = cx.observe_window_activation(window, |app, window, cx| {
-            if window.is_window_active() {
-                app.reload_if_changed(window, cx);
-            }
-        });
         let mut app = Self {
+            file: ConfigFile::watch(path.clone()),
             path,
+            program,
             screen: Screen::Broken(String::new()),
             renderer,
             images: Default::default(),
-            view: None,
-            live: None,
-            status: String::new(),
+            window: None,
+            deck: None,
+            state: deck::State::default(),
+            _following: None,
+            deck_error: None,
+            token_problem: None,
+            settings: None,
+            login: Login::default(),
+            tray: None,
+            tray_error: None,
             slider: Rc::new(Cell::new(Bounds::default())),
-            _activation: activation,
+            _activation: None,
         };
-        app.open(Some(window), cx);
+        app.open(None, cx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(deck::RELOAD_INTERVAL).await;
+                if this.update(cx, |app, cx| app.tick(cx)).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         app
+    }
+
+    /// The window opened on this state.
+    pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window = window.window_handle().downcast::<Self>();
+        self._activation = Some(cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                app.reload_if_changed(Some(window), cx);
+            }
+        }));
+        self.refresh_images(Some(window), cx);
+    }
+
+    /// The window closed; the deck, the icon and unsaved edits stay.
+    pub fn detach(&mut self, cx: &mut Context<Self>) {
+        self.window = None;
+        self._activation = None;
+        self.refresh_images(None, cx);
+    }
+
+    /// Quit: turns the Stream Deck off and takes the icon away.
+    pub fn quit(&mut self) {
+        if let Some(running) = self.deck.take() {
+            running.stop(QUIT_LIMIT);
+        }
+        self.tray = None;
     }
 
     /// Reads deck.toml and shows it, or first-run setup when there is none.
     fn open(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.token_problem = None;
         self.screen = if config_is_missing(&self.path) {
             Screen::Setup(SetupScreen {
                 start_at_login: true,
@@ -117,87 +212,207 @@ impl AppView {
             })
         } else {
             match DeckFile::load(&self.path) {
-                Ok(file) => Screen::Deck(Box::new(DeckScreen {
-                    edits: file.saved,
-                    writable: writable(&self.path),
-                    file,
-                    selected: None,
-                    notice: None,
-                    conflict: false,
-                    saving: false,
-                })),
+                Ok(file) => {
+                    self.settings = Some(Settings::of(&file.config));
+                    self.token_problem = token_problem(&file.config);
+                    Screen::Deck(Box::new(DeckScreen {
+                        edits: file.saved,
+                        writable: writable(&self.path),
+                        file,
+                        selected: None,
+                        notice: None,
+                        conflict: false,
+                    }))
+                }
                 Err(error) => Screen::Broken(format!("{error:#}")),
             }
         };
-        self.connect(cx);
+        self.use_edits(cx);
+        self.show_icon();
+        if matches!(self.screen, Screen::Deck(_)) {
+            self.apply_login(cx);
+        }
         self.refresh_images(window, cx);
         cx.notify();
     }
 
-    /// Subscribes to T3 Code with the daemon's own code, on its own thread.
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        self.live = None;
-        self.view = None;
-        if !matches!(self.screen, Screen::Deck(_)) {
-            self.status.clear();
+    /// Shows the deck file and its unsaved edits on the Stream Deck, starting
+    /// the deck the first time. A deck file that can't be read leaves the
+    /// deck showing the last one that could.
+    fn use_edits(&mut self, cx: &mut Context<Self>) {
+        let Screen::Deck(screen) = &self.screen else {
+            self.show_status();
+            return;
+        };
+        let config = Config {
+            keys: screen.edits.keys,
+            brightness: screen.edits.brightness,
+            ..screen.file.config.clone()
+        };
+        if let Some(running) = &self.deck
+            && running.commands.send(Command::Use(config.clone())).is_ok()
+        {
             return;
         }
-        let config = match Config::load(&self.path) {
-            Ok(config) => config,
-            Err(error) => {
-                self.status = format!("The deck config has a problem: {error:#}");
-                return;
+        match deck::Running::start(config) {
+            Ok(running) => {
+                self.follow(&running, cx);
+                self.deck = Some(running);
+                self.deck_error = None;
             }
-        };
-        if let Err(error) = t3::read_token_file(&config.token_file) {
-            let missing = error
-                .root_cause()
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
-            self.status = if missing {
-                format!(
-                    "Not signed in to T3 Code: there is no token at {}.",
-                    config.token_file.display()
-                )
-            } else {
-                format!("The T3 Code token can't be used: {error:#}.")
-            };
-            return;
+            Err(error) => self.deck_error = Some(format!("{error:#}")),
         }
-        self.status = offline_status();
-        // A viewer sees every key type live, so an unsaved edit previews
-        // correctly, and leaves refreshing weekly limits to the deck.
-        let connection = match t3::watch(config, t3::Role::Viewer) {
-            Ok(connection) => connection,
-            Err(error) => {
-                self.status = format!("Could not start the T3 Code connection: {error:#}");
-                return;
-            }
-        };
-        let mut views = connection.views.clone();
-        let task = cx.spawn(async move |this, cx| {
-            while views.changed().await.is_ok() {
-                let view = views.borrow_and_update().clone();
-                let shown = this.update(cx, |app, cx| {
-                    let status = if view.is_some() {
-                        "Connected to T3 Code. The keys show what the deck shows now.".into()
-                    } else {
-                        offline_status()
-                    };
-                    let new_status = status != app.status;
-                    app.status = status;
-                    app.view = view;
-                    // Redraw only when a face or the status line changed.
-                    if app.refresh_images(None, cx) || new_status {
-                        cx.notify();
-                    }
-                });
-                if shown.is_err() {
-                    break;
+        self.show_status();
+    }
+
+    /// Follows the deck's state until its thread ends.
+    fn follow(&mut self, running: &deck::Running, cx: &mut Context<Self>) {
+        let mut state = running.state.clone();
+        self._following = Some(cx.spawn(async move |this, cx| {
+            while state.changed().await.is_ok() {
+                let now = state.borrow_and_update().clone();
+                if this.update(cx, |app, cx| app.show(now, cx)).is_err() {
+                    return;
                 }
             }
-        });
-        self.live = Some((connection, task));
+            // Ended without Quit; the log says why.
+            let _ = this.update(cx, |app, cx| {
+                app.deck = None;
+                app.state = deck::State::default();
+                app.deck_error = Some("the deck stopped; BareDeck's log says why".into());
+                app.refresh_images(None, cx);
+                app.show_status();
+                cx.notify();
+            });
+        }));
+    }
+
+    fn show(&mut self, state: deck::State, cx: &mut Context<Self>) {
+        let before = self.status();
+        self.state = state;
+        // Redraw only when a face or the status line changed.
+        if self.refresh_images(None, cx) || self.status() != before {
+            cx.notify();
+        }
+        self.show_status();
+    }
+
+    /// The icon's menu says what the deck is doing.
+    fn show_status(&self) {
+        if let Some(tray) = &self.tray {
+            tray.set_status(self.short_status());
+        }
+    }
+
+    fn short_status(&self) -> &'static str {
+        match &self.screen {
+            Screen::Setup(_) if self.deck.is_none() => "Not set up yet",
+            Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem",
+            _ if self.deck.is_none() => "Deck stopped",
+            _ if !self.state.device => "Stream Deck unplugged",
+            _ if self.state.view.is_none() => "T3 Code offline",
+            _ => "Deck connected",
+        }
+    }
+
+    /// One line on the deck and T3 Code, in plain words, and whether all is
+    /// well.
+    fn status(&self) -> (String, bool) {
+        if let Some(error) = &self.deck_error {
+            return (format!("The deck is not running: {error}."), false);
+        }
+        let connected = self.state.view.is_some();
+        let t3 = match &self.token_problem {
+            Some(problem) => problem.clone(),
+            None if connected => {
+                "Connected to T3 Code. The keys show what the deck shows now.".into()
+            }
+            None => "T3 Code is not connected. Open T3 Code; BareDeck connects by itself.".into(),
+        };
+        if self.state.device {
+            (t3, connected)
+        } else {
+            (
+                format!(
+                    "{t3} No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds."
+                ),
+                false,
+            )
+        }
+    }
+
+    /// Every 500 ms: deck.toml changed elsewhere takes effect.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let Some(changed) = self.file.poll() else {
+            return;
+        };
+        // A reload applies the file's switches itself.
+        if self.reload_if_changed(None, cx) {
+            return;
+        }
+        // Kept unsaved edits, or BareDeck's own write: the switches still
+        // follow the file.
+        if let Ok(config) = changed {
+            self.settings = Some(Settings::of(&config));
+            self.show_icon();
+            self.apply_login(cx);
+        }
+    }
+
+    /// Shows or hides the icon as the deck file says; shown until a deck file
+    /// says otherwise, so a new BareDeck can be found.
+    fn show_icon(&mut self) {
+        if !self
+            .settings
+            .is_none_or(|settings| settings.show_menu_bar_icon)
+        {
+            self.tray = None;
+        } else if self.tray.is_none() && self.tray_error.is_none() {
+            match tray::Tray::new(self.short_status()) {
+                Ok(tray) => self.tray = Some(tray),
+                Err(error) => {
+                    eprintln!("Could not show the BareDeck icon: {error:#}");
+                    self.tray_error = Some(format!("{error:#}"));
+                }
+            }
+        }
+    }
+
+    /// Makes the login item match the deck file's `start_at_login`, in the
+    /// background.
+    fn apply_login(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = self.settings else {
+            return;
+        };
+        if self.login.busy {
+            self.login.again = true;
+            return;
+        }
+        self.login.busy = true;
+        self.login.again = false;
+        let wanted = settings.start_at_login;
+        let program = self.program.clone();
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { service::apply(&program, &path, wanted) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.login.busy = false;
+                match result {
+                    Ok(item) => {
+                        app.login.item = Some(item);
+                        app.login.error = None;
+                    }
+                    Err(error) => app.login.error = Some(format!("{error:#}")),
+                }
+                if app.login.again {
+                    app.apply_login(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn keys(&self) -> Option<[Key; KEYS]> {
@@ -207,10 +422,10 @@ impl AppView {
         }
     }
 
-    /// Draws each key with the daemon's renderer, but only keys whose face
-    /// changed. True when any did.
+    /// Draws each key with the deck's renderer while the window is open, but
+    /// only keys whose face changed. True when any did.
     fn refresh_images(&mut self, mut window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
-        let Some(keys) = self.keys() else {
+        let Some(keys) = self.window.and(self.keys()) else {
             let mut changed = false;
             for (_, old) in self.images.iter_mut().filter_map(Option::take) {
                 cx.drop_image(old, window.as_deref_mut());
@@ -220,7 +435,7 @@ impl AppView {
         };
         let mut changed = false;
         for (index, key) in keys.into_iter().enumerate() {
-            let face = Face::for_key(index, key, self.view.as_ref());
+            let face = Face::for_key(index, key, self.state.view.as_ref());
             if self.images[index]
                 .as_ref()
                 .is_some_and(|(shown, _)| *shown == face)
@@ -253,6 +468,7 @@ impl AppView {
         }
     }
 
+    /// An edit, shown on the Stream Deck at once and written by Save.
     fn edit(
         &mut self,
         window: &mut Window,
@@ -264,7 +480,43 @@ impl AppView {
         };
         change(&mut deck.edits);
         deck.notice = None;
+        self.use_edits(cx);
         self.refresh_images(Some(window), cx);
+        cx.notify();
+    }
+
+    /// A switch, written to deck.toml and applied as soon as it is flipped.
+    fn flip(&mut self, switch: Switch, cx: &mut Context<Self>) {
+        let other = matches!(self.login.item, Some(LoginItem::Other(_)));
+        let Screen::Deck(deck) = &mut self.screen else {
+            return;
+        };
+        if !deck.writable || (other && matches!(switch, Switch::StartAtLogin)) {
+            return;
+        }
+        let on = !match switch {
+            Switch::StartAtLogin => deck.file.config.start_at_login,
+            Switch::ShowMenuBarIcon => deck.file.config.show_menu_bar_icon,
+        };
+        match deck.file.set(switch, on) {
+            Ok(()) => {
+                self.settings = Some(Settings::of(&deck.file.config));
+                match switch {
+                    Switch::StartAtLogin => self.apply_login(cx),
+                    Switch::ShowMenuBarIcon => {
+                        self.tray_error = None;
+                        self.show_icon();
+                    }
+                }
+            }
+            Err(SaveError::ChangedOnDisk) => {
+                deck.conflict = true;
+                deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
+            }
+            Err(SaveError::Failed(error)) => {
+                deck.notice = Some((format!("Could not change deck.toml: {error:#}"), RED));
+            }
+        }
         cx.notify();
     }
 
@@ -291,87 +543,65 @@ impl AppView {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(deck) = self.deck().filter(|deck| deck.writable && !deck.saving) else {
+        let Some(deck) = self.deck().filter(|deck| deck.writable) else {
             return;
         };
-        // Save still retries a login item that failed when there are no edits.
-        let changed = !deck.edits.same(&deck.file.saved);
-        if changed {
-            match deck.file.save(&deck.edits) {
-                Err(SaveError::ChangedOnDisk) => {
-                    deck.conflict = true;
-                    deck.notice = Some((
-                        "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.".into(),
-                        AMBER,
-                    ));
-                    cx.notify();
-                    return;
-                }
-                Err(SaveError::Failed(error)) => {
-                    deck.notice = Some((format!("Could not save: {error:#}"), RED));
-                    cx.notify();
-                    return;
-                }
-                Ok(()) => {
-                    deck.edits = deck.file.saved;
-                    deck.conflict = false;
-                }
+        if deck.edits.same(&deck.file.saved) {
+            return;
+        }
+        match deck.file.save(&deck.edits) {
+            Err(SaveError::ChangedOnDisk) => {
+                deck.conflict = true;
+                deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
+            }
+            Err(SaveError::Failed(error)) => {
+                deck.notice = Some((format!("Could not save: {error:#}"), RED));
+            }
+            Ok(()) => {
+                deck.edits = deck.file.saved;
+                deck.conflict = false;
+                deck.notice = Some(("Saved.".into(), MUTED));
             }
         }
-        deck.saving = true;
-        deck.notice = Some(("Saved.".into(), MUTED));
-        let path = self.path.clone();
-        cx.spawn(async move |this, cx| {
-            let applied = cx
-                .background_spawn(async move { apply_login_item(&path, changed) })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if let Some(deck) = app.deck() {
-                    deck.saving = false;
-                    deck.notice = Some(match applied {
-                        Ok(message) => (message.into(), MUTED),
-                        Err(error) => (format!("Saved, but {error:#}"), RED),
-                    });
-                }
-                cx.notify();
-            });
-        })
-        .detach();
         self.refresh_images(Some(window), cx);
         cx.notify();
     }
 
-    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reload(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let selected = self.deck().and_then(|deck| deck.selected);
-        self.open(Some(window), cx);
+        self.open(window, cx);
         if let Some(deck) = self.deck() {
             deck.selected = selected;
         }
     }
 
-    /// Back in the window: show edits made to the file elsewhere, unless that
-    /// would discard unsaved changes here.
-    fn reload_if_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows edits made to the file elsewhere, unless that would discard
+    /// unsaved changes here.
+    /// True when it reloaded the file.
+    fn reload_if_changed(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) -> bool {
         let path = self.path.clone();
-        match &mut self.screen {
+        let reload = match &mut self.screen {
             Screen::Deck(deck) => {
                 let edited = !deck.edits.same(&deck.file.saved);
                 if !edited && !deck.file.unchanged_on_disk().unwrap_or(false) {
-                    self.reload(window, cx);
-                } else if deck.writable != writable(&path) {
-                    // A link retargeted to a file with the same contents,
-                    // such as Home Manager moving the deck out of the store.
-                    deck.writable = !deck.writable;
-                    cx.notify();
+                    true
+                } else {
+                    if deck.writable != writable(&path) {
+                        // A link retargeted to a file with the same contents,
+                        // such as Home Manager moving the deck out of the store.
+                        deck.writable = !deck.writable;
+                        cx.notify();
+                    }
+                    false
                 }
             }
-            Screen::Broken(_) => self.reload(window, cx),
-            Screen::Setup(setup) => {
-                if !setup.busy && !config_is_missing(&self.path) {
-                    self.reload(window, cx);
-                }
-            }
+            Screen::Broken(_) => true,
+            Screen::Setup(setup) => !setup.busy && !config_is_missing(&path),
+        };
+        if reload {
+            self.reload(window, cx);
         }
+        reload
     }
 
     fn connect_t3(&mut self, cx: &mut Context<Self>) {
@@ -391,10 +621,14 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 match result {
-                    Ok(notice) => {
+                    Ok(()) => {
                         app.open(None, cx);
                         if let Some(deck) = app.deck() {
-                            deck.notice = Some(notice);
+                            deck.notice = Some((
+                                "Connected. This is your deck; click a key to see what it does."
+                                    .into(),
+                                MUTED,
+                            ));
                         }
                     }
                     Err(error) => {
@@ -412,56 +646,34 @@ impl AppView {
     }
 }
 
-fn offline_status() -> String {
-    "T3 Code is not connected. Open T3 Code; BareDeck connects by itself.".into()
-}
-
 fn config_is_missing(path: &Path) -> bool {
     matches!(path.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
-/// Makes the login item match `start_at_login` after a Save.
-fn apply_login_item(path: &Path, changed: bool) -> Result<&'static str> {
-    Ok(
-        match service::apply(
-            || env::current_exe().context("find the BareDeck program"),
-            path,
-        )? {
-            Applied::Installed(_) => {
-                "Saved. BareDeck now starts at login and is running this deck."
-            }
-            Applied::OtherDeck => {
-                "Saved. Something else starts BareDeck at login (another deck file or login item). If it runs this file, the deck shows the change."
-            }
-            Applied::Uninstalled => "Saved. BareDeck is stopped and no longer starts at login.",
-            Applied::Unchanged { running: true } if changed => {
-                "Saved. The running deck reloads this file automatically."
-            }
-            Applied::Unchanged { running: true } => "Saved. BareDeck starts at login.",
-            Applied::Unchanged { running: false } => "Saved.",
-        },
-    )
+/// Why T3 Code won't accept this deck's token, in plain words.
+fn token_problem(config: &Config) -> Option<String> {
+    let error = t3::read_token_file(&config.token_file).err()?;
+    let missing = error
+        .root_cause()
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
+    Some(if missing {
+        format!(
+            "Not signed in to T3 Code: there is no token at {}.",
+            config.token_file.display()
+        )
+    } else {
+        format!("The T3 Code token can't be used: {error:#}.")
+    })
 }
 
-/// Signs in and writes the deck. Once deck.toml exists the deck opens, even
-/// when starting at login failed; the notice says why.
-fn first_run(path: &Path, start: bool) -> Result<(String, u32)> {
+/// Signs in and writes the deck. The app applies its start_at_login once it
+/// loads it.
+fn first_run(path: &Path, start: bool) -> Result<()> {
     let directory = path.parent().context("the config path has no directory")?;
     setup::issue_token(&setup::t3_command()?, &directory.join(setup::TOKEN_FILE))?;
     setup::write_default_config(path, start)?;
-    if !start {
-        return Ok((
-            "Connected. This is your deck; click a key to see what it does.".into(),
-            MUTED,
-        ));
-    }
-    Ok(match apply_login_item(path, true) {
-        Ok(message) => (message.replace("Saved. ", "Connected. "), MUTED),
-        Err(error) => (
-            format!("Connected, but BareDeck could not be set to start at login: {error:#}"),
-            RED,
-        ),
-    })
+    Ok(())
 }
 
 // Drawing.
@@ -532,7 +744,7 @@ fn button(id: &'static str, name: &str, primary: bool) -> gpui::Stateful<gpui::D
         .child(name.to_owned())
 }
 
-fn switch(id: &'static str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
+fn switch(id: &'static str, name: &str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
     let track: Hsla = if on {
         rgb(ACCENT).into()
     } else {
@@ -556,7 +768,7 @@ fn switch(id: &'static str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div
                 .when(on, |this| this.justify_end())
                 .child(div().size(px(16.)).rounded(px(8.)).bg(rgb(TEXT))),
         )
-        .child(text(14., TEXT).child("Start when I log in"))
+        .child(text(14., TEXT).child(name.to_owned()))
 }
 
 impl Render for AppView {
@@ -578,7 +790,7 @@ impl Render for AppView {
                     .child(text(14., MUTED).child(format!("{}", self.path.display())))
                     .child(text(14., RED).child(error.clone()))
                     .child(text(14., MUTED).child(
-                        "Fix the file and come back to this window; BareDeck reads it again.",
+                        "Fix the file; BareDeck reads it again by itself. Until then the deck shows the last version that worked.",
                     ))
                     .into_any_element(),
             };
@@ -593,6 +805,7 @@ impl Render for AppView {
                 div()
                     .h(px(44.))
                     .flex_none()
+                    .relative()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -602,6 +815,25 @@ impl Render for AppView {
                         text(13., MUTED)
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("BareDeck"),
+                    )
+                    .child(
+                        // Quit turns the deck off; closing the window doesn't.
+                        div()
+                            .id("quit")
+                            .absolute()
+                            .right(px(14.))
+                            .top(px(10.))
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(EDGE))
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(rgb(TEXT)).border_color(rgb(MUTED)))
+                            .child("Quit BareDeck")
+                            .on_click(|_: &ClickEvent, _, cx| cx.quit()),
                     ),
             )
             .child(div().flex_1().flex().flex_col().min_h(px(0.)).child(body))
@@ -632,7 +864,7 @@ impl AppView {
                     ))
                     .child(text(12., MUTED).child(format!("The deck will be saved as {}", self.path.display())))
                     .child(
-                        switch("setup-login", setup.start_at_login, !setup.busy).on_click(cx.listener(
+                        switch("setup-login", "Start when I log in", setup.start_at_login, !setup.busy).on_click(cx.listener(
                             |app, _: &ClickEvent, _, cx| {
                                 if let Screen::Setup(setup) = &mut app.screen
                                     && !setup.busy
@@ -789,10 +1021,48 @@ impl AppView {
             );
 
         let unsaved = !deck.edits.same(&deck.file.saved);
+        // Another login item starts BareDeck, so this one stays off.
+        let other = match &self.login.item {
+            Some(LoginItem::Other(other)) => Some(other.clone()),
+            _ => None,
+        };
+        let login_enabled = deck.writable && other.is_none();
+        let switches =
+            div()
+                .flex()
+                .items_center()
+                .gap(px(28.))
+                .child(
+                    switch(
+                        "login",
+                        "Start when I log in",
+                        deck.file.config.start_at_login && other.is_none(),
+                        login_enabled,
+                    )
+                    .when(login_enabled, |this| {
+                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                            app.flip(Switch::StartAtLogin, cx)
+                        }))
+                    }),
+                )
+                .child(
+                    switch(
+                        "icon",
+                        SHOW_ICON,
+                        deck.file.config.show_menu_bar_icon,
+                        deck.writable,
+                    )
+                    .when(deck.writable, |this| {
+                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                            app.flip(Switch::ShowMenuBarIcon, cx)
+                        }))
+                    }),
+                );
         let controls = div()
             .flex()
+            .flex_col()
             .items_center()
-            .gap(px(28.))
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
@@ -802,46 +1072,41 @@ impl AppView {
                     .child(slider)
                     .child(text(14., MUTED).w(px(40.)).child(format!("{brightness}%"))),
             )
-            .child(
-                switch("login", deck.edits.start_at_login, deck.writable).when(
-                    deck.writable,
-                    |this| {
-                        this.on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
-                            app.edit(window, cx, |edits| {
-                                edits.start_at_login = !edits.start_at_login
-                            })
-                        }))
-                    },
-                ),
-            );
+            .child(switches);
 
-        let actions = div()
-            .w(px(5. * KEY + 4. * GAP + 52.))
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .when(deck.writable, |this| {
-                this.child(
-                    button(
-                        "save",
-                        if deck.saving { "Saving…" } else { "Save" },
-                        unsaved,
-                    )
-                    .on_click(cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx))),
-                )
-            })
-            .when(deck.conflict, |this| {
-                this.child(button("reload", "Reload from file", false).on_click(
-                    cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
-                ))
-            })
-            .child(div().flex_1().min_w(px(0.)).child(match &deck.notice {
-                Some((message, color)) => text(13., *color).child(message.clone()),
-                None if unsaved => {
-                    text(13., MUTED).child("Unsaved changes. Save writes them to deck.toml.")
-                }
-                None => text(13., MUTED).child(format!("{}", self.path.display())),
-            }));
+        let message = match (&deck.notice, &self.login.error, &other, &self.tray_error) {
+            (Some((message, color)), ..) => text(13., *color).child(message.clone()),
+            _ if unsaved => {
+                text(13., MUTED).child("Unsaved changes. Save writes them to deck.toml.")
+            }
+            (_, Some(error), ..) => {
+                text(13., RED).child(format!("Could not change the login item: {error}"))
+            }
+            (_, _, Some(other), _) => text(13., MUTED).child(format!(
+                "Another login item starts BareDeck ({other}), so this one stays off."
+            )),
+            (.., Some(error)) => {
+                text(13., AMBER).child(format!("The icon could not be shown: {error}"))
+            }
+            _ => text(13., MUTED).child(format!("{}", self.path.display())),
+        };
+        let actions =
+            div()
+                .w(px(5. * KEY + 4. * GAP + 52.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .when(deck.writable, |this| {
+                    this.child(button("save", "Save", unsaved).on_click(
+                        cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx)),
+                    ))
+                })
+                .when(deck.conflict, |this| {
+                    this.child(button("reload", "Reload from file", false).on_click(
+                        cx.listener(|app, _: &ClickEvent, window, cx| app.reload(Some(window), cx)),
+                    ))
+                })
+                .child(div().flex_1().min_w(px(0.)).child(message));
 
         let main = div()
             .flex_1()
@@ -857,6 +1122,7 @@ impl AppView {
             .child(controls)
             .child(actions);
 
+        let (status, well) = self.status();
         div()
             .flex_1()
             .flex()
@@ -880,13 +1146,12 @@ impl AppView {
                     .gap(px(8.))
                     .border_t_1()
                     .border_color(rgb(0x171a21))
-                    .child(
-                        div()
-                            .size(px(8.))
-                            .rounded(px(4.))
-                            .bg(rgb(if self.view.is_some() { 0x7ee4ca } else { AMBER })),
-                    )
-                    .child(text(12., MUTED).child(self.status.clone())),
+                    .child(div().size(px(8.)).rounded(px(4.)).bg(rgb(if well {
+                        0x7ee4ca
+                    } else {
+                        AMBER
+                    })))
+                    .child(text(12., MUTED).child(status)),
             )
     }
 

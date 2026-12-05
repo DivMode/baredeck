@@ -1,20 +1,17 @@
-//! `baredeck service install|uninstall|apply`: start baredeck at login, the
-//! way `brew services` does, and start it again 30 seconds after it exits, for
-//! example while the Stream Deck is unplugged.
+//! Start BareDeck at login (ADR 0004 decision 7). The app makes its login item
+//! match `start_at_login` whenever it loads deck.toml and whenever the
+//! window's switch is flipped. The login item starts
+//! `baredeck --hidden --config <deck>`: the deck and the icon, no window. It
+//! starts BareDeck again 30 seconds after a crash, never after Quit
+//! (decision 8).
 //!
 //! Each system has its own login item, behind the same plain functions:
 //! a launchd agent on macOS, a systemd user unit on Linux, and a `Run` registry
 //! value on Windows.
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-use clap::Subcommand;
-
-use crate::config::Config;
+use anyhow::{Context, Result};
 
 #[cfg(target_os = "macos")]
 mod launchd;
@@ -32,137 +29,103 @@ use systemd as platform;
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
-pub use windows::{leave_own_console, supervise};
+pub use windows::{Handle, leave_own_console, supervise, wide};
 
-#[derive(Subcommand)]
-pub enum Service {
-    /// Start BareDeck now and at every login, with this config.
-    Install {
-        #[arg(long)]
-        config: PathBuf,
-    },
-    /// Stop BareDeck and remove it from login.
-    Uninstall,
-    /// Install or uninstall so the login item matches the config's start_at_login.
-    Apply {
-        #[arg(long)]
-        config: PathBuf,
-    },
+/// The login item, as `apply` left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginItem {
+    /// BareDeck does not start at login.
+    Off,
+    /// BareDeck starts this deck file at login.
+    On,
+    /// Something else starts BareDeck at login: BareDeck's login item for
+    /// another deck file, or a login item BareDeck did not write (a
+    /// Nix-managed agent, say). It is left as it is.
+    Other(String),
 }
 
-pub fn handle(service: Service) -> Result<()> {
-    match service {
-        Service::Install { config } => {
-            let program = env::current_exe().context("find the BareDeck executable")?;
-            print_installed(&install(&program, &config)?);
-            Ok(())
-        }
-        Service::Uninstall => {
-            if uninstall()? {
-                println!("BareDeck is stopped and no longer starts at login.");
-            } else {
-                println!("BareDeck was not installed as a service.");
-            }
-            Ok(())
-        }
-        Service::Apply { config } => {
-            let program = || env::current_exe().context("find the BareDeck executable");
-            match apply(program, &config)? {
-                Applied::Installed(agent) => print_installed(&agent),
-                Applied::OtherDeck => {
-                    println!(
-                        "Something else starts BareDeck at login (another deck file or login item); left it as it is."
-                    );
-                }
-                Applied::Uninstalled => {
-                    println!("BareDeck is stopped and no longer starts at login.");
-                }
-                Applied::Unchanged { running: true } => {
-                    println!("BareDeck already starts at login.");
-                }
-                Applied::Unchanged { running: false } => {
-                    println!("BareDeck does not start at login (start_at_login is off).");
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn print_installed(agent: &Agent) {
-    println!("BareDeck runs now and at every login.");
-    println!("  login item: {}", agent.definition);
-    println!("  log:        {}", agent.log);
-    println!("If you move the BareDeck binary or the config, run install again.");
-}
-
-/// Where `install` put the login item, and where its output goes.
-pub struct Agent {
-    /// The launchd plist, the systemd unit, or the registry value.
-    pub definition: String,
-    /// A log file, or the command that shows the log.
-    pub log: String,
-}
-
-/// What `apply` did to make the login item match `start_at_login`.
-pub enum Applied {
-    Installed(Agent),
-    Uninstalled,
-    /// The deck that starts at login is another file or another login item
-    /// (a Nix-managed agent, say), so this one leaves it alone.
-    OtherDeck,
-    /// It already matched; `running` says whether the login item is installed.
-    Unchanged {
-        running: bool,
-    },
-}
-
-/// Starts `program run --config <config>` now and at every login, replacing a
-/// running copy so it picks up the new config or binary.
-pub fn install(program: &Path, config: &Path) -> Result<Agent> {
+/// Installs, rewrites or removes BareDeck's login item so it matches
+/// `wanted`, the deck file's `start_at_login`, for `program`. A login item
+/// BareDeck wrote for this deck file in another form, such as 0.3's
+/// `baredeck run`, is rewritten; 0.3's deck is stopped first, since it would
+/// fight the app over the Stream Deck.
+pub fn apply(program: &Path, config: &Path, wanted: bool) -> Result<LoginItem> {
     // Absolute, not canonical: a relative token_file resolves beside
     // the config path as given, which may be a symlink.
     let config = std::path::absolute(config)
         .with_context(|| format!("find the config at {}", config.display()))?;
-    // A config that does not load would only show up as restarts.
-    Config::load(&config)?;
-    // Two daemons would fight over the deck.
-    if let Some(other) = platform::other_agent()? {
-        bail!(
-            "Another login item already starts BareDeck: {other}. Turn that one off first; two copies would fight over the deck."
+    let installed = platform::installed_definition()?;
+    if installed.is_none()
+        && let Some(other) = platform::other_agent()?
+    {
+        return Ok(LoginItem::Other(other));
+    }
+    let desired = platform::definition(program, &config)?;
+    let headless = installed.as_deref().is_some_and(platform::runs_headless);
+    let item = match plan(installed.as_deref(), &desired, &config, wanted) {
+        Plan::Other => LoginItem::Other("its login item for another deck file".into()),
+        Plan::Remove => {
+            platform::uninstall(headless)?;
+            LoginItem::Off
+        }
+        Plan::Write => {
+            platform::install(&desired, headless)?;
+            LoginItem::On
+        }
+        Plan::Keep if wanted => LoginItem::On,
+        Plan::Keep => LoginItem::Off,
+    };
+    Ok(item)
+}
+
+/// Replaces BareDeck 0.3's login item for this deck file before the app
+/// takes its lock: it starts `baredeck run`, which since an upgrade is this
+/// binary and holds that lock. `baredeck service install` wrote that item
+/// without `start_at_login`, so the item is the user's choice: `record` writes
+/// `start_at_login = true` to the deck file first, or the app would remove the
+/// item the next time it loads the file. Any other login item is left for the
+/// app, which applies `start_at_login` whenever it loads the file.
+pub fn replace_headless(
+    program: &Path,
+    config: &Path,
+    record: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let absolute = std::path::absolute(config)
+        .with_context(|| format!("find the config at {}", config.display()))?;
+    let Some(installed) = platform::installed_definition()? else {
+        return Ok(());
+    };
+    if !platform::runs_headless(&installed) || !platform::runs_config(&installed, &absolute) {
+        return Ok(());
+    }
+    if let Err(error) = record() {
+        eprintln!(
+            "Could not write start_at_login = true to {}: {error:#}",
+            config.display()
         );
     }
-    platform::install(program, &config)
+    apply(program, config, true).map(drop)
 }
 
-/// Stops BareDeck and removes it from login. False when it was not installed.
-pub fn uninstall() -> Result<bool> {
-    platform::uninstall()
+/// What `apply` does about BareDeck's own login item.
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    Keep,
+    Write,
+    Remove,
+    /// It starts another deck file.
+    Other,
 }
 
-/// Installs or uninstalls the login item so it matches the config's
-/// `start_at_login`, the same whether the file was edited by hand or in the BareDeck window.
-/// A login item that runs another deck file is left alone. `program` is asked
-/// for only when installing.
-pub fn apply(program: impl FnOnce() -> Result<PathBuf>, config: &Path) -> Result<Applied> {
-    let wanted = Config::load(config)?.start_at_login;
-    let config = std::path::absolute(config)
-        .with_context(|| format!("find the config at {}", config.display()))?;
-    let agent = if let Some(definition) = platform::installed_definition()? {
-        Some(platform::runs_config(&definition, &config))
-    } else if wanted && platform::other_agent()?.is_some() {
-        // Another login item, such as a Nix-managed agent, owns the deck.
-        Some(false)
-    } else {
-        None
-    };
-    Ok(match (wanted, agent) {
-        (_, Some(false)) => Applied::OtherDeck,
-        (true, None) => Applied::Installed(install(&program()?, &config)?),
-        (false, Some(true)) => {
-            uninstall()?;
-            Applied::Uninstalled
-        }
-        (running, _) => Applied::Unchanged { running },
-    })
+/// `installed` is BareDeck's login item, if there is one; `desired` is the
+/// one it would write for `config`.
+fn plan(installed: Option<&str>, desired: &str, config: &Path, wanted: bool) -> Plan {
+    match installed {
+        Some(definition) if !platform::runs_config(definition, config) => Plan::Other,
+        Some(_) if !wanted => Plan::Remove,
+        Some(definition) if definition != desired => Plan::Write,
+        Some(_) => Plan::Keep,
+        None if wanted => Plan::Write,
+        None => Plan::Keep,
+    }
 }

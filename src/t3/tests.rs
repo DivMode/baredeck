@@ -88,14 +88,7 @@ fn connect(show_limits: bool, with_controls: bool) -> Result<Harness> {
             .map_err(|_| anyhow!("upgrade fixture socket"))?;
         let mut board = Board::default();
         let controls = with_controls.then(|| ControlSession::new(&mut board, &opens));
-        subscribe(
-            &mut socket,
-            &views,
-            show_limits,
-            Role::Deck,
-            &queue,
-            controls,
-        )
+        subscribe(&mut socket, &views, show_limits, &queue, controls)
     });
     let (stream, _) = listener.accept()?;
     stream.set_nodelay(true)?;

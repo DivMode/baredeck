@@ -2,6 +2,10 @@ origin = "http://127.0.0.1:3773"
 token_file = "/path/to/t3-token"
 brightness = 60
 
+# BareDeck's icon in the menu bar (macOS) or tray (Linux, Windows). With it
+# off, open BareDeck again to show its window.
+show_menu_bar_icon = true
+
 # Five keys per row, left to right.
 keys = [
   { type = "count", state = "working" },
