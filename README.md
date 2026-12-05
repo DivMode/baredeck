@@ -219,15 +219,18 @@ BareDeck 0.3's login item (`baredeck run`, from `baredeck service install`)
 is replaced the first time this BareDeck opens that deck: its deck is stopped,
 `start_at_login = true` is written to `deck.toml`, and the login item is
 rewritten to start the app.
-A login item that starts another deck file is left alone. If that is a 0.3
-item you no longer want (BareDeck then says it is already running without a
-window), remove it by hand: on macOS
-`launchctl bootout gui/$(id -u)/io.github.divmode.baredeck` and delete its
-plist; on Linux `systemctl --user disable --now baredeck` and delete the unit;
-on Windows delete the `baredeck` Run value and sign out. So is one BareDeck
+A login item that starts another deck file is left alone. So is one BareDeck
 did not write, such as a Nix-managed agent: another BareDeck agent in
 `launchctl list` on macOS, or a `baredeck.service` that is a link (as Home
 Manager installs it) on Linux. The switch then stays off and says so.
+
+To remove a 0.3 login item for another deck file that you no longer want
+(BareDeck then says it is already running without a window): on macOS run
+`launchctl bootout gui/$(id -u)/io.github.divmode.baredeck` and delete
+`~/Library/LaunchAgents/io.github.divmode.baredeck.plist`; on Linux run
+`systemctl --user disable --now baredeck` and delete
+`~/.config/systemd/user/baredeck.service`; on Windows delete the `baredeck`
+Run value and sign out.
 
 ### Without a desktop
 
