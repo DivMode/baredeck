@@ -307,6 +307,28 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
 }
 
 #[test]
+fn a_limit_recovery_left_from_an_older_run_does_not_hide_a_working_thread() -> Result<()> {
+    // As T3 Code 0.1.14 sent it on 2026-12-06: the latest run finished and the
+    // thread waits on an awaited background command, while `limitRecovery`
+    // still names the run a usage limit stopped hours earlier.
+    let recorded: serde_json::Value = serde_json::from_slice(SNAPSHOT)?;
+    let mut thread = recorded["snapshot"]["threads"][4].clone();
+    thread["latestRunId"] = "run:65".into();
+    thread["activityRunStatus"] = Value::Null;
+    thread["pendingBackgroundTasks"] = json!([
+        {"taskId": "release", "kind": "command", "description": "Run production release", "awaited": true}
+    ]);
+    thread["limitRecovery"] = json!({
+        "runId": "run:56", "resetAt": "2026-12-03T06:00:00.000Z", "autoResume": true
+    });
+    let recording = json!({"snapshotSequence": 82, "threads": [thread]});
+    let (shell, _) = read_recording(recording.to_string().as_bytes())?;
+    let now = Stamp::from_iso("2026-12-03T13:00:00.000Z").unwrap();
+    assert_eq!(View::derive(&shell.threads, None, now).0.working, 1);
+    Ok(())
+}
+
+#[test]
 fn only_a_new_question_wakes_a_snoozed_thread_early() -> Result<()> {
     let recorded: serde_json::Value = serde_json::from_slice(SNAPSHOT)?;
     let mut thread = recorded["snapshot"]["threads"][1].clone();

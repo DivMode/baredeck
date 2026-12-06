@@ -153,11 +153,12 @@ impl View {
                 {
                     view.plan += 1;
                 } else if !run_active
-                    && (thread.limit_recovery.is_some()
-                        || (runtime == Some(Status::Failed)
-                            && thread.last_error_class.as_deref() == Some("usage_limit")))
+                    && runtime == Some(Status::Failed)
+                    && thread.last_error_class.as_deref() == Some("usage_limit")
                 {
-                    // A quota-limited thread has its own sidebar state.
+                    // A quota-limited thread has its own sidebar state. T3 Code's
+                    // sidebar decides it from the failed run alone, never from
+                    // `limitRecovery`, which outlives the run it was set for.
                 } else if runtime == Some(Status::Failed) {
                     view.failed += 1;
                 } else if runtime.is_some_and(Status::active) || held_by_background(thread) {
