@@ -85,7 +85,11 @@ There were four ways to add integrations without growing the core:
      system, whichever deck file is open. That is the folder beside the
      default deck.toml (`window::default_config`).
    - It reads them on a background thread, never on the main thread
-     (ADR 0004 decision 1). It rereads them alongside deck.toml.
+     (ADR 0004 decision 1).
+   - It reads only the manifests of plugins whose actions deck.toml names,
+     and only when deck.toml changes. The full list of installed plugins is
+     read only while the window shows it or an install runs. The 500 ms
+     reread of deck.toml never touches `plugins/`.
    - A `manifest.<os>.json` overrides fields in `manifest.json`.
    - The program is chosen the way OpenDeck chooses it. BareDeck does not run
      `.js` or `.html` code paths, and does not run Windows-only plugins under
@@ -205,23 +209,82 @@ There were four ways to add integrations without growing the core:
      T3 Code section (ADR 0005) becomes that plugin's `baredeck.json`.
    - Until then, T3 Code keys stay built in beside plugin keys.
 
-9. **Installing a plugin means putting its folder in `plugins/`**, by hand or
-   by unzipping a `.streamDeckPlugin`. A
-   `baredeck plugin install <file or GitHub release>` command and a catalogue
-   come later, in an ADR of their own.
+9. **A plugin installs from any GitHub repository.** This is how an ecosystem
+   grows without BareDeck hosting anyone's code.
+   - The user gives a repository, with
+     `baredeck plugin install github.com/<owner>/<repo>[@<tag>]` or in the
+     window's plugin list. BareDeck takes the latest release, or the named
+     tag, and downloads its `.streamDeckPlugin` or `.zip` asset, as OpenDeck
+     does.
+   - Before installing, it reads the archive's list of entries without
+     unpacking anything, and checks that the archive holds a manifest and a
+     program for this system. It shows the repository, the version and the
+     program it will run, and installs only when the user confirms.
+     Installing is running someone's code (decision 10).
+   - Once the user confirms, it unpacks into a temporary folder. An entry
+     whose path would leave that folder, or that is a symbolic link, aborts
+     the install. The chosen program is set to mode 0755, because archives
+     often drop it, as OpenDeck does (`plugins/mod.rs:325`). The folder is
+     then renamed into `plugins/`. This adds the `zip` crate.
+   - It records the repository and tag in the plugin state. An update happens
+     only when the user asks for one (`baredeck plugin update`). BareDeck
+     never checks for updates in the background: no timer and no network
+     traffic the user did not ask for.
+   - Downloads happen on a background thread. This adds TLS to `ureq`, which
+     makes the binary bigger but runs only while installing.
+   - Putting a folder in `plugins/` by hand still works. A shared list of
+     known plugins, like OpenDeck's `catalogue.json`, comes later in an ADR
+     of its own.
 
 10. **Plugins are trusted programs.** They run as the user, with the user's
     access, as they do under OpenDeck and Elgato's app. The window says so
-    where it lists plugins. This ADR adds no sandbox.
+    where it lists plugins and before every install. This ADR adds no
+    sandbox.
+
+11. **Performance is a requirement, with numbers.** BareDeck exists because
+    other hosts are heavy (ADR 0001), so plugins must not bring that back.
+    - **Budgets.** Each is measured as the README's table is (`footprint`,
+      and CPU time over 60 s) on the same Mac and the same deck:
+      - A deck with no plugin keys keeps the numbers from before this ADR.
+        The plugin host starts no thread, socket or timer until a key needs
+        one.
+      - With plugins running, the host does nothing while nothing changes.
+        The socket is event-driven, and BareDeck never polls a plugin.
+      - A first-party plugin stays under 10 MB and uses no measurable CPU
+        while idle. It wakes only for its own source: UniFi's event stream,
+        or a Grafana poll at most once every 30 s by default.
+    - **BareDeck protects the deck from any plugin.**
+      - A face identical to the one shown is dropped before it is decoded.
+      - A key is redrawn at most 10 times a second, and the whole deck at
+        most 30 key images a second. Faster updates are coalesced, so only
+        the newest face for each key is drawn. Keys still waiting are served
+        in turn, so a busy plugin cannot starve another plugin's keys.
+        Image writes go over USB on the deck's loop (`Controller::write`),
+        which also handles button presses. This cap keeps that loop free
+        however a plugin behaves.
+      - A message over 4 MB, or an image over 1 MB, is refused and logged.
+    - **The cost is visible.** While the window is open, its plugin list
+      shows each running plugin's memory and CPU, so a heavy third-party
+      plugin can be seen and removed. The figures come from the system's
+      per-process call: `proc_pid_rusage` on macOS, `/proc/<pid>` on Linux,
+      and `GetProcessMemoryInfo` with `GetProcessTimes` on Windows. They are
+      read only for process IDs BareDeck itself started. Nothing is measured
+      while the window is closed.
+    - **Every release is measured.** Before a release that changes the host
+      or a first-party plugin, the deck alone and the deck with each
+      first-party plugin are measured, and the README's table is updated. A
+      result over budget blocks the release. CI has no Stream Deck, so this
+      step is done by hand on the release machine.
 
 ## Consequences
 
 - An integration no longer changes the core. Anyone can ship one, and the
   same program runs on OpenDeck.
-- Each running plugin is one more process. Measured the way the README's
-  table is (`footprint`), a native Rust plugin should add under 10 MB. That
-  is checked against the deck alone, on the same machine, before this ADR is
-  accepted. A deck with no plugin keys costs what it costs today.
+- Each running plugin is one more process. Decision 11's budget, under
+  10 MB, is checked with a real native plugin before this ADR is accepted. A
+  deck with no plugin keys costs what it costs today.
+- Anyone can publish a plugin from their own GitHub repository, and anyone
+  can install it by its URL. BareDeck hosts no one else's code.
 - Native OpenAction plugins written for OpenDeck run without their HTML
   settings screens. Until they ship a `baredeck.json`, their settings are
   edited in deck.toml.
