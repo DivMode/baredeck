@@ -210,6 +210,8 @@ impl Drop for Commands {
 
 pub struct Connection {
     pub views: watch::Receiver<Option<View>>,
+    /// Where the connection reaches T3 Code, and why it can't when it can't.
+    pub links: watch::Receiver<Link>,
     pub commands: Commands,
     pub opens: async_mpsc::UnboundedReceiver<ThreadLink>,
 }
@@ -244,19 +246,128 @@ pub fn subscriptions(config: &Config) -> (bool, bool) {
     (show_limits, show_controls)
 }
 
+/// Where the deck's connection reaches T3 Code, for the window and the icon.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    /// The address of the last attempt to connect, once there is one.
+    pub address: Option<Address>,
+    /// Why the last attempt failed or the connection ended, until an attempt
+    /// connects; `None` before the first failure.
+    pub problem: Option<String>,
+}
+
+/// An address the deck connects to T3 Code at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    /// As `config::loopback_origin` makes it: `http://127.0.0.1:3773`.
+    pub origin: String,
+    /// Found in T3 Code's runtime file, rather than set in deck.toml.
+    pub automatic: bool,
+    /// The T3 Code version the runtime file names.
+    pub version: Option<String>,
+}
+
+/// With no `origin` in deck.toml, while T3 Code has never started or its
+/// runtime file is gone.
+pub const NOT_RUNNING: &str = "T3 Code isn't running. BareDeck connects when it starts.";
+
+/// The most of T3 Code's runtime file BareDeck reads; it is a few hundred
+/// bytes.
+const RUNTIME_FILE_LIMIT: u64 = 64 * 1024;
+
+/// What BareDeck takes from T3 Code's runtime file.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerRuntime {
+    origin: String,
+    server_version: Option<String>,
+}
+
+/// T3 Code's address as its runtime file at `path` gives it, checked as
+/// deck.toml's `origin` is. Opens the file for reading only. A missing file
+/// means T3 Code isn't running (`NOT_RUNNING`); any other problem says what
+/// is wrong with the file.
+pub fn discover(path: &Path) -> Result<Address> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => bail!(NOT_RUNNING),
+        Err(error) => {
+            return Err(error).context(format!("read T3 Code's {}", path.display()));
+        }
+    };
+    let mut bytes = Vec::new();
+    file.take(RUNTIME_FILE_LIMIT)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read T3 Code's {}", path.display()))?;
+    let runtime: ServerRuntime = serde_json::from_slice(&bytes).map_err(|_| {
+        anyhow!(
+            "T3 Code's {} has no address BareDeck can read",
+            path.display()
+        )
+    })?;
+    let origin = crate::config::loopback_origin(&runtime.origin).with_context(|| {
+        format!(
+            "T3 Code's {} names an address BareDeck won't use",
+            path.display()
+        )
+    })?;
+    Ok(Address {
+        origin,
+        automatic: true,
+        version: runtime
+            .server_version
+            .map(|version| version.trim().to_owned())
+            .filter(|version| !version.is_empty()),
+    })
+}
+
+/// Where to connect this time: deck.toml's `origin`, or the one in T3
+/// Code's runtime file, read again at each attempt so the deck follows T3
+/// Code to a new port. A set `origin` that is the runtime file's takes its
+/// version from there; a file that can't be read only leaves it unknown.
+fn address(config: &Config, runtime_file: &Result<std::path::PathBuf>) -> Result<Address> {
+    match &config.origin {
+        Some(origin) => Ok(Address {
+            origin: origin.clone(),
+            automatic: false,
+            version: runtime_file
+                .as_ref()
+                .ok()
+                .and_then(|path| discover(path).ok())
+                .filter(|found| found.origin == *origin)
+                .and_then(|found| found.version),
+        }),
+        None => match runtime_file {
+            Ok(path) => discover(path),
+            Err(error) => bail!("{error:#}"),
+        },
+    }
+}
+
 /// Connects to T3 Code for `config` on a thread of its own. `tokens` is the
 /// whole app's, so a reconnect for a changed deck does not forget which token
 /// was issued already.
 pub fn watch(config: Config, tokens: Arc<Mutex<Tokens>>) -> Result<Connection> {
     let (sender, receiver) = watch::channel(None);
+    let (link_sender, links) = watch::channel(Link::default());
     let (commands, queue) = command_channel().context("create T3 Code command channel")?;
     let (open_sender, opens) = async_mpsc::unbounded_channel();
     thread::Builder::new()
         .name("T3 Code socket".into())
-        .spawn(move || reconnect(&config, &sender, &queue, &open_sender, &tokens))
+        .spawn(move || {
+            reconnect(
+                &config,
+                &sender,
+                &link_sender,
+                &queue,
+                &open_sender,
+                &tokens,
+            )
+        })
         .context("start T3 Code socket reader")?;
     Ok(Connection {
         views: receiver,
+        links,
         commands,
         opens,
     })
@@ -265,25 +376,36 @@ pub fn watch(config: Config, tokens: Arc<Mutex<Tokens>>) -> Result<Connection> {
 fn reconnect(
     config: &Config,
     sender: &watch::Sender<Option<View>>,
+    links: &watch::Sender<Link>,
     queue: &CommandQueue,
     opens: &async_mpsc::UnboundedSender<ThreadLink>,
     tokens: &Mutex<Tokens>,
 ) {
     let (show_limits, show_controls) = subscriptions(config);
     let agent = agent();
+    let runtime_file = token::server_runtime_file();
     let mut delay = Duration::from_secs(1);
     let mut last_error = String::new();
     let mut board = Board::default();
     while !sender.is_closed() {
-        let result =
-            connect(&agent, &config.origin, &config.token_file, tokens).and_then(|mut socket| {
+        let address = address(config, &runtime_file);
+        let found = address.as_ref().ok().cloned();
+        links.send_if_modified(|link| {
+            let changed = link.address != found;
+            link.address = found;
+            changed
+        });
+        let result = address.and_then(|address| {
+            connect(&agent, &address.origin, &config.token_file, tokens).and_then(|mut socket| {
+                links.send_if_modified(|link| link.problem.take().is_some());
                 // Never replay an input across a disconnect.
                 queue.wake.pending.store(false, Ordering::SeqCst);
                 while queue.receiver.try_recv().is_ok() {}
                 socket.get_mut().wake_on(Arc::clone(&queue.wake))?;
                 let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
                 subscribe(&mut socket, sender, show_limits, queue, controls)
-            });
+            })
+        });
         if sender.send_if_modified(|previous| previous.take().is_some()) {
             delay = Duration::from_secs(1);
             last_error.clear();
@@ -291,6 +413,12 @@ fn reconnect(
         match result {
             Ok(()) => return,
             Err(error) => {
+                let problem = Some(format!("{error:#}"));
+                links.send_if_modified(|link| {
+                    let changed = link.problem != problem;
+                    link.problem = problem;
+                    changed
+                });
                 let message = error.to_string();
                 if message != last_error {
                     eprintln!("T3 Code offline. {message}");
@@ -365,7 +493,7 @@ fn request_ticket(agent: &ureq::Agent, origin: &str, token: &str) -> Result<Stri
             ureq::Error::StatusCode(status) => {
                 anyhow!("websocket-ticket POST returned HTTP {status}")
             }
-            _ => anyhow!("websocket-ticket POST failed"),
+            _ => anyhow!("T3 Code didn't answer"),
         })?;
     let body = reply
         .body_mut()

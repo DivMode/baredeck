@@ -1,7 +1,8 @@
 //! BareDeck's state and its window: the deck as the hardware shows it, a
-//! panel that explains and edits the selected key, Save, and the switches.
-//! The state lives in the app, not the window, so closing the window keeps
-//! unsaved edits (ADR 0004 decision 5).
+//! panel that explains and edits the selected key, and Save; and the
+//! Settings screen, which edits the rest of deck.toml (ADR 0005). The state
+//! lives in the app, not the window, so closing the window keeps unsaved
+//! edits (ADR 0004 decision 5).
 
 use std::{
     cell::Cell,
@@ -12,23 +13,24 @@ use std::{
 };
 
 use crate::{
-    config::{Config, ConfigFile, FileState, KEYS, Key, Reading},
+    config::{Config, ConfigFile, FileState, KEYS, Key, Reading, loopback_origin},
     deck::{self, Command},
     render::Renderer,
     service::{self, LoginItem},
     state::Face,
-    t3,
+    t3::{self, Address, NOT_RUNNING, token::NO_T3},
 };
 use anyhow::Result;
 use gpui::{
-    AnyElement, AppContext, Bounds, ClickEvent, Context, FontWeight, Hsla, Image, ImageFormat,
-    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
-    RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div, img, prelude::*,
-    px, relative, rgb, rgba,
+    AnyElement, AppContext, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, Hsla,
+    Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div,
+    img, prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{
     deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, same_key, writable},
+    input::{self, TextInput},
     keys, tray,
 };
 
@@ -40,11 +42,11 @@ const GAP: f32 = 14.;
 
 const BACKGROUND: u32 = 0x0b0d12;
 const PANEL: u32 = 0x12151c;
-const FRAME: u32 = 0x1a1d24;
-const EDGE: u32 = 0x2a2f3a;
-const TEXT: u32 = 0xeef1f6;
-const MUTED: u32 = 0x8d97a8;
-const ACCENT: u32 = 0x82b2ff;
+pub(super) const FRAME: u32 = 0x1a1d24;
+pub(super) const EDGE: u32 = 0x2a2f3a;
+pub(super) const TEXT: u32 = 0xeef1f6;
+pub(super) const MUTED: u32 = 0x8d97a8;
+pub(super) const ACCENT: u32 = 0x82b2ff;
 const AMBER: u32 = 0xffc260;
 const RED: u32 = 0xff8189;
 
@@ -62,11 +64,19 @@ const SHOW_ICON: &str = "Show the icon in the menu bar";
 #[cfg(not(target_os = "macos"))]
 const SHOW_ICON: &str = "Show the icon in the tray";
 
+/// T3 Code's usual address, which a custom address starts from when none was
+/// found.
+const USUAL_ORIGIN: &str = "http://127.0.0.1:3773";
+
 pub struct AppView {
     path: PathBuf,
     /// This program, as the login item starts it.
     program: PathBuf,
     screen: Screen,
+    /// Which of the deck's screens the window shows.
+    page: Page,
+    /// The custom address field on the Settings screen.
+    origin_field: Entity<TextInput>,
     renderer: Renderer,
     images: [Option<(Face, Arc<RenderImage>)>; KEYS],
     /// The window while it is open.
@@ -143,6 +153,13 @@ struct Login {
     error: Option<String>,
 }
 
+/// The two screens of a deck that loaded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Deck,
+    Settings,
+}
+
 enum Screen {
     /// Until the first read of deck.toml finishes.
     Reading,
@@ -165,7 +182,15 @@ impl AppView {
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
         let renderer = Renderer::new().expect("load the embedded key font");
+        let origin_field = cx.new(|cx| TextInput::new(USUAL_ORIGIN, cx));
+        cx.subscribe(&origin_field, |app, field, _: &input::Changed, cx| {
+            let typed = field.read(cx).text().to_owned();
+            app.origin_typed(typed, cx);
+        })
+        .detach();
         let mut app = Self {
+            page: Page::Deck,
+            origin_field,
             reading: None,
             waiting: false,
             pending: None,
@@ -317,7 +342,7 @@ impl AppView {
                 self.settings = Some(Settings::of(&file.config));
                 self.token_problem = token_problem;
                 Screen::Deck(Box::new(DeckScreen {
-                    edits: file.saved,
+                    edits: file.saved.clone(),
                     writable,
                     file,
                     selected,
@@ -326,6 +351,7 @@ impl AppView {
                 }))
             }
         };
+        self.show_origin(cx);
         self.use_edits(cx);
         self.show_icon();
         if matches!(self.screen, Screen::Deck(_)) {
@@ -343,9 +369,13 @@ impl AppView {
             self.show_status();
             return;
         };
+        // The address takes effect once saved: an address being typed, such
+        // as :80 on the way to :8080, would otherwise get the token.
+        let origin = screen.file.config.origin.clone();
         let config = Config {
             keys: screen.edits.keys,
             brightness: screen.edits.brightness,
+            origin,
             ..screen.file.config.clone()
         };
         if let Some(running) = &self.deck
@@ -387,10 +417,10 @@ impl AppView {
     }
 
     fn show(&mut self, state: deck::State, cx: &mut Context<Self>) {
-        let before = self.status();
+        let before = (self.status(), self.state.link.clone());
         self.state = state;
-        // Redraw only when a face or the status line changed.
-        if self.refresh_images(None, cx) || self.status() != before {
+        // Redraw only when a face, the status line or the address changed.
+        if self.refresh_images(None, cx) || (self.status(), self.state.link.clone()) != before {
             cx.notify();
         }
         self.show_status();
@@ -399,19 +429,41 @@ impl AppView {
     /// The icon's menu says what the deck is doing.
     fn show_status(&self) {
         if let Some(tray) = &self.tray {
-            tray.set_status(self.short_status());
+            tray.set_status(&self.short_status());
         }
     }
 
-    fn short_status(&self) -> &'static str {
+    fn short_status(&self) -> String {
+        let link = &self.state.link;
         match &self.screen {
-            _ if self.waiting => "Waiting to read deck.toml",
-            Screen::Reading => "Reading deck.toml",
-            Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem",
-            _ if self.deck.is_none() => "Deck stopped",
-            _ if !self.state.device => "Stream Deck unplugged",
-            _ if self.state.view.is_none() => "T3 Code offline",
-            _ => "Deck connected",
+            _ if self.waiting => "Waiting to read deck.toml".into(),
+            Screen::Reading => "Reading deck.toml".into(),
+            Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem".into(),
+            _ if self.deck.is_none() => "Deck stopped".into(),
+            _ if !self.state.device => "Stream Deck unplugged".into(),
+            _ => match (&self.state.view, &link.address) {
+                (Some(_), Some(address)) => format!(
+                    "Deck connected to {} ({})",
+                    host(address),
+                    if address.automatic {
+                        "automatic"
+                    } else {
+                        "custom"
+                    }
+                ),
+                (Some(_), None) => "Deck connected".into(),
+                _ if link.problem.as_deref() == Some(NOT_RUNNING) => "T3 Code isn't running".into(),
+                (None, Some(address)) => format!(
+                    "T3 Code offline at {} ({})",
+                    host(address),
+                    if address.automatic {
+                        "automatic"
+                    } else {
+                        "custom"
+                    }
+                ),
+                (None, None) => "T3 Code offline".into(),
+            },
         }
     }
 
@@ -424,23 +476,82 @@ impl AppView {
         if let Some(error) = &self.deck_error {
             return (format!("The deck is not running: {error}."), false);
         }
-        let connected = self.state.view.is_some();
-        let t3 = match &self.token_problem {
-            Some(problem) => problem.clone(),
-            None if connected => {
-                "Connected to T3 Code. The keys show what the deck shows now.".into()
-            }
-            None => "T3 Code is not connected. Open T3 Code; BareDeck connects by itself.".into(),
-        };
+        let (t3, connected) = self.t3_status();
         if self.state.device {
             (t3, connected)
         } else {
-            (
-                format!(
-                    "{t3} No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds."
+            (format!("{t3} {}", self.device_status()), false)
+        }
+    }
+
+    /// The deck's T3 Code connection in plain words, and whether it is
+    /// connected.
+    fn t3_status(&self) -> (String, bool) {
+        let link = &self.state.link;
+        if self.state.view.is_some() {
+            let line = match &link.address {
+                Some(address) => format!(
+                    "Connected to T3 Code {}at {} ({}).",
+                    address
+                        .version
+                        .as_ref()
+                        .map_or(String::new(), |version| format!("{version} ")),
+                    address.origin,
+                    found_how(address)
                 ),
-                false,
-            )
+                None => "Connected to T3 Code.".into(),
+            };
+            return (line, true);
+        }
+        if let Some(problem) = &self.token_problem {
+            return (problem.clone(), false);
+        }
+        let line = match (&link.problem, &link.address) {
+            (Some(problem), _) if problem == NOT_RUNNING || problem == NO_T3 => problem.clone(),
+            (Some(problem), Some(address)) => sentence(format!(
+                "Can't reach T3 Code at {} ({}): {problem}",
+                address.origin,
+                found_how(address)
+            )),
+            (Some(problem), None) => sentence(problem.clone()),
+            (None, Some(address)) => format!(
+                "Connecting to T3 Code at {} ({})…",
+                address.origin,
+                found_how(address)
+            ),
+            (None, None) => "Connecting to T3 Code…".into(),
+        };
+        (line, false)
+    }
+
+    fn device_status(&self) -> &'static str {
+        if self.state.device {
+            "A Stream Deck MK.2 is connected."
+        } else {
+            "No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds."
+        }
+    }
+
+    /// What the Settings screen says under Automatic: the address the deck
+    /// found, or why there is none. Automatic chosen but not yet saved leaves
+    /// the deck on the saved address, so it says that.
+    fn found_address(&self) -> String {
+        if let Screen::Deck(screen) = &self.screen
+            && screen.file.config.origin.is_some()
+        {
+            return "Save to find T3 Code automatically.".into();
+        }
+        let link = &self.state.link;
+        match (&link.address, &link.problem) {
+            (Some(address), _) if address.automatic => match &address.version {
+                Some(version) => format!("Found T3 Code {version} at {}.", address.origin),
+                None => format!("Found T3 Code at {}.", address.origin),
+            },
+            (_, Some(problem)) if problem == NOT_RUNNING => {
+                "Not found: T3 Code isn't running.".into()
+            }
+            (None, Some(problem)) => sentence(format!("Not found: {problem}")),
+            _ => "Looking for T3 Code…".into(),
         }
     }
 
@@ -478,7 +589,7 @@ impl AppView {
         {
             self.tray = None;
         } else if self.tray.is_none() && self.tray_error.is_none() {
-            match tray::Tray::new(self.short_status()) {
+            match tray::Tray::new(&self.short_status()) {
                 Ok(tray) => self.tray = Some(tray),
                 Err(error) => {
                     eprintln!("Could not show the BareDeck icon: {error:#}");
@@ -661,7 +772,17 @@ impl AppView {
         if deck.edits.same(&deck.file.saved) {
             return;
         }
-        match deck.file.save(&deck.edits) {
+        if let Some(Err(error)) = deck.edits.origin.as_deref().map(loopback_origin) {
+            deck.notice = Some((
+                format!("T3 Code's address can't be saved: {error:#}. Fix it in Settings."),
+                RED,
+            ));
+            cx.notify();
+            return;
+        }
+        let saved = deck.file.save(&deck.edits);
+        let applied = saved.is_ok();
+        match saved {
             Err(SaveError::ChangedOnDisk) => {
                 deck.conflict = true;
                 deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
@@ -670,13 +791,18 @@ impl AppView {
                 deck.notice = Some((format!("Could not save: {error:#}"), RED));
             }
             Ok(()) => {
-                deck.edits = deck.file.saved;
+                deck.edits = deck.file.saved.clone();
                 deck.conflict = false;
                 deck.notice = Some(("Saved.".into(), MUTED));
                 // The file is now what this window wrote, newer than any
                 // read that waited.
                 self.pending = None;
             }
+        }
+        if applied {
+            // A saved address takes effect now, not only when the deck.toml
+            // thread next reads the file.
+            self.use_edits(cx);
         }
         self.refresh_images(Some(window), cx);
         cx.notify();
@@ -688,12 +814,84 @@ impl AppView {
         let Some(deck) = self.deck() else {
             return;
         };
-        deck.edits = deck.file.saved;
+        deck.edits = deck.file.saved.clone();
         deck.notice = None;
+        self.show_origin(cx);
         self.use_edits(cx);
         self.show_pending(cx);
         self.refresh_images(Some(window), cx);
         cx.notify();
+    }
+
+    /// Puts the address in the edits in the address field.
+    fn show_origin(&mut self, cx: &mut Context<Self>) {
+        let Screen::Deck(deck) = &self.screen else {
+            return;
+        };
+        let origin = deck.edits.origin.clone().unwrap_or_default();
+        self.origin_field
+            .update(cx, |field, cx| field.set_text(origin, cx));
+    }
+
+    /// Automatic or Custom, for T3 Code's address: an edit like any other,
+    /// which Save writes and the deck then connects with. Custom starts
+    /// from what the field held, or else the address found.
+    fn choose_address(&mut self, custom: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.origin_field.read(cx).text().to_owned();
+        let found = self
+            .state
+            .link
+            .address
+            .as_ref()
+            .filter(|address| address.automatic)
+            .map(|address| address.origin.clone());
+        let Some(deck) = self.deck().filter(|deck| deck.writable) else {
+            return;
+        };
+        if deck.edits.origin.is_some() == custom {
+            return;
+        }
+        deck.edits.origin = custom.then(|| {
+            if typed.is_empty() {
+                found.unwrap_or_else(|| USUAL_ORIGIN.into())
+            } else {
+                typed
+            }
+        });
+        deck.notice = None;
+        if let Some(origin) = deck.edits.origin.clone() {
+            self.origin_field
+                .update(cx, |field, cx| field.set_text(origin, cx));
+            window.focus(&self.origin_field.focus_handle(cx));
+        }
+        self.use_edits(cx);
+        cx.notify();
+    }
+
+    /// The custom address changed in its field: an edit that Save writes, and
+    /// the deck connects to once it is saved.
+    fn origin_typed(&mut self, typed: String, cx: &mut Context<Self>) {
+        let Some(deck) = self
+            .deck()
+            .filter(|deck| deck.writable && deck.edits.origin.is_some())
+        else {
+            return;
+        };
+        if deck.edits.origin.as_deref() == Some(typed.as_str()) {
+            return;
+        }
+        deck.edits.origin = Some(typed);
+        deck.notice = None;
+        cx.notify();
+    }
+
+    /// Reconnect: the deck connects to T3 Code again now, with the token file
+    /// as it is, rather than when its next retry is due. The status line says
+    /// how that goes.
+    fn reconnect(&mut self) {
+        if let Some(running) = &self.deck {
+            let _ = running.commands.send(Command::Reconnect);
+        }
     }
 
     /// Writes the default deck, starting at login, off the main thread: a
@@ -738,6 +936,31 @@ fn token_problem(config: &Config) -> Option<String> {
     let error = t3::read_token_file(&config.token_file).err()?;
     (!t3::token::missing(&error, &config.token_file))
         .then(|| format!("The T3 Code token can't be used: {error:#}."))
+}
+
+/// Whether the deck found `address` itself or deck.toml names it.
+fn found_how(address: &Address) -> &'static str {
+    if address.automatic {
+        "found automatically"
+    } else {
+        "custom address"
+    }
+}
+
+/// `address` without its `http://`, for the icon's short menu line.
+fn host(address: &Address) -> &str {
+    address
+        .origin
+        .strip_prefix("http://")
+        .unwrap_or(&address.origin)
+}
+
+/// `text` ending as a sentence does.
+fn sentence(mut text: String) -> String {
+    if !text.ends_with(['.', '?', '!']) {
+        text.push('.');
+    }
+    text
 }
 
 // Drawing.
@@ -835,6 +1058,43 @@ fn switch(id: &'static str, name: &str, on: bool, enabled: bool) -> gpui::Statef
         .child(text(14., TEXT).child(name.to_owned()))
 }
 
+/// A small button in the title bar.
+fn title_button(id: &'static str, name: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .px(px(10.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(EDGE))
+        .text_size(px(12.))
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .hover(|style| style.text_color(rgb(TEXT)).border_color(rgb(MUTED)))
+        .child(name)
+}
+
+/// One part of the Settings screen: its name, and a panel holding `body`.
+fn section(name: &str, body: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(label(name.to_owned()))
+        .child(
+            div()
+                .p(px(18.))
+                .rounded(px(12.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(EDGE))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(body),
+        )
+}
+
 impl Render for AppView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement =
@@ -850,7 +1110,10 @@ impl Render for AppView {
                         text(14., MUTED).child("Reading deck.toml…")
                     })
                     .into_any_element(),
-                Screen::Deck(deck) => self.render_deck(deck, cx).into_any_element(),
+                Screen::Deck(deck) => match self.page {
+                    Page::Deck => self.render_deck(deck, cx).into_any_element(),
+                    Page::Settings => self.render_settings(deck, cx).into_any_element(),
+                },
                 Screen::Broken(error) => div()
                     .flex()
                     .flex_col()
@@ -869,6 +1132,21 @@ impl Render for AppView {
                     .when(self.waiting, |this| this.child(text(14., AMBER).child(self.waiting_message())))
                     .into_any_element(),
             };
+        // Settings and the way back, for a deck that loaded.
+        let page = matches!(self.screen, Screen::Deck(_)).then(|| match self.page {
+            Page::Deck => title_button("settings", "Settings").on_click(cx.listener(
+                |app, _: &ClickEvent, _, cx| {
+                    app.page = Page::Settings;
+                    cx.notify();
+                },
+            )),
+            Page::Settings => title_button("back", "Back to the deck").on_click(cx.listener(
+                |app, _: &ClickEvent, _, cx| {
+                    app.page = Page::Deck;
+                    cx.notify();
+                },
+            )),
+        });
         div()
             .size_full()
             .bg(rgb(BACKGROUND))
@@ -892,23 +1170,19 @@ impl Render for AppView {
                             .child("BareDeck"),
                     )
                     .child(
-                        // Quit turns the deck off; closing the window doesn't.
                         div()
-                            .id("quit")
                             .absolute()
                             .right(px(14.))
                             .top(px(10.))
-                            .px(px(10.))
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(EDGE))
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|style| style.text_color(rgb(TEXT)).border_color(rgb(MUTED)))
-                            .child("Quit BareDeck")
-                            .on_click(|_: &ClickEvent, _, cx| cx.quit()),
+                            .flex()
+                            .gap(px(8.))
+                            .children(page)
+                            // Quit turns the deck off; closing the window
+                            // doesn't.
+                            .child(
+                                title_button("quit", "Quit BareDeck")
+                                    .on_click(|_: &ClickEvent, _, cx| cx.quit()),
+                            ),
                     ),
             )
             .child(div().flex_1().flex().flex_col().min_h(px(0.)).child(body))
@@ -916,8 +1190,9 @@ impl Render for AppView {
 }
 
 impl AppView {
-    fn render_deck(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
-        let banner = (!deck.writable).then(|| {
+    /// Says that the deck file can't be changed from here, when it can't.
+    fn banner(&self, deck: &DeckScreen, then: &str) -> Option<gpui::Div> {
+        (!deck.writable).then(|| {
             div()
                 .mx(px(24.))
                 .mt(px(16.))
@@ -930,13 +1205,70 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(text(14., AMBER).font_weight(FontWeight::SEMIBOLD).child("This deck is managed elsewhere"))
+                .child(
+                    text(14., AMBER)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("This deck is managed elsewhere"),
+                )
                 .child(text(13., TEXT).child(format!(
-                    "{} can't be changed from BareDeck, so editing is off. Click any key to see what it does.",
+                    "{} can't be changed from BareDeck, so editing is off.{then}",
                     self.path.display()
                 )))
-        });
+        })
+    }
 
+    /// Save, Reload from file, and what there is to say about them.
+    fn render_actions(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
+        let unsaved = !deck.edits.same(&deck.file.saved);
+        let message = match &deck.notice {
+            Some((message, color)) => text(13., *color).child(message.clone()),
+            None if unsaved => {
+                text(13., MUTED).child("Unsaved changes. Save writes them to deck.toml.")
+            }
+            None => text(13., MUTED).child(format!("{}", self.path.display())),
+        };
+        div()
+            .w(px(5. * KEY + 4. * GAP + 52.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .when(deck.writable, |this| {
+                this.child(
+                    button("save", "Save", unsaved).on_click(
+                        cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx)),
+                    ),
+                )
+            })
+            .when(deck.conflict, |this| {
+                this.child(button("reload", "Reload from file", false).on_click(
+                    cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
+                ))
+            })
+            .child(div().flex_1().min_w(px(0.)).child(message))
+    }
+
+    /// The status line at the bottom of the window.
+    fn render_status(&self) -> impl IntoElement {
+        let (status, well) = self.status();
+        div()
+            .h(px(34.))
+            .flex_none()
+            .px(px(20.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(rgb(0x171a21))
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded(px(4.))
+                    .bg(rgb(if well { 0x7ee4ca } else { AMBER })),
+            )
+            .child(text(12., MUTED).child(status))
+    }
+
+    fn render_deck(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let mut rows = div().flex().flex_col().gap(px(GAP));
         for row in 0..3 {
             let mut line = div().flex().gap(px(GAP));
@@ -984,6 +1316,184 @@ impl AppView {
             .shadow_lg()
             .child(rows);
 
+        let main = div()
+            .flex_1()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(22.))
+            .p(px(24.))
+            .child(frame)
+            .child(self.render_actions(deck, cx));
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .children(self.banner(deck, " Click any key to see what it does."))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .min_h(px(0.))
+                    .child(main)
+                    .child(self.render_panel(deck, cx)),
+            )
+            .child(self.render_status())
+    }
+
+    /// The Settings screen: T3 Code, startup and the Stream Deck. Each
+    /// control edits deck.toml (ADR 0005).
+    fn render_settings(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = deck.writable;
+
+        // T3 Code.
+        let (t3, connected) = self.t3_status();
+        let custom = deck.edits.origin.is_some();
+        let mut choices = div().flex().gap(px(6.));
+        for (position, (name, choice)) in [("Automatic", false), ("Custom", true)]
+            .into_iter()
+            .enumerate()
+        {
+            let chosen = custom == choice;
+            let mut pill = pill(("address", position), name, chosen, enabled);
+            if enabled && !chosen {
+                pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                    app.choose_address(choice, window, cx)
+                }));
+            }
+            choices = choices.child(pill);
+        }
+        let address: AnyElement = match &deck.edits.origin {
+            None => text(13., MUTED)
+                .child(self.found_address())
+                .into_any_element(),
+            Some(origin) if enabled => {
+                let hint = match loopback_origin(origin) {
+                    Ok(_) => text(13., MUTED).child(
+                        "A plain http:// address on this computer, such as http://127.0.0.1:3773.",
+                    ),
+                    Err(error) => {
+                        text(13., RED).child(format!("This address can't be used: {error:#}."))
+                    }
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .w(px(380.))
+                    .child(self.origin_field.clone())
+                    .child(hint)
+                    .into_any_element()
+            }
+            Some(origin) => text(14., TEXT).child(origin.clone()).into_any_element(),
+        };
+        let can_reconnect = self.deck.is_some();
+        let t3_section = section(
+            "T3 Code",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(8.))
+                                .rounded(px(4.))
+                                .bg(rgb(if connected { 0x7ee4ca } else { AMBER })),
+                        )
+                        .child(text(14., TEXT).child(t3)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(label("Address"))
+                        .child(choices)
+                        .child(address),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            button("reconnect", "Reconnect", false)
+                                .when(!can_reconnect, |this| this.opacity(0.5))
+                                .when(can_reconnect, |this| {
+                                    this.on_click(
+                                        cx.listener(|app, _: &ClickEvent, _, _| app.reconnect()),
+                                    )
+                                }),
+                        )
+                        .child(text(13., MUTED).child("Connects to T3 Code again now.")),
+                ),
+        );
+
+        // Startup. Another login item starts BareDeck, so this one stays off
+        // and the switch, showing the file's start_at_login, can't be flipped.
+        let other = match &self.login.item {
+            Some(LoginItem::Other(other)) => Some(other.clone()),
+            _ => None,
+        };
+        let login_enabled = enabled && other.is_none();
+        let startup_note = match (&self.login.error, &other, &self.tray_error) {
+            (Some(error), ..) => {
+                Some(text(13., RED).child(format!("Could not change the login item: {error}")))
+            }
+            (_, Some(other), _) => Some(text(13., MUTED).child(format!(
+                "Another login item starts BareDeck ({other}), so this one stays off."
+            ))),
+            (.., Some(error)) => {
+                Some(text(13., AMBER).child(format!("The icon could not be shown: {error}")))
+            }
+            _ => None,
+        };
+        let startup = section(
+            "Startup",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(
+                    switch(
+                        "login",
+                        "Start when I log in",
+                        deck.file.config.start_at_login,
+                        login_enabled,
+                    )
+                    .when(login_enabled, |this| {
+                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                            app.flip(Switch::StartAtLogin, cx)
+                        }))
+                    }),
+                )
+                .child(
+                    switch(
+                        "icon",
+                        SHOW_ICON,
+                        deck.file.config.show_menu_bar_icon,
+                        enabled,
+                    )
+                    .when(enabled, |this| {
+                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                            app.flip(Switch::ShowMenuBarIcon, cx)
+                        }))
+                    }),
+                )
+                .children(startup_note),
+        );
+
+        // The Stream Deck.
         let brightness = deck.edits.brightness;
         let slider_bounds = self.slider.clone();
         let fraction = f32::from(brightness) / 100.;
@@ -992,7 +1502,7 @@ impl AppView {
             .relative()
             .w(px(260.))
             .h(px(20.))
-            .when(deck.writable, |this| {
+            .when(enabled, |this| {
                 this.cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1030,7 +1540,7 @@ impl AppView {
                     .h(px(4.))
                     .w(relative(fraction))
                     .rounded(px(2.))
-                    .bg(rgb(if deck.writable { ACCENT } else { MUTED })),
+                    .bg(rgb(if enabled { ACCENT } else { MUTED })),
             )
             .child(
                 div()
@@ -1042,141 +1552,56 @@ impl AppView {
                     .rounded(px(8.))
                     .bg(rgb(TEXT)),
             );
-
-        let unsaved = !deck.edits.same(&deck.file.saved);
-        // Another login item starts BareDeck, so this one stays off and the
-        // switch, showing the file's start_at_login, can't be flipped.
-        let other = match &self.login.item {
-            Some(LoginItem::Other(other)) => Some(other.clone()),
-            _ => None,
-        };
-        let login_enabled = deck.writable && other.is_none();
-        let switches =
+        let stream_deck = section(
+            "Stream Deck",
             div()
                 .flex()
-                .items_center()
-                .gap(px(28.))
+                .flex_col()
+                .gap(px(14.))
+                .child(text(14., TEXT).child(match &self.deck_error {
+                    Some(error) => format!("The deck is not running: {error}."),
+                    None => self.device_status().into(),
+                }))
                 .child(
-                    switch(
-                        "login",
-                        "Start when I log in",
-                        deck.file.config.start_at_login,
-                        login_enabled,
-                    )
-                    .when(login_enabled, |this| {
-                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                            app.flip(Switch::StartAtLogin, cx)
-                        }))
-                    }),
-                )
-                .child(
-                    switch(
-                        "icon",
-                        SHOW_ICON,
-                        deck.file.config.show_menu_bar_icon,
-                        deck.writable,
-                    )
-                    .when(deck.writable, |this| {
-                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                            app.flip(Switch::ShowMenuBarIcon, cx)
-                        }))
-                    }),
-                );
-        let controls = div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(text(14., TEXT).child("Brightness"))
-                    .child(slider)
-                    .child(text(14., MUTED).w(px(40.)).child(format!("{brightness}%"))),
-            )
-            .child(switches);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(text(14., TEXT).child("Brightness"))
+                        .child(slider)
+                        .child(text(14., MUTED).w(px(40.)).child(format!("{brightness}%"))),
+                ),
+        );
 
-        let message = match (&deck.notice, &self.login.error, &other, &self.tray_error) {
-            (Some((message, color)), ..) => text(13., *color).child(message.clone()),
-            _ if unsaved => {
-                text(13., MUTED).child("Unsaved changes. Save writes them to deck.toml.")
-            }
-            (_, Some(error), ..) => {
-                text(13., RED).child(format!("Could not change the login item: {error}"))
-            }
-            (_, _, Some(other), _) => text(13., MUTED).child(format!(
-                "Another login item starts BareDeck ({other}), so this one stays off."
-            )),
-            (.., Some(error)) => {
-                text(13., AMBER).child(format!("The icon could not be shown: {error}"))
-            }
-            _ => text(13., MUTED).child(format!("{}", self.path.display())),
-        };
-        let actions =
-            div()
-                .w(px(5. * KEY + 4. * GAP + 52.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .when(deck.writable, |this| {
-                    this.child(button("save", "Save", unsaved).on_click(
-                        cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx)),
-                    ))
-                })
-                .when(deck.conflict, |this| {
-                    this.child(button("reload", "Reload from file", false).on_click(
-                        cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
-                    ))
-                })
-                .child(div().flex_1().min_w(px(0.)).child(message));
-
-        let main = div()
-            .flex_1()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(22.))
-            .p(px(24.))
-            .child(frame)
-            .child(controls)
-            .child(actions);
-
-        let (status, well) = self.status();
         div()
             .flex_1()
             .flex()
             .flex_col()
-            .children(banner)
+            .min_h(px(0.))
+            .children(self.banner(deck, ""))
             .child(
                 div()
+                    .id("settings")
                     .flex_1()
-                    .flex()
                     .min_h(px(0.))
-                    .child(main)
-                    .child(self.render_panel(deck, cx)),
-            )
-            .child(
-                div()
-                    .h(px(34.))
-                    .flex_none()
-                    .px(px(20.))
+                    .overflow_y_scroll()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap(px(8.))
-                    .border_t_1()
-                    .border_color(rgb(0x171a21))
-                    .child(div().size(px(8.)).rounded(px(4.)).bg(rgb(if well {
-                        0x7ee4ca
-                    } else {
-                        AMBER
-                    })))
-                    .child(text(12., MUTED).child(status)),
+                    .p(px(24.))
+                    .child(
+                        div()
+                            .w(px(5. * KEY + 4. * GAP + 52.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(22.))
+                            .child(t3_section)
+                            .child(startup)
+                            .child(stream_deck)
+                            .child(self.render_actions(deck, cx)),
+                    ),
             )
+            .child(self.render_status())
     }
 
     fn render_panel(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {

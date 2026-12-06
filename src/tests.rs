@@ -627,7 +627,12 @@ fn scratch_file(name: &str) -> Result<PathBuf> {
 fn config_load_rejects_a_malformed_explicit_port() -> Result<()> {
     let path = scratch_file("origin.toml")?;
     let example = include_str!("../examples/t3-deck.toml");
-    fs::write(&path, example.replace(":3773", ":37730x"))?;
+    let malformed = example.replace(
+        "# origin = \"http://127.0.0.1:3773\"",
+        "origin = \"http://127.0.0.1:37730x\"",
+    );
+    assert_ne!(malformed, example, "the example names an origin");
+    fs::write(&path, malformed)?;
     let result = Config::load(&path);
     fs::remove_file(&path)?;
     assert!(result.is_err(), "invalid port was silently accepted");

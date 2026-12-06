@@ -8,20 +8,24 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::config::{Config, KEYS, Key};
+use crate::config::{Config, KEYS, Key, loopback_origin};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use toml_edit::{DocumentMut, Item, Value};
+use toml_edit::{Decor, DocumentMut, Item, Value};
 
 /// The fields of deck.toml that the window edits and Save writes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Edits {
     pub keys: [Key; KEYS],
     pub brightness: u8,
+    /// `origin` as written or typed, which may not be valid yet; `None`
+    /// finds T3 Code automatically.
+    pub origin: Option<String>,
 }
 
 impl Edits {
     pub fn same(&self, other: &Self) -> bool {
         self.brightness == other.brightness
+            && self.origin == other.origin
             && self
                 .keys
                 .iter()
@@ -87,11 +91,16 @@ impl DeckFile {
         Ok(Self {
             path: path.to_owned(),
             text,
-            document,
             saved: Edits {
                 keys: config.keys,
                 brightness: config.brightness,
+                // As written: `config.origin` is the address it names.
+                origin: document
+                    .get("origin")
+                    .and_then(Item::as_str)
+                    .map(str::to_owned),
             },
+            document,
             config,
         })
     }
@@ -118,6 +127,9 @@ impl DeckFile {
             if !same_key(key, &self.saved.keys[index]) {
                 set_key(&mut document, index, key)?;
             }
+        }
+        if edits.origin != self.saved.origin {
+            set_origin(&mut document, edits.origin.as_deref())?;
         }
         self.write(&document)
     }
@@ -154,6 +166,67 @@ fn replace_value(item: &mut Item, mut value: Value) -> Result<()> {
     *value.decor_mut() = old.decor().clone();
     *old = value;
     Ok(())
+}
+
+/// Writes `origin`, checked as loading checks it, or removes the line, so
+/// BareDeck finds T3 Code automatically. A new line goes first in the file,
+/// before the token file, where the example describes it.
+fn set_origin(document: &mut DocumentMut, origin: Option<&str>) -> Result<()> {
+    let Some(origin) = origin else {
+        remove_keeping_comments(document, "origin");
+        return Ok(());
+    };
+    loopback_origin(origin)?;
+    match document.get_mut("origin") {
+        Some(item) => replace_value(item, origin.into())?,
+        None => {
+            document["origin"] = toml_edit::value(origin);
+            document.sort_values_by(|a, _, b, _| (b.get() == "origin").cmp(&(a.get() == "origin")));
+        }
+    }
+    Ok(())
+}
+
+/// Removes a top-level value. The comment lines above it, which toml_edit
+/// keeps with the key and would drop with it, move to whatever follows.
+fn remove_keeping_comments(document: &mut DocumentMut, name: &str) {
+    let comments = document
+        .key(name)
+        .and_then(|key| key.leaf_decor().prefix())
+        .and_then(|prefix| prefix.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let next = document
+        .iter()
+        .skip_while(|(key, _)| *key != name)
+        .nth(1)
+        .map(|(key, _)| key.to_owned());
+    document.remove(name);
+    let Some(next) = next.filter(|_| !comments.is_empty()) else {
+        return;
+    };
+    let prepend = |decor: &mut Decor| {
+        let own = decor
+            .prefix()
+            .and_then(|prefix| prefix.as_str())
+            .unwrap_or_default();
+        decor.set_prefix(format!("{comments}{own}"));
+    };
+    if matches!(document.get(&next), Some(Item::Value(_))) {
+        if let Some(mut key) = document.key_mut(&next) {
+            prepend(key.leaf_decor_mut());
+        }
+        return;
+    }
+    match document.get_mut(&next) {
+        Some(Item::Table(table)) => prepend(table.decor_mut()),
+        Some(Item::ArrayOfTables(tables)) => {
+            if let Some(table) = tables.get_mut(0) {
+                prepend(table.decor_mut());
+            }
+        }
+        _ => {}
+    }
 }
 
 fn set_key(document: &mut DocumentMut, index: usize, key: &Key) -> Result<()> {
@@ -306,7 +379,7 @@ mod tests {
         let before = Config::load(&path)?;
 
         let mut deck = DeckFile::load(&path)?;
-        let mut edits = deck.saved;
+        let mut edits = deck.saved.clone();
         edits.keys[0] = Key::WeeklyLimit {
             provider: Provider::ClaudeAgent,
         };
@@ -350,7 +423,7 @@ mod tests {
         let path = directory.join("deck.toml");
         fs::write(&path, EXAMPLE)?;
         let mut deck = DeckFile::load(&path)?;
-        let mut edits = deck.saved;
+        let mut edits = deck.saved.clone();
         edits.brightness = 20;
 
         // In the example: replaced where it is, comment and all.
@@ -409,7 +482,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
 
         let mut deck = DeckFile::load(&path)?;
-        let mut edits = deck.saved;
+        let mut edits = deck.saved.clone();
         edits.keys[1] = Key::WeeklyLimit {
             provider: Provider::Codex,
         };
@@ -436,7 +509,7 @@ mod tests {
         let by_hand = EXAMPLE.replace("brightness = 60", "brightness = 80");
         fs::write(&path, &by_hand)?;
 
-        let mut edits = deck.saved;
+        let mut edits = deck.saved.clone();
         edits.brightness = 20;
         assert!(matches!(deck.save(&edits), Err(SaveError::ChangedOnDisk)));
         assert_eq!(fs::read_to_string(&path)?, by_hand);
@@ -460,7 +533,7 @@ mod tests {
         symlink("current.toml", &link)?;
 
         let mut deck = DeckFile::load(&link)?;
-        let mut edits = deck.saved;
+        let mut edits = deck.saved.clone();
         edits.brightness = 35;
         // A save must be able to write beside the target when the directory
         // holding the links cannot be written.
@@ -519,11 +592,67 @@ mod tests {
         let config = Config::load(&path)?;
         assert_eq!(config.token_file, directory.join(TOKEN_FILE));
         assert!(config.start_at_login);
+        // A new deck finds T3 Code automatically.
+        assert_eq!(config.origin, None);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&directory)?.permissions().mode() & 0o777,
             0o700
         );
+        Ok(())
+    }
+
+    #[test]
+    fn save_writes_a_custom_origin_and_removes_it_for_automatic() -> Result<()> {
+        let directory = scratch("origin")?;
+        let path = directory.join("deck.toml");
+        fs::write(&path, EXAMPLE)?;
+        let mut deck = DeckFile::load(&path)?;
+        assert_eq!(deck.saved.origin, None);
+
+        let mut edits = deck.saved.clone();
+        edits.origin = Some("http://localhost:4000".into());
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+        let text = fs::read_to_string(&path)?;
+        assert!(text.starts_with("origin = \"http://localhost:4000\"\n"));
+        assert_eq!(
+            Config::load(&path)?.origin.as_deref(),
+            Some("http://127.0.0.1:4000")
+        );
+        assert_eq!(deck.saved.origin.as_deref(), Some("http://localhost:4000"));
+
+        // An address loading would refuse is never written.
+        let mut invalid = deck.saved.clone();
+        invalid.origin = Some("http://example.com:4000".into());
+        assert!(deck.save(&invalid).is_err());
+        assert_eq!(fs::read_to_string(&path)?, text);
+
+        let mut automatic = deck.saved.clone();
+        automatic.origin = None;
+        deck.save(&automatic)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        assert_eq!(fs::read_to_string(&path)?, EXAMPLE);
+        assert_eq!(Config::load(&path)?.origin, None);
+        Ok(())
+    }
+
+    /// A deck from before 0.6 has `origin` set, often under the file's own
+    /// comments; choosing Automatic removes the line but keeps them.
+    #[test]
+    fn automatic_keeps_the_comments_above_origin() -> Result<()> {
+        let directory = scratch("origin-comments")?;
+        let path = directory.join("deck.toml");
+        let header = "# My deck, for the studio Mac.\n# T3 Code runs on its usual port.\n";
+        fs::write(
+            &path,
+            format!("{header}origin = \"http://127.0.0.1:3773\"\n{EXAMPLE}"),
+        )?;
+        let mut deck = DeckFile::load(&path)?;
+        let mut automatic = deck.saved.clone();
+        automatic.origin = None;
+        deck.save(&automatic)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        assert_eq!(fs::read_to_string(&path)?, format!("{header}{EXAMPLE}"));
         Ok(())
     }
 }

@@ -781,3 +781,94 @@ fn other_token_failures_never_issue_or_touch_the_file() -> Result<()> {
     assert_eq!(issued(&directory), 0);
     Ok(())
 }
+
+/// A scratch directory for one runtime-file test.
+fn runtime_scratch(name: &str) -> Result<std::path::PathBuf> {
+    let directory =
+        std::env::temp_dir().join(format!("baredeck-runtime-{name}-{}", std::process::id()));
+    if directory.exists() {
+        std::fs::remove_dir_all(&directory)?;
+    }
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
+}
+
+#[test]
+fn the_address_is_found_in_t3_codes_runtime_file_and_only_a_loopback_one() -> Result<()> {
+    let directory = runtime_scratch("discover")?;
+    let path = directory.join("server-runtime.json");
+
+    // As T3 Code 0.1.13 writes it.
+    let written = r#"{"version":1,"pid":5503,"host":"127.0.0.1","port":3773,"origin":"http://127.0.0.1:3773","startedAt":"2026-12-05T10:00:00.000Z","serverVersion":"0.1.13"}"#;
+    std::fs::write(&path, written)?;
+    assert_eq!(
+        discover(&path)?,
+        Address {
+            origin: "http://127.0.0.1:3773".into(),
+            automatic: true,
+            version: Some("0.1.13".into()),
+        }
+    );
+    assert_eq!(std::fs::read_to_string(&path)?, written);
+
+    // No file: T3 Code has not started.
+    let missing = discover(&directory.join("absent.json")).unwrap_err();
+    assert_eq!(missing.to_string(), NOT_RUNNING);
+
+    // A file that isn't what T3 Code writes says so, and isn't "not running".
+    for malformed in ["", "{", r#"{"port":3773}"#, r#"{"origin":3773}"#] {
+        std::fs::write(&path, malformed)?;
+        let error = format!("{:#}", discover(&path).unwrap_err());
+        assert!(error.contains("server-runtime.json"), "{error}");
+        assert_ne!(error, NOT_RUNNING);
+    }
+
+    // An address off this computer is never used.
+    for origin in [
+        "http://192.168.1.20:3773",
+        "https://127.0.0.1:3773",
+        "http://example.com:3773",
+    ] {
+        std::fs::write(&path, format!(r#"{{"origin":"{origin}"}}"#))?;
+        let error = format!("{:#}", discover(&path).unwrap_err());
+        assert!(error.contains("won't use"), "{origin}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_custom_address_takes_the_version_only_from_a_runtime_file_that_matches() -> Result<()> {
+    let directory = runtime_scratch("custom-version")?;
+    let runtime = directory.join("server-runtime.json");
+    std::fs::write(
+        &runtime,
+        r#"{"origin":"http://127.0.0.1:3773","serverVersion":"0.1.13"}"#,
+    )?;
+    let keys = "{ type = \"empty\" },".repeat(crate::config::KEYS);
+    let custom = |origin: &str| {
+        Config::parse(
+            Path::new("/decks/deck.toml"),
+            format!(
+                "origin = \"{origin}\"\ntoken_file = \"token\"\nbrightness = 60\nkeys = [{keys}]\n"
+            )
+            .as_bytes(),
+        )
+    };
+
+    let same = address(&custom("http://localhost:3773")?, &Ok(runtime.clone()))?;
+    assert_eq!(same.version.as_deref(), Some("0.1.13"));
+    assert!(!same.automatic);
+
+    let other = address(&custom("http://127.0.0.1:4000")?, &Ok(runtime.clone()))?;
+    assert_eq!(other.version, None);
+    assert_eq!(other.origin, "http://127.0.0.1:4000");
+
+    // No runtime file: the custom address is still used, version unknown.
+    let missing = address(
+        &custom("http://127.0.0.1:3773")?,
+        &Ok(directory.join("absent.json")),
+    )?;
+    assert_eq!(missing.origin, "http://127.0.0.1:3773");
+    assert_eq!(missing.version, None);
+    Ok(())
+}
