@@ -1,13 +1,14 @@
-//! The icon in the macOS menu bar or the Linux and Windows tray, with a
-//! menu: what the deck is doing, Show BareDeck, and Quit BareDeck. It is
-//! created on the main thread; menu choices arrive on tray-icon's handler and
-//! go to the app through its request channel (ADR 0004 decision 4).
+//! The icon in the macOS menu bar or the Linux and Windows tray. A left click
+//! shows the window; a right click opens its menu: what the deck is doing,
+//! Show BareDeck, and Quit BareDeck. It is created on the main thread; clicks
+//! and menu choices arrive on tray-icon's handlers and go to the app through
+//! its request channel (ADR 0004 decision 4).
 
 use anyhow::{Context as _, Result};
 use tiny_skia::{BlendMode, Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
 };
 
@@ -34,6 +35,9 @@ impl Tray {
         .context("build the icon's menu")?;
         let builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            // Left clicks show the window (forward_events); the menu is on
+            // the right button, as Linux tray hosts already do.
+            .with_menu_on_left_click(false)
             .with_tooltip("BareDeck");
         // A template image: macOS colours it to suit the menu bar.
         #[cfg(target_os = "macos")]
@@ -53,26 +57,22 @@ impl Tray {
     }
 }
 
-/// Sends Show and Quit from the icon's menu to the app. On macOS and Windows
-/// a click on the icon opens the menu, so clicks are dropped rather than
-/// queued. On Linux a StatusNotifierItem host opens the menu on a right
-/// click and sends a left click to the app, which shows the window.
+/// Sends a left click on the icon, and Show and Quit from its menu, to the
+/// app. A click shows the window when the left button comes up: macOS and
+/// Windows report the press and the release, a Linux StatusNotifierItem host
+/// only the release.
 pub fn forward_events(requests: UnboundedSender<Request>) {
-    #[cfg(target_os = "linux")]
-    {
-        let clicks = requests.clone();
-        TrayIconEvent::set_event_handler(Some(move |event| {
-            if let TrayIconEvent::Click {
-                button: tray_icon::MouseButton::Left,
-                ..
-            } = event
-            {
-                let _ = clicks.send(Request::Show);
-            }
-        }));
-    }
-    #[cfg(not(target_os = "linux"))]
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    let clicks = requests.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let _ = clicks.send(Request::Show);
+        }
+    }));
     MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let request = if event.id == SHOW {
             Request::Show

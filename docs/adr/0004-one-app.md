@@ -68,8 +68,11 @@ Windows.
    a StatusNotifierItem over D-Bus that runs on its own thread. BareDeck
    turns off the default `libappindicator` backend, so building and running
    on Linux needs no GTK or AppIndicator libraries, and a desktop without a
-   tray host simply shows no icon. Menu choices arrive on tray-icon's event
-   handler and are passed to GPUI through a channel. The menu has a status
+   tray host simply shows no icon. A left click shows the window and a right
+   click opens the menu, on all three systems (`with_menu_on_left_click(false)`
+   since 0.5.2; tray-icon opens the menu on a left click by default on macOS
+   and Windows). Clicks and menu choices arrive on tray-icon's event handlers
+   and are passed to GPUI through a channel. The menu has a status
    line (deck connected, T3 Code offline, Stream Deck unplugged), Show
    BareDeck, and Quit. `show_menu_bar_icon = true|false` in `deck.toml`,
    optional and true when absent, hides it; the window has a switch that
