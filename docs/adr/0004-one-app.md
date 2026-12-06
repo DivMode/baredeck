@@ -72,7 +72,11 @@ Windows.
    click opens the menu, on all three systems (`with_menu_on_left_click(false)`
    since 0.5.2; tray-icon opens the menu on a left click by default on macOS
    and Windows). Clicks and menu choices arrive on tray-icon's event handlers
-   and are passed to GPUI through a channel. The menu has a status
+   and are passed to GPUI through a channel. On macOS tray-icon sends nothing
+   for the Accessibility press (VoiceOver, Full Keyboard Access) while the menu
+   is off the left button, so BareDeck sets the status item button's own
+   target and action, which only that press reaches, to show the window
+   (issue #32). The menu has a status
    line (deck connected, T3 Code offline, Stream Deck unplugged), Show
    BareDeck, and Quit. `show_menu_bar_icon = true|false` in `deck.toml`,
    optional and true when absent, hides it; the window has a switch that

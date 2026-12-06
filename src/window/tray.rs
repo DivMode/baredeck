@@ -1,8 +1,12 @@
 //! The icon in the macOS menu bar or the Linux and Windows tray. A left click
 //! shows the window; a right click opens its menu: what the deck is doing,
-//! Show BareDeck, and Quit BareDeck. It is created on the main thread; clicks
-//! and menu choices arrive on tray-icon's handlers and go to the app through
-//! its request channel (ADR 0004 decision 4).
+//! Show BareDeck, and Quit BareDeck. On macOS the Accessibility press
+//! (VoiceOver, Full Keyboard Access) shows the window too. It is created on
+//! the main thread; clicks and menu choices arrive on tray-icon's handlers and
+//! go to the app through its request channel (ADR 0004 decision 4).
+
+#[cfg(target_os = "macos")]
+mod press;
 
 use anyhow::{Context as _, Result};
 use tiny_skia::{BlendMode, Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
@@ -20,6 +24,9 @@ const QUIT: &str = "quit";
 /// The icon is shown while this lives.
 pub struct Tray {
     _icon: TrayIcon,
+    /// Dropped after the icon: its button holds this weakly.
+    #[cfg(target_os = "macos")]
+    _press: objc2::rc::Retained<press::Press>,
     status: MenuItem,
 }
 
@@ -44,8 +51,17 @@ impl Tray {
         let builder = builder.with_icon_templated(icon(true)?);
         #[cfg(not(target_os = "macos"))]
         let builder = builder.with_icon(icon(false)?);
+        let tray_icon = builder.build().context("show the BareDeck icon")?;
+        #[cfg(target_os = "macos")]
+        let _press = press::take_press(
+            &tray_icon
+                .ns_status_item()
+                .context("find the BareDeck icon's status item")?,
+        )?;
         Ok(Self {
-            _icon: builder.build().context("show the BareDeck icon")?,
+            _icon: tray_icon,
+            #[cfg(target_os = "macos")]
+            _press,
             status: line,
         })
     }
@@ -60,8 +76,10 @@ impl Tray {
 /// Sends a left click on the icon, and Show and Quit from its menu, to the
 /// app. A click shows the window when the left button comes up: macOS and
 /// Windows report the press and the release, a Linux StatusNotifierItem host
-/// only the release.
+/// only the release. On macOS the Accessibility press shows it too.
 pub fn forward_events(requests: UnboundedSender<Request>) {
+    #[cfg(target_os = "macos")]
+    press::forward(requests.clone());
     let clicks = requests.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if let TrayIconEvent::Click {
