@@ -99,6 +99,9 @@ jobs:
             security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign
             rm "$RUNNER_TEMP/signing.p12"
             security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
+            # codesign finds identities only in keychains on the search list.
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            security find-identity -p codesigning "$keychain"
             codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C "$name/BareDeck.app"
             security delete-keychain "$keychain"
             codesign --verify --strict "$name/BareDeck.app"
