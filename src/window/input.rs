@@ -746,6 +746,30 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cut_copy_and_paste_go_through_the_clipboard(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        let clipboard = |cx: &mut VisualTestContext| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .unwrap_or_default()
+        };
+        cx.simulate_input("aé:80");
+        cx.simulate_keystrokes("shift-left shift-left shift-left secondary-c");
+        assert_eq!(clipboard(cx), ":80");
+        cx.simulate_keystrokes("end secondary-v");
+        assert_eq!(state(&input, cx), ("aé:80:80".into(), 9..9));
+
+        cx.simulate_keystrokes("shift-left shift-left shift-left secondary-x");
+        assert_eq!(state(&input, cx), ("aé:80".into(), 6..6));
+        assert_eq!(clipboard(cx), ":80");
+
+        // A pasted line break would end up inside the address.
+        cx.write_to_clipboard(ClipboardItem::new_string(":3773\r\n/\n".into()));
+        cx.simulate_keystrokes("secondary-a secondary-v");
+        assert_eq!(state(&input, cx), (":3773/".into(), 6..6));
+    }
+
+    #[gpui::test]
     fn a_composition_after_non_ascii_text_commits_where_it_was_marked(cx: &mut TestAppContext) {
         let (input, cx) = field(cx);
         // 2 UTF-16 units, 4 bytes.

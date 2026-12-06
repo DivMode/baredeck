@@ -90,8 +90,9 @@ impl Running {
     }
 
     /// A deck with no thread, for the window's tests: they read the commands
-    /// sent to it and publish its state. With no thread to wait for, `stop`
-    /// returns at once.
+    /// sent to it. They keep the state sender, so the window's `follow` keeps
+    /// running rather than finding the deck stopped. With no thread to wait
+    /// for, `stop` returns at once.
     #[cfg(test)]
     pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<Command>, watch::Sender<State>) {
         let (commands, received) = mpsc::unbounded_channel();

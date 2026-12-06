@@ -80,4 +80,4 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # GPUI's test platform: windows, keys and text input with no display, for the
 # window's tests.
-gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+gpui = { version = "0.2.2", features = ["test-support"] }
