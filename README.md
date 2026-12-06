@@ -157,10 +157,11 @@ so `deck.toml` is all there is to set up. A new token that T3 Code rejects
 too is logged, not replaced again, until the token file changes. Then it
 drives the deck and shows its
 window and an icon in the menu bar (macOS) or the system tray (Linux,
-Windows). Clicking the icon shows the window; right-clicking it opens its
-menu, which says what the deck is doing (such as "Deck connected to
-127.0.0.1:3773 (automatic)", "T3 Code isn't running" or "Stream Deck
-unplugged") and has Show BareDeck and Quit BareDeck.
+Windows). Clicking the icon shows the window, and so does pressing it with
+VoiceOver or the keyboard on macOS; right-clicking it opens its menu, which
+says what the deck is doing (such as "Deck connected to 127.0.0.1:3773
+(automatic)", "T3 Code isn't running" or "Stream Deck unplugged") and has
+Show BareDeck and Quit BareDeck.
 
 Closing the window leaves the deck running, with the icon; on Linux the window
 minimizes instead. Show BareDeck, or opening BareDeck again, brings the
