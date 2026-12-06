@@ -2,6 +2,7 @@ mod control_rpc;
 pub mod protocol;
 #[cfg(test)]
 mod tests;
+pub mod token;
 
 use std::{
     fs::File,
@@ -10,7 +11,7 @@ use std::{
     num::NonZeroUsize,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -33,6 +34,8 @@ use crate::{
 };
 use control_rpc::ControlSession;
 use protocol::{ConfigItem, ServerConfig, Shell, ShellItem, Stamp};
+use token::Rejected;
+pub use token::Tokens;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -241,13 +244,16 @@ pub fn subscriptions(config: &Config) -> (bool, bool) {
     (show_limits, show_controls)
 }
 
-pub fn watch(config: Config) -> Result<Connection> {
+/// Connects to T3 Code for `config` on a thread of its own. `tokens` is the
+/// whole app's, so a reconnect for a changed deck does not forget which token
+/// was issued already.
+pub fn watch(config: Config, tokens: Arc<Mutex<Tokens>>) -> Result<Connection> {
     let (sender, receiver) = watch::channel(None);
     let (commands, queue) = command_channel().context("create T3 Code command channel")?;
     let (open_sender, opens) = async_mpsc::unbounded_channel();
     thread::Builder::new()
         .name("T3 Code socket".into())
-        .spawn(move || reconnect(&config, &sender, &queue, &open_sender))
+        .spawn(move || reconnect(&config, &sender, &queue, &open_sender, &tokens))
         .context("start T3 Code socket reader")?;
     Ok(Connection {
         views: receiver,
@@ -261,26 +267,23 @@ fn reconnect(
     sender: &watch::Sender<Option<View>>,
     queue: &CommandQueue,
     opens: &async_mpsc::UnboundedSender<ThreadLink>,
+    tokens: &Mutex<Tokens>,
 ) {
     let (show_limits, show_controls) = subscriptions(config);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .proxy(None)
-        .timeout_global(Some(IO_TIMEOUT))
-        .build()
-        .into();
+    let agent = agent();
     let mut delay = Duration::from_secs(1);
     let mut last_error = String::new();
     let mut board = Board::default();
     while !sender.is_closed() {
-        let result = connect(&agent, &config.origin, &config.token_file).and_then(|mut socket| {
-            // Never replay an input across a disconnect.
-            queue.wake.pending.store(false, Ordering::SeqCst);
-            while queue.receiver.try_recv().is_ok() {}
-            socket.get_mut().wake_on(Arc::clone(&queue.wake))?;
-            let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
-            subscribe(&mut socket, sender, show_limits, queue, controls)
-        });
+        let result =
+            connect(&agent, &config.origin, &config.token_file, tokens).and_then(|mut socket| {
+                // Never replay an input across a disconnect.
+                queue.wake.pending.store(false, Ordering::SeqCst);
+                while queue.receiver.try_recv().is_ok() {}
+                socket.get_mut().wake_on(Arc::clone(&queue.wake))?;
+                let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
+                subscribe(&mut socket, sender, show_limits, queue, controls)
+            });
         if sender.send_if_modified(|previous| previous.take().is_some()) {
             delay = Duration::from_secs(1);
             last_error.clear();
@@ -332,13 +335,33 @@ pub fn read_token_file(token_file: &Path) -> Result<String> {
     Ok(token.to_owned())
 }
 
-fn connect(agent: &ureq::Agent, origin: &str, token_file: &Path) -> Result<Socket> {
-    let token = read_token_file(token_file)?;
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .proxy(None)
+        .timeout_global(Some(IO_TIMEOUT))
+        .build()
+        .into()
+}
+
+/// A WebSocket ticket for the token in `token_file`, which `tokens` issues
+/// when it is missing or T3 Code rejects it.
+fn ticket(
+    agent: &ureq::Agent,
+    origin: &str,
+    token_file: &Path,
+    tokens: &mut Tokens,
+) -> Result<String> {
+    tokens.ticket(token_file, |token| request_ticket(agent, origin, token))
+}
+
+fn request_ticket(agent: &ureq::Agent, origin: &str, token: &str) -> Result<String> {
     let mut reply = agent
         .post(format!("{origin}/api/auth/websocket-ticket"))
         .header("Authorization", format!("Bearer {token}"))
         .send_empty()
         .map_err(|error| match error {
+            ureq::Error::StatusCode(status @ (401 | 403)) => anyhow::Error::new(Rejected(status)),
             ureq::Error::StatusCode(status) => {
                 anyhow!("websocket-ticket POST returned HTTP {status}")
             }
@@ -353,6 +376,23 @@ fn connect(agent: &ureq::Agent, origin: &str, token_file: &Path) -> Result<Socke
     let ticket: Ticket =
         serde_json::from_slice(&body).map_err(|_| anyhow!("invalid T3 Code ticket response"))?;
     ensure!(!ticket.ticket.is_empty(), "empty T3 Code WebSocket ticket");
+    Ok(ticket.ticket)
+}
+
+fn connect(
+    agent: &ureq::Agent,
+    origin: &str,
+    token_file: &Path,
+    tokens: &Mutex<Tokens>,
+) -> Result<Socket> {
+    // Held while a token is issued, so an old connection still winding down
+    // and its replacement never run t3 at once.
+    let ticket = ticket(
+        agent,
+        origin,
+        token_file,
+        &mut tokens.lock().unwrap_or_else(PoisonError::into_inner),
+    )?;
 
     let authority = origin
         .strip_prefix("http://")
@@ -360,7 +400,7 @@ fn connect(agent: &ureq::Agent, origin: &str, token_file: &Path) -> Result<Socke
     // T3 Code Status (MIT), t3-live-client.ts and t3-protocol.ts.
     let url = format!(
         "ws://{authority}/ws?wsTicket={}&orchestrationProtocol=2",
-        url_component(&ticket.ticket)
+        url_component(&ticket)
     );
     let address: SocketAddr = authority
         .parse()

@@ -5,7 +5,6 @@
 
 use std::{
     cell::Cell,
-    io,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -20,7 +19,7 @@ use crate::{
     state::Face,
     t3,
 };
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, FontWeight, Hsla, Image, ImageFormat,
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
@@ -29,8 +28,8 @@ use gpui::{
 };
 
 use super::{
-    deck::{DeckFile, Edits, SaveError, Switch, same_key, writable},
-    keys, setup, tray,
+    deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, same_key, writable},
+    keys, tray,
 };
 
 /// Each key image pixel becomes a 3×3 block: 216 pixels, shown at 108 points,
@@ -57,8 +56,6 @@ const QUIT_LIMIT: Duration = Duration::from_secs(3);
 const WAIT_NOTICE: Duration = Duration::from_secs(3);
 
 const CHANGED_ON_DISK: &str = "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.";
-
-const CONNECTED: &str = "Connected. This is your deck; click a key to see what it does.";
 
 #[cfg(target_os = "macos")]
 const SHOW_ICON: &str = "Show the icon in the menu bar";
@@ -89,8 +86,10 @@ pub struct AppView {
     /// Whether that read has taken longer than `WAIT_NOTICE`.
     waiting: bool,
     /// deck.toml as last read, when it is not shown yet because that would
-    /// discard unsaved changes here, or setup is still writing it.
+    /// discard unsaved changes here.
     pending: Option<FileState<Loaded>>,
+    /// Whether the default deck is being written, because there was none.
+    writing: bool,
     /// The switches of the deck file last loaded.
     settings: Option<Settings>,
     login: Login,
@@ -147,17 +146,8 @@ struct Login {
 enum Screen {
     /// Until the first read of deck.toml finishes.
     Reading,
-    Setup(SetupScreen),
     Deck(Box<DeckScreen>),
     Broken(String),
-}
-
-struct SetupScreen {
-    start_at_login: bool,
-    busy: bool,
-    /// Setup wrote the deck; it is shown once the watcher reads it.
-    connected: bool,
-    message: Option<String>,
 }
 
 struct DeckScreen {
@@ -179,6 +169,7 @@ impl AppView {
             reading: None,
             waiting: false,
             pending: None,
+            writing: false,
             screen: Screen::Reading,
             renderer,
             images: Default::default(),
@@ -255,7 +246,7 @@ impl AppView {
     }
 
     /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
-    /// unless that would discard unsaved changes here or setup is writing it.
+    /// unless that would discard unsaved changes here.
     fn file_changed(&mut self, state: FileState<Loaded>, cx: &mut Context<Self>) {
         if !self.keeps_screen() {
             self.pending = None;
@@ -278,11 +269,10 @@ impl AppView {
     }
 
     /// Whether a change to deck.toml waits to be shown: it would discard
-    /// unsaved changes here, or setup is still writing the file.
+    /// unsaved changes here.
     fn keeps_screen(&self) -> bool {
         match &self.screen {
             Screen::Deck(deck) => !deck.edits.same(&deck.file.saved),
-            Screen::Setup(setup) => setup.busy && !setup.connected,
             Screen::Reading | Screen::Broken(_) => false,
         }
     }
@@ -296,7 +286,8 @@ impl AppView {
         }
     }
 
-    /// Shows deck.toml as read, or first-run setup when there is none.
+    /// Shows deck.toml as read. When there is none, writes the default deck,
+    /// which is shown once the `deck.toml` thread reads it.
     fn use_state(&mut self, state: FileState<Loaded>, cx: &mut Context<Self>) {
         let (selected, notice) = match (&self.screen, &state) {
             (Screen::Deck(deck), FileState::Loaded { file, .. }) => (
@@ -306,17 +297,14 @@ impl AppView {
                     .clone()
                     .filter(|_| shows_same(&deck.file, &file.file)),
             ),
-            (Screen::Setup(setup), _) if setup.connected => (None, Some((CONNECTED.into(), MUTED))),
             _ => (None, None),
         };
         self.token_problem = None;
         self.screen = match state {
-            FileState::Missing => Screen::Setup(SetupScreen {
-                start_at_login: true,
-                busy: false,
-                connected: false,
-                message: None,
-            }),
+            FileState::Missing => {
+                self.write_default_deck(cx);
+                Screen::Reading
+            }
             FileState::Unreadable(reason) => Screen::Broken(reason),
             FileState::Loaded {
                 file:
@@ -419,7 +407,6 @@ impl AppView {
         match &self.screen {
             _ if self.waiting => "Waiting to read deck.toml",
             Screen::Reading => "Reading deck.toml",
-            Screen::Setup(_) if self.deck.is_none() => "Not set up yet",
             Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem",
             _ if self.deck.is_none() => "Deck stopped",
             _ if !self.state.device => "Stream Deck unplugged",
@@ -709,42 +696,32 @@ impl AppView {
         cx.notify();
     }
 
-    fn connect_t3(&mut self, cx: &mut Context<Self>) {
-        let Screen::Setup(setup) = &mut self.screen else {
-            return;
-        };
-        if setup.busy {
+    /// Writes the default deck, starting at login, off the main thread: a
+    /// write can block as long as a read (ADR 0004). The deck's T3 Code
+    /// connection issues the token it names.
+    fn write_default_deck(&mut self, cx: &mut Context<Self>) {
+        if self.writing {
             return;
         }
-        setup.busy = true;
-        setup.message = None;
-        let start = setup.start_at_login;
+        self.writing = true;
         let path = self.path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { first_run(&path, start) })
+                .background_spawn(async move { deck_file::write_default_config(&path, true) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                match result {
-                    Ok(()) => {
-                        // Shown once the `deck.toml` thread has read it.
-                        if let Screen::Setup(setup) = &mut app.screen {
-                            setup.connected = true;
-                        }
-                        app.show_pending(cx);
-                    }
-                    Err(error) => {
-                        if let Screen::Setup(setup) = &mut app.screen {
-                            setup.busy = false;
-                            setup.message = Some(format!("{error:#}"));
-                        }
-                    }
+                app.writing = false;
+                if let Err(error) = result
+                    && matches!(app.screen, Screen::Reading)
+                {
+                    app.screen =
+                        Screen::Broken(format!("Could not write a new deck.toml: {error:#}"));
+                    app.show_status();
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 }
 
@@ -755,30 +732,12 @@ fn shows_same(a: &DeckFile, b: &DeckFile) -> bool {
         && a.config.show_menu_bar_icon == b.config.show_menu_bar_icon
 }
 
-/// Why T3 Code won't accept this deck's token, in plain words.
+/// Why T3 Code won't accept this deck's token, in plain words. A missing
+/// token is no problem: the deck's T3 Code connection issues it.
 fn token_problem(config: &Config) -> Option<String> {
     let error = t3::read_token_file(&config.token_file).err()?;
-    let missing = error
-        .root_cause()
-        .downcast_ref::<io::Error>()
-        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
-    Some(if missing {
-        format!(
-            "Not signed in to T3 Code: there is no token at {}.",
-            config.token_file.display()
-        )
-    } else {
-        format!("The T3 Code token can't be used: {error:#}.")
-    })
-}
-
-/// Signs in and writes the deck. The app applies its start_at_login once it
-/// loads it.
-fn first_run(path: &Path, start: bool) -> Result<()> {
-    let directory = path.parent().context("the config path has no directory")?;
-    setup::issue_token(&setup::t3_command()?, &directory.join(setup::TOKEN_FILE))?;
-    setup::write_default_config(path, start)?;
-    Ok(())
+    (!t3::token::missing(&error, &config.token_file))
+        .then(|| format!("The T3 Code token can't be used: {error:#}."))
 }
 
 // Drawing.
@@ -891,7 +850,6 @@ impl Render for AppView {
                         text(14., MUTED).child("Reading deck.toml…")
                     })
                     .into_any_element(),
-                Screen::Setup(setup) => self.render_setup(setup, cx).into_any_element(),
                 Screen::Deck(deck) => self.render_deck(deck, cx).into_any_element(),
                 Screen::Broken(error) => div()
                     .flex()
@@ -958,59 +916,6 @@ impl Render for AppView {
 }
 
 impl AppView {
-    fn render_setup(&self, setup: &SetupScreen, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(520.))
-                    .p(px(32.))
-                    .rounded(px(20.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(EDGE))
-                    .flex()
-                    .flex_col()
-                    .gap(px(18.))
-                    .child(text(24., TEXT).font_weight(FontWeight::BOLD).child("Set up your Stream Deck"))
-                    .child(text(14., MUTED).line_height(relative(1.5)).child(
-                        "BareDeck shows your T3 Code threads on the deck. To do that it needs permission from T3 Code, which stays on this Mac.",
-                    ))
-                    .child(text(12., MUTED).child(format!("The deck will be saved as {}", self.path.display())))
-                    .child(
-                        switch("setup-login", "Start when I log in", setup.start_at_login, !setup.busy).on_click(cx.listener(
-                            |app, _: &ClickEvent, _, cx| {
-                                if let Screen::Setup(setup) = &mut app.screen
-                                    && !setup.busy
-                                {
-                                    setup.start_at_login = !setup.start_at_login;
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(14.))
-                            .child(
-                                button(
-                                    "connect",
-                                    if setup.busy { "Connecting…" } else { "Connect to T3 Code" },
-                                    true,
-                                )
-                                .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.connect_t3(cx))),
-                            ),
-                    )
-                    .children(setup.message.clone().map(|message| text(14., AMBER).child(message)))
-                    .when(self.waiting, |this| this.child(text(14., AMBER).child(self.waiting_message()))),
-            )
-    }
-
     fn render_deck(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let banner = (!deck.writable).then(|| {
             div()
@@ -1139,7 +1044,8 @@ impl AppView {
             );
 
         let unsaved = !deck.edits.same(&deck.file.saved);
-        // Another login item starts BareDeck, so this one stays off.
+        // Another login item starts BareDeck, so this one stays off and the
+        // switch, showing the file's start_at_login, can't be flipped.
         let other = match &self.login.item {
             Some(LoginItem::Other(other)) => Some(other.clone()),
             _ => None,
@@ -1154,7 +1060,7 @@ impl AppView {
                     switch(
                         "login",
                         "Start when I log in",
-                        deck.file.config.start_at_login && other.is_none(),
+                        deck.file.config.start_at_login,
                         login_enabled,
                     )
                     .when(login_enabled, |this| {

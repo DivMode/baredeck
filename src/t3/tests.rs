@@ -593,3 +593,191 @@ async fn a_weekly_key_press_sends_one_full_refresh_while_the_last_is_in_flight()
     assert!(end.is_err_and(|error| error.to_string().contains("closed the WebSocket")));
     Ok(())
 }
+
+/// The token BareDeck's fake `t3` issues.
+#[cfg(unix)]
+const ISSUED: &str = "issued-token";
+
+/// A directory for one token test, with a stand-in for T3 Code's `t3` that
+/// prints `ISSUED` and counts its runs in `issued`.
+#[cfg(unix)]
+fn token_scratch(name: &str) -> Result<(std::path::PathBuf, Tokens)> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::temp_dir().join(format!("baredeck-t3-{name}-{}", std::process::id()));
+    if directory.exists() {
+        std::fs::remove_dir_all(&directory)?;
+    }
+    std::fs::create_dir_all(&directory)?;
+    let t3 = directory.join("t3");
+    std::fs::write(
+        &t3,
+        format!("#!/bin/sh\necho run >> \"$(dirname \"$0\")/issued\"\nprintf '{ISSUED}\\n'\n"),
+    )?;
+    std::fs::set_permissions(&t3, std::fs::Permissions::from_mode(0o755))?;
+    Ok((directory, Tokens::new(Ok(t3))))
+}
+
+/// How many tokens the fake `t3` in `directory` has issued.
+#[cfg(unix)]
+fn issued(directory: &Path) -> usize {
+    std::fs::read_to_string(directory.join("issued")).map_or(0, |runs| runs.lines().count())
+}
+
+#[cfg(unix)]
+fn write_token(path: &Path, token: &str, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, token)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// The deck's request for a ticket, as `connect` makes it.
+#[cfg(unix)]
+fn ask(tokens: &mut Tokens, origin: &str, token_file: &Path) -> Result<String> {
+    ticket(&agent(), origin, token_file, tokens)
+}
+
+#[cfg(unix)]
+fn mode(path: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+}
+
+/// T3 Code's ticket endpoint on a loopback port, answering each request with
+/// `status(token)`: a ticket for 200, an empty reply otherwise. Returns its
+/// origin and the bearer tokens it was sent.
+#[cfg(unix)]
+fn ticket_server(status: fn(&str) -> u16) -> Result<(String, Arc<std::sync::Mutex<Vec<String>>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&sent);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0];
+            while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            let token = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .and_then(|(_, value)| value.trim().strip_prefix("Bearer "))
+                .unwrap_or_default()
+                .to_owned();
+            let reply = match status(&token) {
+                200 => {
+                    let body = r#"{"ticket":"ticket"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                }
+                status => format!(
+                    "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+            };
+            log.lock().expect("ticket log").push(token);
+            let _ = stream.write_all(reply.as_bytes());
+        }
+    });
+    Ok((origin, sent))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_token_is_issued_privately_and_used() -> Result<()> {
+    let (directory, mut tokens) = token_scratch("missing")?;
+    let token_file = directory.join("deck/token");
+    let (origin, sent) = ticket_server(|token| if token == ISSUED { 200 } else { 401 })?;
+
+    assert_eq!(ask(&mut tokens, &origin, &token_file)?, "ticket");
+    assert_eq!(issued(&directory), 1);
+    assert_eq!(*sent.lock().expect("ticket log"), [ISSUED]);
+    assert_eq!(mode(&token_file)?, 0o600);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rejected_token_is_replaced_and_the_replacement_used() -> Result<()> {
+    let (directory, mut tokens) = token_scratch("rejected")?;
+    let token_file = directory.join("token");
+    write_token(&token_file, "revoked-token", 0o600)?;
+    let (origin, sent) = ticket_server(|token| if token == ISSUED { 200 } else { 401 })?;
+
+    assert_eq!(ask(&mut tokens, &origin, &token_file)?, "ticket");
+    assert_eq!(issued(&directory), 1);
+    assert_eq!(*sent.lock().expect("ticket log"), ["revoked-token", ISSUED]);
+    assert_eq!(read_token_file(&token_file)?, ISSUED);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_issued_token_that_is_rejected_too_is_not_replaced_until_the_file_changes() -> Result<()> {
+    let (directory, mut tokens) = token_scratch("rejected-twice")?;
+    let token_file = directory.join("token");
+    let (origin, _) = ticket_server(|_| 403)?;
+    let rejected = |result: Result<String>| {
+        result.is_err_and(|error| error.downcast_ref::<token::Rejected>().is_some())
+    };
+
+    assert!(rejected(ask(&mut tokens, &origin, &token_file)));
+    assert!(rejected(ask(&mut tokens, &origin, &token_file)));
+    assert_eq!(issued(&directory), 1);
+
+    // Another token in the file is a new one: it gets one replacement.
+    write_token(&token_file, "another-token", 0o600)?;
+    assert!(rejected(ask(&mut tokens, &origin, &token_file)));
+    assert_eq!(issued(&directory), 2);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn other_token_failures_never_issue_or_touch_the_file() -> Result<()> {
+    let (directory, mut tokens) = token_scratch("other-failures")?;
+    let token_file = directory.join("token");
+    let (refusing, _) = ticket_server(|_| 500)?;
+    let (rejecting, _) = ticket_server(|_| 401)?;
+    let closed = {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        format!("http://{}", listener.local_addr()?)
+    };
+
+    // A token file others can read is refused, even where T3 Code would
+    // reject the token, and left as it is.
+    write_token(&token_file, "shared-token", 0o644)?;
+    assert!(ask(&mut tokens, &rejecting, &token_file).is_err());
+    assert_eq!(std::fs::read_to_string(&token_file)?, "shared-token");
+    assert_eq!(mode(&token_file)?, 0o644);
+
+    // T3 Code not running, and any status but 401 and 403.
+    write_token(&token_file, "good-token", 0o600)?;
+    assert!(ask(&mut tokens, &closed, &token_file).is_err());
+    assert!(ask(&mut tokens, &refusing, &token_file).is_err());
+    assert_eq!(read_token_file(&token_file)?, "good-token");
+
+    // A link to a token file that is not there stays a link.
+    let linked = directory.join("linked-token");
+    std::os::unix::fs::symlink(directory.join("absent"), &linked)?;
+    assert!(ask(&mut tokens, &rejecting, &linked).is_err());
+    assert!(std::fs::symlink_metadata(&linked)?.file_type().is_symlink());
+
+    // A link to a token T3 Code rejects belongs to what manages it: it stays
+    // a link to the same file.
+    let managed = directory.join("managed");
+    write_token(&managed, "managed-token", 0o600)?;
+    std::fs::remove_file(&linked)?;
+    std::os::unix::fs::symlink(&managed, &linked)?;
+    assert!(ask(&mut tokens, &rejecting, &linked).is_err());
+    assert!(std::fs::symlink_metadata(&linked)?.file_type().is_symlink());
+    assert_eq!(read_token_file(&managed)?, "managed-token");
+
+    assert_eq!(issued(&directory), 0);
+    Ok(())
+}

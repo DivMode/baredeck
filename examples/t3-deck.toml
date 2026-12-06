@@ -1,4 +1,7 @@
 origin = "http://127.0.0.1:3773"
+# The T3 Code token: a relative path is beside this file, and ~/ is your home
+# folder. BareDeck writes the token there itself, with T3 Code's own t3
+# command (mode 0600), when the file is missing or T3 Code rejects the token.
 token_file = "/path/to/t3-token"
 brightness = 60
 
