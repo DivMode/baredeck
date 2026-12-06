@@ -111,6 +111,28 @@ pub struct AppView {
     /// flipped.
     tray_error: Option<String>,
     slider: Rc<Cell<Bounds<Pixels>>>,
+    effects: Effects,
+}
+
+/// What the app does outside itself: start the deck, which opens the Stream
+/// Deck and connects to T3 Code, and make the login item match
+/// `start_at_login`. Tests give their own, as neither can run there.
+pub struct Effects {
+    start_deck: Box<dyn Fn(Config) -> Result<deck::Running>>,
+    /// Runs in the background, so it is shared with that task.
+    apply_login: Arc<ApplyLogin>,
+}
+
+/// `service::apply`: the program, the deck file and `start_at_login`.
+type ApplyLogin = dyn Fn(&Path, &Path, bool) -> Result<LoginItem> + Send + Sync;
+
+impl Effects {
+    pub fn real() -> Self {
+        Self {
+            start_deck: Box::new(deck::Running::start),
+            apply_login: Arc::new(service::apply),
+        }
+    }
 }
 
 /// What the `deck.toml` thread makes of the file each time it changes.
@@ -182,7 +204,7 @@ struct DeckScreen {
 }
 
 impl AppView {
-    pub fn new(path: PathBuf, program: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: PathBuf, program: PathBuf, effects: Effects, cx: &mut Context<Self>) -> Self {
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
         let renderer = Renderer::new().expect("load the embedded key font");
@@ -213,6 +235,7 @@ impl AppView {
             tray: None,
             tray_error: None,
             slider: Rc::new(Cell::new(Bounds::default())),
+            effects,
             program,
             path,
         };
@@ -387,7 +410,7 @@ impl AppView {
         {
             return;
         }
-        match deck::Running::start(config) {
+        match (self.effects.start_deck)(config) {
             Ok(running) => {
                 self.follow(&running, cx);
                 self.deck = Some(running);
@@ -513,9 +536,10 @@ impl AppView {
         let wanted = settings.start_at_login;
         let program = self.program.clone();
         let path = self.path.clone();
+        let apply = Arc::clone(&self.effects.apply_login);
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { service::apply(&program, &path, wanted) })
+                .background_spawn(async move { apply(&program, &path, wanted) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.login.busy = false;
@@ -880,9 +904,11 @@ fn pill(
     }
 }
 
+/// A button, found by its `id` in tests.
 fn button(id: &'static str, name: &str, primary: bool) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .px(px(16.))
         .py(px(8.))
         .rounded(px(8.))
@@ -931,10 +957,11 @@ fn switch(id: &'static str, name: &str, on: bool, enabled: bool) -> gpui::Statef
         .child(text(14., TEXT).child(name.to_owned()))
 }
 
-/// A small button in the title bar.
+/// A small button in the title bar, found by its `id` in tests.
 fn title_button(id: &'static str, name: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .px(px(10.))
         .py(px(3.))
         .rounded(px(6.))
@@ -1244,7 +1271,8 @@ impl AppView {
             .enumerate()
         {
             let chosen = custom == choice;
-            let mut pill = pill(("address", position), name, chosen, enabled);
+            let mut pill =
+                pill(("address", position), name, chosen, enabled).debug_selector(|| name.into());
             if enabled && !chosen {
                 pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                     app.choose_address(choice, window, cx)
@@ -1584,5 +1612,242 @@ impl AppView {
                         .child("Editing is off because this deck is managed elsewhere."),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        cell::RefCell,
+        fs,
+        sync::Mutex,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use tokio::sync::{mpsc, watch};
+
+    use super::*;
+
+    /// The deck the app starts in a test, which has no thread: what it was
+    /// told, and its state sender, kept so the app keeps following it.
+    #[derive(Default)]
+    struct FakeDeck {
+        origins: Vec<Option<String>>,
+        reconnects: usize,
+        received: Option<mpsc::UnboundedReceiver<Command>>,
+        _state: Option<watch::Sender<deck::State>>,
+    }
+
+    impl FakeDeck {
+        /// Takes in the commands sent since last time.
+        fn receive(&mut self) {
+            let Some(received) = &mut self.received else {
+                return;
+            };
+            while let Ok(command) = received.try_recv() {
+                match command {
+                    Command::Use(config) => self.origins.push(config.origin),
+                    Command::Reconnect => self.reconnects += 1,
+                    Command::Quit => {}
+                }
+            }
+        }
+
+        /// The origin of every config the deck was started with or told to
+        /// use so far, oldest first.
+        fn origins(&mut self) -> Vec<Option<String>> {
+            self.receive();
+            self.origins.clone()
+        }
+
+        /// How many times the deck was told to reconnect so far.
+        fn reconnects(&mut self) -> usize {
+            self.receive();
+            self.reconnects
+        }
+    }
+
+    /// The default deck, written by BareDeck's own code to deck.toml in a
+    /// fresh directory, without the icon, and with `origin` when given.
+    fn scratch_deck(name: &str, origin: Option<&str>) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("baredeck-settings-{name}-{}", std::process::id()));
+        if directory.exists() {
+            fs::remove_dir_all(&directory).expect("clear the scratch directory");
+        }
+        let path = directory.join("deck.toml");
+        deck_file::write_default_config(&path, false).expect("write the scratch deck");
+        let mut file = DeckFile::load(&path).expect("load the scratch deck");
+        file.set(Switch::ShowMenuBarIcon, false)
+            .expect("turn the icon off");
+        if let Some(origin) = origin {
+            let mut edits = file.saved.clone();
+            edits.origin = Some(origin.into());
+            file.save(&edits).expect("save the origin");
+        }
+        path
+    }
+
+    /// BareDeck's window on GPUI's test platform, showing the deck at `path`
+    /// once the `deck.toml` thread has read it, with a fake deck and login
+    /// item, then its Settings screen, reached by clicking Settings.
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        path: &Path,
+    ) -> (
+        Entity<AppView>,
+        &'a mut VisualTestContext,
+        Rc<RefCell<FakeDeck>>,
+    ) {
+        cx.update(|cx| cx.bind_keys(input::bindings()));
+        let fake = Rc::new(RefCell::new(FakeDeck::default()));
+        let started = Rc::clone(&fake);
+        let logins = Arc::new(Mutex::new(0));
+        let asked = Arc::clone(&logins);
+        let deck_path = path.to_owned();
+        let effects = Effects {
+            start_deck: Box::new(move |config| {
+                let (running, received, state) = deck::Running::for_test();
+                let mut fake = started.borrow_mut();
+                fake.origins.push(config.origin);
+                fake.received = Some(received);
+                fake._state = Some(state);
+                Ok(running)
+            }),
+            // The login item is only ever asked to match this deck's
+            // start_at_login, for this program.
+            apply_login: Arc::new(move |program: &Path, path: &Path, wanted: bool| {
+                assert_eq!(
+                    (program, path, wanted),
+                    (Path::new("baredeck"), deck_path.as_path(), false)
+                );
+                *asked.lock().expect("count the login item") += 1;
+                Ok(LoginItem::Off)
+            }),
+        };
+        let deck_path = path.to_owned();
+        let (app, cx) = cx.add_window_view(|_, cx| {
+            AppView::new(deck_path, PathBuf::from("baredeck"), effects, cx)
+        });
+        // The `deck.toml` thread reads the file in real time, outside GPUI's
+        // test scheduler.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.read_with(cx, |app, _| matches!(app.screen, Screen::Deck(_))) {
+            assert!(
+                Instant::now() < deadline,
+                "the deck.toml thread did not read {}",
+                path.display()
+            );
+            thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert!(*logins.lock().expect("count the login item") > 0);
+        // The deck turns the icon off, so the test puts none in the menu bar.
+        assert!(app.read_with(cx, |app, _| app.tray.is_none() && app.tray_error.is_none()));
+        click("settings", cx);
+        assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
+        (app, cx, fake)
+    }
+
+    /// Clicks the middle of the element drawn with this debug selector.
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not on the screen"));
+        cx.simulate_click(bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn edited_origin(app: &Entity<AppView>, cx: &mut VisualTestContext) -> Option<String> {
+        app.read_with(cx, |app, _| match &app.screen {
+            Screen::Deck(deck) => deck.edits.origin.clone(),
+            _ => None,
+        })
+    }
+
+    fn saved_origin(path: &Path) -> Option<String> {
+        Config::load(path).expect("load the saved deck").origin
+    }
+
+    /// Custom, then the address typed into the field.
+    fn type_custom(address: &str, cx: &mut VisualTestContext) {
+        click("Custom", cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input(address);
+    }
+
+    #[gpui::test]
+    fn a_custom_address_is_saved_and_only_then_used(cx: &mut TestAppContext) {
+        let path = scratch_deck("custom", None);
+        let (app, cx, fake) = open(cx, &path);
+        assert_eq!(fake.borrow_mut().origins(), [None]);
+
+        type_custom("http://127.0.0.1:4000", cx);
+        assert_eq!(
+            edited_origin(&app, cx).as_deref(),
+            Some("http://127.0.0.1:4000")
+        );
+        // Not saved, so neither written nor used.
+        assert_eq!(saved_origin(&path), None);
+        assert!(fake.borrow_mut().origins().iter().all(Option::is_none));
+
+        click("save", cx);
+        let custom = Some("http://127.0.0.1:4000".to_owned());
+        assert_eq!(saved_origin(&path), custom);
+        assert_eq!(fake.borrow_mut().origins().last(), Some(&custom));
+    }
+
+    #[gpui::test]
+    fn automatic_and_save_remove_the_address(cx: &mut TestAppContext) {
+        let custom = Some("http://127.0.0.1:4000".to_owned());
+        let path = scratch_deck("automatic", custom.as_deref());
+        let (app, cx, fake) = open(cx, &path);
+        assert_eq!(fake.borrow_mut().origins(), std::slice::from_ref(&custom));
+
+        click("Automatic", cx);
+        assert_eq!(edited_origin(&app, cx), None);
+        // The deck keeps the saved address until Save.
+        assert!(
+            fake.borrow_mut()
+                .origins()
+                .iter()
+                .all(|origin| *origin == custom)
+        );
+
+        click("save", cx);
+        assert_eq!(saved_origin(&path), None);
+        assert_eq!(fake.borrow_mut().origins().last(), Some(&None));
+    }
+
+    #[gpui::test]
+    fn an_address_off_this_computer_is_not_saved(cx: &mut TestAppContext) {
+        let path = scratch_deck("invalid", None);
+        let (app, cx, fake) = open(cx, &path);
+        let before = fs::read(&path).expect("read the deck");
+
+        type_custom("http://192.168.1.2:3773", cx);
+        click("save", cx);
+        assert_eq!(fs::read(&path).expect("read the deck"), before);
+        let notice = app.read_with(cx, |app, _| match &app.screen {
+            Screen::Deck(deck) => deck.notice.clone(),
+            _ => None,
+        });
+        assert!(
+            notice.is_some_and(|(_, color)| color == RED),
+            "Save did not warn that the address can't be saved"
+        );
+        assert!(fake.borrow_mut().origins().iter().all(Option::is_none));
+    }
+
+    #[gpui::test]
+    fn reconnect_tells_the_deck_to_connect_again(cx: &mut TestAppContext) {
+        let path = scratch_deck("reconnect", None);
+        let (_, cx, fake) = open(cx, &path);
+        assert_eq!(fake.borrow_mut().reconnects(), 0);
+
+        click("reconnect", cx);
+        assert_eq!(fake.borrow_mut().reconnects(), 1);
     }
 }
