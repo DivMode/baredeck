@@ -77,7 +77,9 @@ jobs:
       # secrets) rather than ad hoc. macOS keys a user's privacy grants (such
       # as access to a deck file on an external drive) to the app's designated
       # requirement: an ad-hoc signature's is the build's hash, so every
-      # upgrade asked again (#29), while this identity's stays the same.
+      # upgrade asked again (#29), while this identity's stays the same. It is
+      # named by its SHA-1: codesign finds a self-signed identity by name only
+      # where the certificate is trusted, which it is not on the runner.
       - name: Package
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
@@ -97,7 +99,7 @@ jobs:
             security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign
             rm "$RUNNER_TEMP/signing.p12"
             security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" > /dev/null
-            codesign --force --keychain "$keychain" --sign "BareDeck code signing" "$name/BareDeck.app"
+            codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C "$name/BareDeck.app"
             security delete-keychain "$keychain"
             codesign --verify --strict "$name/BareDeck.app"
             codesign -d -r- "$name/BareDeck.app" 2>&1 | grep -F 'designated => identifier "io.github.divmode.baredeck" and certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
