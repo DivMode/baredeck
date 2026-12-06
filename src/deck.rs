@@ -7,7 +7,7 @@
 use std::{
     future::pending,
     process::{Command as Process, Stdio},
-    sync::mpsc as std_mpsc,
+    sync::{Arc, Mutex, mpsc as std_mpsc},
     thread,
     time::Duration,
 };
@@ -105,7 +105,9 @@ pub async fn run(
     let mut device: Option<(Controller<_>, ButtonEvents)> = None;
     // Each reason the Stream Deck can't be used is logged once.
     let mut device_trouble = String::new();
-    let mut t3 = t3::watch(config.clone())?;
+    // One for the whole run: reconnects share what was issued.
+    let tokens = Arc::new(Mutex::new(t3::Tokens::new(t3::token::t3_command())));
+    let mut t3 = t3::watch(config.clone(), Arc::clone(&tokens))?;
     let mut reload = time::interval(RELOAD_INTERVAL);
     reload.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut retry = time::interval(DEVICE_RETRY);
@@ -141,7 +143,7 @@ pub async fn run(
             }
             _ = reload.tick(), if file.is_some() => match file.as_mut().and_then(ConfigFile::poll) {
                 Some(Ok(next)) => {
-                    let used = reconfigure(next, &mut config, &mut t3, &mut device, &state)?;
+                    let used = reconfigure(next, &mut config, &mut t3, &tokens, &mut device, &state)?;
                     eprintln!("Loaded the changed deck.toml.");
                     used
                 }
@@ -153,7 +155,7 @@ pub async fn run(
                 None => Ok(()),
             },
             command = commands.recv() => match command {
-                Some(Command::Use(next)) => reconfigure(next, &mut config, &mut t3, &mut device, &state)?,
+                Some(Command::Use(next)) => reconfigure(next, &mut config, &mut t3, &tokens, &mut device, &state)?,
                 Some(Command::Quit) | None => {
                     if let Some((controller, _)) = device.as_mut()
                         && let Err(error) = controller.turn_off(Instant::now())
@@ -217,6 +219,7 @@ fn reconfigure<D: Deck>(
     next: Config,
     config: &mut Config,
     t3: &mut t3::Connection,
+    tokens: &Arc<Mutex<t3::Tokens>>,
     device: &mut Option<(Controller<D>, ButtonEvents)>,
     state: &watch::Sender<State>,
 ) -> Result<Result<()>> {
@@ -224,7 +227,7 @@ fn reconfigure<D: Deck>(
         || next.token_file != config.token_file
         || t3::subscriptions(&next) != t3::subscriptions(config);
     if reconnect {
-        *t3 = t3::watch(next.clone())?;
+        *t3 = t3::watch(next.clone(), Arc::clone(tokens))?;
         state.send_modify(|state| state.view = None);
     }
     let used = match device.as_mut() {

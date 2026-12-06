@@ -144,7 +144,7 @@ pub struct ConfigFile {
 
 /// deck.toml as the app's watcher last read it.
 pub enum FileState<T> {
-    /// There is no file yet: first-run setup writes it.
+    /// There is no file yet: the window writes the default deck.
     Missing,
     /// It could not be read or used, and why.
     Unreadable(String),

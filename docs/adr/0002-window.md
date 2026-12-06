@@ -108,13 +108,31 @@ document the deck in its comments, like infrastructure as code.
     argument. Setup then writes `deck.toml` from `examples/t3-deck.toml`, with
     its comments, `token_file = "token"` and, unless the user turned the switch
     off, `start_at_login = true`, which it applies at once.
+
+    *Amended in 0.5.0:* there is no setup screen. With no config file the app
+    writes the default deck itself, on a background thread (never the main
+    thread, ADR 0004 decision 1), with `start_at_login = true`, and shows it
+    once the `deck.toml` thread reads it. The token moved to the deck's T3 Code
+    thread (`src/t3/token.rs`): when `token_file` does not exist, or T3 Code
+    answers the ticket request with HTTP 401 or 403, it runs the same `t3 auth
+    session issue` into the same 0600 file and connects with the new token. It
+    issues at most one token per rejected token in a run (reconnects share the
+    record; a relaunch starts a new one): a token it issued that is rejected
+    too is logged and not replaced until the token file changes. Network
+    errors, other statuses, and a token file that is unreadable, not 0600 or a
+    link (dangling, or managed elsewhere) never issue a token or touch the file.
 11. **The window installs its own program.** The login item runs
     `env::current_exe()` with `run --config <path>`, the same program the
     window is running as, so there is no second binary to find or to be missing.
+    *Amended in 0.5.0:* a program in Homebrew's
+    `<prefix>/Cellar/<name>/<version>/…`, which `brew upgrade` deletes, is
+    named by `<prefix>/opt/<name>/…` instead when that path is the same file.
 12. **Platform code stays in two places.** launchd, `/usr/bin/id` and the
     agent plist live in `service.rs`; the `~/.t3/bin/t3` path lives in
     the window's `src/window/setup.rs`. Both are plain functions, so Linux and Windows
-    backends can be added there later.
+    backends can be added there later. *Amended in 0.5.0:* with the setup
+    screen gone, the `~/.t3/bin/t3` path lives in `src/t3/token.rs`, and the
+    default deck is written by `src/window/deck.rs`.
 13. **Runtime shaders.** gpui's `runtime_shaders` feature compiles its Metal
     shaders when the app starts, so building the window needs only the Command
     Line Tools, not Xcode's `metal` tool.

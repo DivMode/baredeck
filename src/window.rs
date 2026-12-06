@@ -5,7 +5,6 @@
 
 mod deck;
 mod keys;
-mod setup;
 mod tray;
 mod ui;
 

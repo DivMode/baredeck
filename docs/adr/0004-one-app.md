@@ -111,7 +111,9 @@ Windows.
    login item that BareDeck wrote for 0.3 (`run --config`, restarted always)
    is replaced with the new one; a login item that runs another deck file is
    left alone, and when another login item starts BareDeck (ADR 0002
-   decision 8's `other_agent`), the switch says so and stays off.
+   decision 8's `other_agent`), the switch says so and stays off. (Since
+   0.5.0 it is disabled but shows the file's `start_at_login`, so it no
+   longer reads as off when the file says on.)
    `baredeck service` goes: nothing needs it once the app applies the field.
 8. **Restart only on a crash.** Quit exits 0, and a login item must not undo
    it. launchd: `KeepAlive = { SuccessfulExit = false; }`. systemd:

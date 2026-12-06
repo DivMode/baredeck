@@ -3,7 +3,7 @@
 //! formatting written by hand survive a save.
 
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
 };
@@ -197,6 +197,37 @@ fn set_key(document: &mut DocumentMut, index: usize, key: &Key) -> Result<()> {
     Ok(())
 }
 
+/// The layout every new deck starts from, the same file the README points to.
+const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
+/// The token file a new deck names, beside deck.toml.
+pub const TOKEN_FILE: &str = "token";
+
+/// Writes a new deck.toml with the example layout, its comments, and the
+/// token file beside it, which the deck's T3 Code connection issues. A new
+/// directory for it is private to its owner, as the token will be there.
+pub fn write_default_config(path: &Path, start_at_login: bool) -> Result<()> {
+    ensure!(!path.exists(), "{} already exists", path.display());
+    let directory = path.parent().context("the config path has no directory")?;
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(directory)
+        .with_context(|| format!("create {}", directory.display()))?;
+    let mut document: DocumentMut = EXAMPLE.parse().context("parse the example deck")?;
+    let token_file = document["token_file"]
+        .as_value_mut()
+        .context("the example deck has no token_file")?;
+    let decor = token_file.decor().clone();
+    *token_file = TOKEN_FILE.into();
+    *token_file.decor_mut() = decor;
+    if start_at_login {
+        document["start_at_login"] = toml_edit::value(true);
+    }
+    write_atomically(path, &document.to_string())
+}
+
 /// Writes `deck.toml.new` beside the final target, then renames it over that
 /// file, so readers see a complete config and any links stay in place.
 pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
@@ -253,8 +284,6 @@ mod tests {
     use crate::config::{Count, Provider};
 
     use super::*;
-
-    const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
 
     fn scratch(name: &str) -> Result<PathBuf> {
         let directory =
@@ -476,6 +505,25 @@ mod tests {
         fs::set_permissions(&target_directory, fs::Permissions::from_mode(0o755))?;
         assert!(!locked);
         assert!(!link_locked);
+        Ok(())
+    }
+
+    #[test]
+    fn default_config_loads_and_keeps_the_example_comments() -> Result<()> {
+        // On a new machine, ~/.config/baredeck does not exist yet.
+        let directory = scratch("default")?.join("baredeck");
+        let path = directory.join("deck.toml");
+        write_default_config(&path, true)?;
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("# Five keys per row, left to right."));
+        let config = Config::load(&path)?;
+        assert_eq!(config.token_file, directory.join(TOKEN_FILE));
+        assert!(config.start_at_login);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&directory)?.permissions().mode() & 0o777,
+            0o700
+        );
         Ok(())
     }
 }

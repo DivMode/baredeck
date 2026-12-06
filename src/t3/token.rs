@@ -1,20 +1,17 @@
-//! First run: sign in to T3 Code and write a starting deck.toml.
+//! BareDeck's T3 Code token: issued by T3 Code's own command line into the
+//! deck's `token_file` when there is none, or when T3 Code rejects it.
 
 use std::{
+    fmt,
     fs::{self, DirBuilder, File, OpenOptions},
+    io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use toml_edit::DocumentMut;
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
-use super::deck::{self, DeckFile};
-
-/// The layout every new deck starts from, the same file the README points to.
-const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
-/// The token file a new deck names, beside deck.toml.
-pub const TOKEN_FILE: &str = "token";
+use super::read_token_file;
 
 /// T3 Code's own command line, which the desktop app installs (launcherPath
 /// in T3 Code's apps/desktop/src/app/DesktopCliShim.ts).
@@ -27,9 +24,92 @@ pub fn t3_command() -> Result<PathBuf> {
 /// Shown when T3 Code's command line is not installed yet.
 pub const NO_T3: &str = "Open T3 Code once, then try again.";
 
+/// T3 Code refused the token: HTTP 401 or 403 from its ticket endpoint.
+#[derive(Debug)]
+pub struct Rejected(pub u16);
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "websocket-ticket POST returned HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// Whether `error`, from reading `token_file`, says there is no token file
+/// at all. A dangling link, a file that can't be opened or one that isn't
+/// private is not missing, and is never replaced.
+pub fn missing(error: &anyhow::Error, token_file: &Path) -> bool {
+    error
+        .root_cause()
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        && matches!(token_file.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+/// The T3 Code connection's tokens: it issues one when the token file is
+/// missing, and one replacement for a token T3 Code rejects. A token it
+/// issued that is rejected too is reported, not replaced, until the token
+/// file changes.
+pub struct Tokens {
+    /// T3 Code's command line, `t3_command()` outside tests.
+    t3: Result<PathBuf>,
+    /// The token BareDeck issued last, which is not replaced again.
+    issued: Option<String>,
+}
+
+impl Tokens {
+    pub fn new(t3: Result<PathBuf>) -> Self {
+        Self { t3, issued: None }
+    }
+
+    /// A WebSocket ticket from `request`, which T3 Code answers with
+    /// `Rejected` for a token it refuses.
+    pub fn ticket(
+        &mut self,
+        token_file: &Path,
+        request: impl Fn(&str) -> Result<String>,
+    ) -> Result<String> {
+        let token = match read_token_file(token_file) {
+            Ok(token) => token,
+            Err(error) if missing(&error, token_file) => self.issue(token_file)?,
+            Err(error) => return Err(error),
+        };
+        match request(&token) {
+            Err(error)
+                if error.downcast_ref::<Rejected>().is_some()
+                    && self.issued.as_ref() != Some(&token) =>
+            {
+                let token = self.issue(token_file)?;
+                request(&token)
+            }
+            result => result,
+        }
+    }
+
+    fn issue(&mut self, token_file: &Path) -> Result<String> {
+        // A link is managed elsewhere (a secrets manager, say): replacing it
+        // with a plain file would cut it off from what writes it.
+        if token_file
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            bail!(
+                "T3 Code rejected the token, and {} is a link, so BareDeck leaves it to what manages it",
+                token_file.display()
+            );
+        }
+        let t3 = self.t3.as_ref().map_err(|error| anyhow!("{error:#}"))?;
+        issue_token(t3, token_file)?;
+        let token = read_token_file(token_file)?;
+        self.issued = Some(token.clone());
+        Ok(token)
+    }
+}
+
 /// Asks T3 Code for a token and writes it to `token`, mode 0600. The token
-/// goes from t3's standard output straight into the file: it is never held in
-/// the window's memory, shown, logged or passed as an argument.
+/// goes from t3's standard output straight into the file: it is never passed
+/// as an argument, shown or logged.
 pub fn issue_token(t3: &Path, token: &Path) -> Result<()> {
     if !t3.is_file() {
         bail!(NO_T3);
@@ -106,33 +186,13 @@ fn write_token(t3: &Path, partial: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes a new deck.toml with the example layout, its comments, and the
-/// token file beside it.
-pub fn write_default_config(path: &Path, start_at_login: bool) -> Result<DeckFile> {
-    ensure!(!path.exists(), "{} already exists", path.display());
-    let mut document: DocumentMut = EXAMPLE.parse().context("parse the example deck")?;
-    let token_file = document["token_file"]
-        .as_value_mut()
-        .context("the example deck has no token_file")?;
-    let decor = token_file.decor().clone();
-    *token_file = TOKEN_FILE.into();
-    *token_file.decor_mut() = decor;
-    if start_at_login {
-        document["start_at_login"] = toml_edit::value(true);
-    }
-    deck::write_atomically(path, &document.to_string())?;
-    DeckFile::load(path)
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::config::Config;
-
     use super::*;
 
     fn scratch(name: &str) -> Result<PathBuf> {
         let directory =
-            std::env::temp_dir().join(format!("baredeck-window-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("baredeck-token-{name}-{}", std::process::id()));
         if directory.exists() {
             fs::remove_dir_all(&directory)?;
         }
@@ -176,7 +236,7 @@ mod tests {
         }
         assert!(!directory.join("deck/token.new").exists());
         // The daemon's own reader accepts it.
-        assert_eq!(crate::t3::read_token_file(&token)?, "fake-token-for-tests");
+        assert_eq!(read_token_file(&token)?, "fake-token-for-tests");
         Ok(())
     }
 
@@ -187,19 +247,6 @@ mod tests {
         let error = issue_token(&directory.join("t3"), &token).unwrap_err();
         assert_eq!(error.to_string(), NO_T3);
         assert!(!token.exists());
-        Ok(())
-    }
-
-    #[test]
-    fn default_config_loads_and_keeps_the_example_comments() -> Result<()> {
-        let directory = scratch("default")?;
-        let path = directory.join("deck.toml");
-        write_default_config(&path, true)?;
-        let text = fs::read_to_string(&path)?;
-        assert!(text.contains("# Five keys per row, left to right."));
-        let config = Config::load(&path)?;
-        assert_eq!(config.token_file, directory.join(TOKEN_FILE));
-        assert!(config.start_at_login);
         Ok(())
     }
 }

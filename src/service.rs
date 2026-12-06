@@ -9,7 +9,10 @@
 //! a launchd agent on macOS, a systemd user unit on Linux, and a `Run` registry
 //! value on Windows.
 
-use std::path::Path;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 
@@ -54,13 +57,14 @@ pub fn apply(program: &Path, config: &Path, wanted: bool) -> Result<LoginItem> {
     // the config path as given, which may be a symlink.
     let config = std::path::absolute(config)
         .with_context(|| format!("find the config at {}", config.display()))?;
+    let program = lasting_program(program);
     let installed = platform::installed_definition()?;
     if installed.is_none()
         && let Some(other) = platform::other_agent()?
     {
         return Ok(LoginItem::Other(other));
     }
-    let desired = platform::definition(program, &config)?;
+    let desired = platform::definition(&program, &config)?;
     let headless = installed.as_deref().is_some_and(platform::runs_headless);
     let item = match plan(installed.as_deref(), &desired, &config, wanted) {
         Plan::Other => LoginItem::Other("its login item for another deck file".into()),
@@ -107,6 +111,31 @@ pub fn replace_headless(
     apply(program, config, true).map(drop)
 }
 
+/// The path the login item names for `program`. Homebrew installs each
+/// version in `<prefix>/Cellar/<name>/<version>`, links `<prefix>/opt/<name>`
+/// to the current one, and deletes the old version on `brew upgrade`; a login
+/// item naming the Cellar would then start nothing. A program in the Cellar is
+/// named by its `opt` path instead, when that path is the same file.
+fn lasting_program(program: &Path) -> PathBuf {
+    let parts: Vec<Component> = program.components().collect();
+    for (index, part) in parts.iter().enumerate() {
+        // Cellar, then the name, the version and at least one more part.
+        if part.as_os_str() != "Cellar" || parts.len() < index + 4 {
+            continue;
+        }
+        let mut opt: PathBuf = parts[..index].iter().collect();
+        opt.push("opt");
+        opt.push(parts[index + 1]);
+        opt.extend(&parts[index + 3..]);
+        if fs::canonicalize(&opt)
+            .is_ok_and(|same| fs::canonicalize(program).is_ok_and(|program| program == same))
+        {
+            return opt;
+        }
+    }
+    program.to_owned()
+}
+
 /// What `apply` does about BareDeck's own login item.
 #[derive(Debug, PartialEq, Eq)]
 enum Plan {
@@ -127,5 +156,45 @@ fn plan(installed: Option<&str>, desired: &str, config: &Path, wanted: bool) -> 
         Some(_) => Plan::Keep,
         None if wanted => Plan::Write,
         None => Plan::Keep,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn a_homebrew_program_is_named_by_its_opt_path_that_outlives_upgrades() -> Result<()> {
+        let prefix = std::env::temp_dir().join(format!("baredeck-homebrew-{}", std::process::id()));
+        if prefix.exists() {
+            fs::remove_dir_all(&prefix)?;
+        }
+        let inside = Path::new("BareDeck.app/Contents/MacOS/baredeck");
+        let version = |version: &str| prefix.join("Cellar/baredeck").join(version);
+        for installed in ["0.4.1", "0.5.0"] {
+            let program = version(installed).join(inside);
+            fs::create_dir_all(program.parent().context("program has a directory")?)?;
+            fs::write(&program, "")?;
+        }
+        let running = version("0.5.0").join(inside);
+        let opt = prefix.join("opt/baredeck");
+
+        // Before Homebrew links opt, the Cellar path is all there is.
+        assert_eq!(lasting_program(&running), running);
+
+        fs::create_dir_all(prefix.join("opt"))?;
+        symlink("../Cellar/baredeck/0.5.0", &opt)?;
+        assert_eq!(lasting_program(&running), opt.join(inside));
+
+        // opt links another version: the running program stays as it is.
+        let older = version("0.4.1").join(inside);
+        assert_eq!(lasting_program(&older), older);
+
+        // Any program outside a Cellar is unchanged.
+        let elsewhere = prefix.join("bin/baredeck");
+        assert_eq!(lasting_program(&elsewhere), elsewhere);
+        Ok(())
     }
 }

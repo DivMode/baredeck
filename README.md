@@ -140,8 +140,13 @@ baredeck                             # ~/.config/baredeck/deck.toml
 baredeck --config path/to/deck.toml
 ```
 
-Without a config, BareDeck offers a first-run setup that asks T3 Code for a
-token and writes a starting `deck.toml`. Then it drives the deck and shows its
+Without a config, BareDeck writes a starting `deck.toml`, from the example,
+with `token_file = "token"` and `start_at_login = true`. When the token file
+is missing, or T3 Code rejects the token, BareDeck runs T3 Code's own
+`~/.t3/bin/t3 auth session issue` and writes the new token there (mode 0600),
+so `deck.toml` is all there is to set up. A new token that T3 Code rejects
+too is logged, not replaced again, until the token file changes. Then it
+drives the deck and shows its
 window and an icon in the menu bar (macOS) or the system tray (Linux,
 Windows). The icon's menu says what the deck is doing (Deck connected, T3 Code
 offline, Stream Deck unplugged) and has Show BareDeck and Quit BareDeck.
@@ -161,9 +166,9 @@ with the AppIndicator extension show it; a desktop with no tray shows none.
 See [`docs/adr/0004-one-app.md`](docs/adr/0004-one-app.md).
 
 If the deck stays dark, the status line at the bottom of the window says why:
-a missing token, T3 Code not connected, or no Stream Deck (another app may be
-holding it). Run `baredeck` in a terminal to read the details, such as a
-refused token.
+a token file that can't be used, T3 Code not connected, or no Stream Deck
+(another app may be holding it). Run `baredeck` in a terminal to read the
+details, such as a refused token.
 
 ### Editing the deck
 
