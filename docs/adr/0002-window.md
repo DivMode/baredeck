@@ -16,6 +16,8 @@
 - Superseded in part: 2026-12-04, BareDeck is one app with a menu bar icon
   (#24). ADR 0004 replaces decisions 4, 7, 8 and 11 and the runtime half of
   decision 2.
+- Amended: 2026-12-06, the Settings screen writes `origin` (ADR 0005):
+  decision 5.
 
 ## Context
 
@@ -72,6 +74,9 @@ document the deck in its comments, like infrastructure as code.
    result goes to `deck.toml.new` beside the final target, which is then
    renamed over that file. `origin` and `token_file` are never rewritten, and the
    token file is never touched by Save.
+   *Amended in 0.6.0 (ADR 0005):* the Settings screen edits `origin`, which
+   Save writes or, for Automatic, removes. `token_file` is still never
+   rewritten, and Save still never touches the token file.
 6. **Never overwrite edits made elsewhere.** The window keeps the exact text it
    loaded. Save compares it with the file's current contents and refuses on any
    difference, offering "Reload from file". When the window becomes active

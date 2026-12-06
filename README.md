@@ -57,9 +57,9 @@ independent project that works with their hardware.
 ## Running it
 
 You need macOS, Linux or Windows, a 15-key Stream Deck MK.2, a Rust toolchain,
-and the T3 Code desktop app running on the same computer (it serves on
-`http://127.0.0.1:3773`). The easiest way in is to open BareDeck (below),
-which does steps 2 and 3 for you.
+and the T3 Code desktop app running on the same computer. BareDeck finds T3
+Code by itself. The easiest way in is to open BareDeck (below), which does
+steps 2 and 3 for you.
 
 1. Install BareDeck:
 
@@ -125,7 +125,16 @@ which does steps 2 and 3 for you.
    `~/.config/baredeck/deck.toml` and set `token_file = "token"`; a relative
    path is resolved beside the config, and `~/` is your home folder, so a
    deck kept in a shared repository can say `token_file =
-   "~/.config/baredeck/token"`. Use `[::1]` in `origin` for IPv6.
+   "~/.config/baredeck/token"`.
+
+   Leave `origin` unset, as the example does, and BareDeck finds T3 Code
+   automatically: each time it connects it reads the address T3 Code wrote
+   when it started, in `~/.t3/userdata/server-runtime.json`, so it follows T3
+   Code to a new port. BareDeck only reads that file. To use a fixed address
+   instead, set `origin = "http://127.0.0.1:3773"`, or `[::1]` for IPv6. Either
+   way the address must be plain `http` on this computer (a loopback
+   address); BareDeck refuses any other, from the file or from T3 Code's
+   runtime file, so the token never leaves the computer.
 4. Quit any other application using the Stream Deck, such as Elgato's app or
    OpenDeck, then open BareDeck (below).
 
@@ -149,8 +158,9 @@ too is logged, not replaced again, until the token file changes. Then it
 drives the deck and shows its
 window and an icon in the menu bar (macOS) or the system tray (Linux,
 Windows). Clicking the icon shows the window; right-clicking it opens its
-menu, which says what the deck is doing (Deck connected, T3 Code
-offline, Stream Deck unplugged) and has Show BareDeck and Quit BareDeck.
+menu, which says what the deck is doing (such as "Deck connected to
+127.0.0.1:3773 (automatic)", "T3 Code isn't running" or "Stream Deck
+unplugged") and has Show BareDeck and Quit BareDeck.
 
 Closing the window leaves the deck running, with the icon; on Linux the window
 minimizes instead. Show BareDeck, or opening BareDeck again, brings the
@@ -159,7 +169,7 @@ the button at the top right of the window, or Cmd-Q on macOS, clears the keys,
 turns the deck's backlight off and exits. An unplugged Stream Deck does not
 stop BareDeck: it finds the deck again within a few seconds of plugging it in.
 
-The window's "Show the icon in the menu bar" switch ("in the tray" on Linux
+The "Show the icon in the menu bar" switch in Settings ("in the tray" on Linux
 and Windows; `show_menu_bar_icon` in `deck.toml`) hides the icon. Without it,
 open BareDeck again to show the window, and quit with the window's button. On
 Linux the icon is a StatusNotifierItem: KDE, most other desktops and GNOME
@@ -167,25 +177,42 @@ with the AppIndicator extension show it; a desktop with no tray shows none.
 See [`docs/adr/0004-one-app.md`](docs/adr/0004-one-app.md).
 
 If the deck stays dark, the status line at the bottom of the window says why:
-a token file that can't be used, T3 Code not connected, or no Stream Deck
-(another app may be holding it). Run `baredeck` in a terminal to read the
+T3 Code not running, the address it connects to and why that failed, a token
+file that can't be used, or no Stream Deck (another app may be holding it).
+When connected it says which T3 Code, at which address, and whether that
+address was found automatically. Run `baredeck` in a terminal to read the
 details, such as a refused token.
 
 ### Editing the deck
 
 `deck.toml` is the deck. The window shows the 15 keys exactly as the Stream
 Deck draws them, live from T3 Code, explains what each key shows and does,
-and lets you change a key's type and the brightness. It has no settings of its
-own: everything it shows comes from the file, and everything it changes is a
-line you could also edit by hand.
+and lets you change a key's type. It has no settings of its own: everything
+it shows comes from the file, and everything it changes is a line you could
+also edit by hand.
 
-Edits show on the Stream Deck as you make them; Save writes them to
-`deck.toml`, changing only the edited values and keeping your comments and
-layout. Unsaved edits stay when you close the window, until you save them,
-reload the file or quit. If the file changed since the window read it, Save
-refuses and offers to reload it. The two switches, "Start when I log in" and
-the icon's, take effect and are written to the file as soon as you flip them,
-without Save.
+The Settings button at the top of the window opens the rest of `deck.toml`;
+"Back to the deck" returns to the keys:
+
+- **T3 Code.** Whether BareDeck is connected, to which T3 Code and where.
+  Address: Automatic finds T3 Code by itself and shows the address it found
+  (no `origin` line); Custom takes an address you type (`origin`), checked as
+  you type, and an address BareDeck can't use says why and can't be saved.
+  Reconnect connects to T3 Code again now, with the token file as it is,
+  instead of waiting for the next retry (up to 30 seconds). If T3 Code
+  rejects the token, BareDeck issues a new one, unless it issued that token
+  itself since it started.
+- **Startup.** "Start when I log in" and the icon's switch.
+- **Stream Deck.** Whether one is connected, and the brightness.
+
+Edits show on the Stream Deck as you make them, except the address, which
+BareDeck connects to once it is saved; Save writes them to `deck.toml`,
+changing only the edited values and keeping your comments and layout.
+Choosing Automatic removes the `origin` line. Unsaved edits stay when you
+close the window, until you save them, reload the file or quit. If the file
+changed since the window read it, Save refuses and offers to reload it. The
+two switches take effect and are written to the file as soon as you flip
+them, without Save. See [`docs/adr/0005-settings.md`](docs/adr/0005-settings.md).
 
 BareDeck checks the file every 500 ms and applies changes made in a text
 editor. If an edit is invalid or the file is temporarily unavailable, the deck
@@ -199,7 +226,7 @@ Windows, BareDeck closes the console window Windows gives it. See
 
 Nothing starts BareDeck at login unless you ask. Install it somewhere stable
 (Homebrew and `cargo install` both do), then turn on "Start when I log in" in
-the window, or put `start_at_login = true` in `deck.toml`. BareDeck applies the
+the window's Settings, or put `start_at_login = true` in `deck.toml`. BareDeck applies the
 setting whenever it loads the file: on, it adds a login item that starts
 `baredeck --hidden --config <your deck>`, the deck and the icon without the
 window; off, or with no line, it removes it. The login item runs the BareDeck
@@ -321,5 +348,7 @@ Third-party material, with its license text in [`LICENSES/`](LICENSES):
   Martinez ([MIT](LICENSES/turnkey.txt)).
 - The control key glyphs follow Lucide icons, as Turnkey's do
   ([ISC](LICENSES/lucide.txt)).
+- The address field in Settings adapts GPUI's text input example,
+  copyright Zed Industries, Inc. ([Apache-2.0](LICENSES/gpui.txt)).
 - Attention, usage pooling and protocol rules follow T3 Code, copyright T3
   Tools Inc. ([MIT](LICENSES/t3code.txt)).

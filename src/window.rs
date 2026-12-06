@@ -4,6 +4,7 @@
 //! the deck off.
 
 mod deck;
+mod input;
 mod keys;
 mod tray;
 mod ui;
@@ -94,6 +95,7 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
             eprintln!("Could not keep BareDeck running without its window: {error:#}");
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.bind_keys(input::bindings());
         #[cfg(target_os = "macos")]
         {
             cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);

@@ -21,7 +21,9 @@ pub const KEYS: usize = 15;
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub origin: String,
+    /// T3 Code's address. `None`, the default, finds it at each connect in
+    /// the runtime file T3 Code writes when it starts.
+    pub origin: Option<String>,
     pub token_file: PathBuf,
     pub brightness: u8,
     /// Whether BareDeck starts at login. The app makes its login item match it
@@ -85,39 +87,7 @@ impl Config {
         let text = std::str::from_utf8(bytes).context("read deck config as UTF-8")?;
         let mut config: Self = toml::from_str(text).context("parse deck config")?;
         ensure!(config.brightness <= 100, "brightness must be in 0..=100");
-        let origin: Uri = config.origin.parse().context("parse T3 Code origin")?;
-        ensure!(
-            origin.scheme_str() == Some("http")
-                && origin.path() == "/"
-                && origin.query().is_none()
-                && !config.origin.contains(['@', '#']),
-            "origin must be a plain HTTP loopback origin"
-        );
-        let authority = origin.authority().context("T3 Code origin has no host")?;
-        let host = authority.host();
-        // port() reports both absent and malformed ports as None. Only an
-        // authority containing just the host can use the HTTP default.
-        let port = if authority.as_str() == host {
-            80
-        } else {
-            authority
-                .port()
-                .filter(|port| {
-                    port.as_u16() > 0 && port.as_str().bytes().all(|byte| byte.is_ascii_digit())
-                })
-                .context("invalid T3 Code origin port")?
-                .as_u16()
-        };
-        let ip = if host == "localhost" {
-            // Use a numeric address before either client can resolve the host.
-            Ipv4Addr::LOCALHOST.into()
-        } else {
-            host.trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .context("origin must use a loopback address")?
-        };
-        ensure!(ip.is_loopback(), "origin must use a loopback address");
-        config.origin = format!("http://{}", SocketAddr::new(ip, port));
+        config.origin = config.origin.as_deref().map(loopback_origin).transpose()?;
         // An empty path would resolve to the config's directory.
         ensure!(
             !config.token_file.as_os_str().is_empty(),
@@ -130,6 +100,46 @@ impl Config {
         )?;
         Ok(config)
     }
+}
+
+/// T3 Code's address as BareDeck connects to it: `origin`, which must be a
+/// plain HTTP origin on a loopback address, with the host as a numeric IP.
+/// deck.toml's `origin` and the one in T3 Code's runtime file both go
+/// through here, so neither can point the token anywhere else.
+pub fn loopback_origin(origin: &str) -> Result<String> {
+    let uri: Uri = origin.parse().context("parse T3 Code origin")?;
+    ensure!(
+        uri.scheme_str() == Some("http")
+            && uri.path() == "/"
+            && uri.query().is_none()
+            && !origin.contains(['@', '#']),
+        "origin must be a plain HTTP loopback origin"
+    );
+    let authority = uri.authority().context("T3 Code origin has no host")?;
+    let host = authority.host();
+    // port() reports both absent and malformed ports as None. Only an
+    // authority containing just the host can use the HTTP default.
+    let port = if authority.as_str() == host {
+        80
+    } else {
+        authority
+            .port()
+            .filter(|port| {
+                port.as_u16() > 0 && port.as_str().bytes().all(|byte| byte.is_ascii_digit())
+            })
+            .context("invalid T3 Code origin port")?
+            .as_u16()
+    };
+    let ip = if host == "localhost" {
+        // Use a numeric address before either client can resolve the host.
+        Ipv4Addr::LOCALHOST.into()
+    } else {
+        host.trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .context("origin must use a loopback address")?
+    };
+    ensure!(ip.is_loopback(), "origin must use a loopback address");
+    Ok(format!("http://{}", SocketAddr::new(ip, port)))
 }
 
 /// Why a read failed, as far as telling one failure from the next needs.
@@ -321,6 +331,26 @@ mod tests {
         // Only `~` itself is the home directory, never `~name`.
         assert_eq!(resolve("~other/token")?, Path::new("/decks/~other/token"));
         assert!(resolve_token_file(Path::new("~/token"), config, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn origin_is_automatic_when_absent_and_checked_when_set() -> Result<()> {
+        let path = Path::new("/decks/deck.toml");
+        let deck = |origin: &str| {
+            let mut text = format!("{origin}token_file = \"token\"\nbrightness = 60\nkeys = [");
+            text.push_str(&"{ type = \"empty\" },".repeat(KEYS));
+            text.push_str("]\n");
+            Config::parse(path, text.as_bytes())
+        };
+        assert_eq!(deck("")?.origin, None);
+        assert_eq!(
+            deck("origin = \"http://localhost:3773\"\n")?
+                .origin
+                .as_deref(),
+            Some("http://127.0.0.1:3773")
+        );
+        assert!(deck("origin = \"http://192.168.1.2:3773\"\n").is_err());
         Ok(())
     }
 

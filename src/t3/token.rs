@@ -1,5 +1,6 @@
 //! BareDeck's T3 Code token: issued by T3 Code's own command line into the
-//! deck's `token_file` when there is none, or when T3 Code rejects it.
+//! deck's `token_file` when there is none, or when T3 Code rejects it; and
+//! where T3 Code keeps its command line and its runtime file.
 
 use std::{
     fmt,
@@ -21,8 +22,18 @@ pub fn t3_command() -> Result<PathBuf> {
     Ok(home.join(".t3").join("bin").join(name))
 }
 
+/// T3 Code's runtime file, which it writes each time it starts, with the
+/// address it serves on. BareDeck only reads it.
+pub fn server_runtime_file() -> Result<PathBuf> {
+    let home = std::env::home_dir().context("the home directory is unknown")?;
+    Ok(home
+        .join(".t3")
+        .join("userdata")
+        .join("server-runtime.json"))
+}
+
 /// Shown when T3 Code's command line is not installed yet.
-pub const NO_T3: &str = "Open T3 Code once, then try again.";
+pub const NO_T3: &str = "Open T3 Code once so BareDeck can connect.";
 
 /// T3 Code refused the token: HTTP 401 or 403 from its ticket endpoint.
 #[derive(Debug)]

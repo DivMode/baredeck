@@ -35,6 +35,9 @@ pub enum Command {
     /// Show this config from now on: the window's edits as they are made, or
     /// deck.toml after it changed.
     Use(Config),
+    /// Connect to T3 Code again now, with the token file as it is, rather
+    /// than when the next retry is due.
+    Reconnect,
     /// Clear every key, turn the brightness to 0 and stop.
     Quit,
 }
@@ -44,6 +47,8 @@ pub enum Command {
 pub struct State {
     /// What T3 Code shows now; `None` while it is not connected.
     pub view: Option<View>,
+    /// Where the deck reaches T3 Code, or why it can't.
+    pub link: t3::Link,
     /// Whether a Stream Deck MK.2 is open.
     pub device: bool,
 }
@@ -128,6 +133,12 @@ pub async fn run(
                 state.send_modify(|state| state.view = shown);
                 used
             }
+            result = t3.links.changed() => {
+                result.context("T3 Code socket reader stopped")?;
+                let link = t3.links.borrow_and_update().clone();
+                state.send_modify(|state| state.link = link);
+                Ok(())
+            }
             button = next_button(&mut device) => match button {
                 Some(Ok(event)) => {
                     press(event, &t3);
@@ -156,6 +167,13 @@ pub async fn run(
             },
             command = commands.recv() => match command {
                 Some(Command::Use(next)) => reconfigure(next, &mut config, &mut t3, &tokens, &mut device, &state)?,
+                Some(Command::Reconnect) => {
+                    connect_again(&config, &mut t3, &tokens, &state)?;
+                    match device.as_mut() {
+                        Some((controller, _)) => controller.update(None, Instant::now()),
+                        None => Ok(()),
+                    }
+                }
                 Some(Command::Quit) | None => {
                     if let Some((controller, _)) = device.as_mut()
                         && let Err(error) = controller.turn_off(Instant::now())
@@ -223,12 +241,12 @@ fn reconfigure<D: Deck>(
     device: &mut Option<(Controller<D>, ButtonEvents)>,
     state: &watch::Sender<State>,
 ) -> Result<Result<()>> {
+    // A change of `origin` includes one between automatic (`None`) and set.
     let reconnect = next.origin != config.origin
         || next.token_file != config.token_file
         || t3::subscriptions(&next) != t3::subscriptions(config);
     if reconnect {
-        *t3 = t3::watch(next.clone(), Arc::clone(tokens))?;
-        state.send_modify(|state| state.view = None);
+        connect_again(&next, t3, tokens, state)?;
     }
     let used = match device.as_mut() {
         Some((controller, _)) => {
@@ -250,6 +268,22 @@ fn reconfigure<D: Deck>(
     };
     *config = next;
     Ok(used)
+}
+
+/// Replaces the T3 Code connection with a new one for `config`, which shows
+/// nothing until it connects.
+fn connect_again(
+    config: &Config,
+    t3: &mut t3::Connection,
+    tokens: &Arc<Mutex<t3::Tokens>>,
+    state: &watch::Sender<State>,
+) -> Result<()> {
+    *t3 = t3::watch(config.clone(), Arc::clone(tokens))?;
+    state.send_modify(|state| {
+        state.view = None;
+        state.link = t3::Link::default();
+    });
+    Ok(())
 }
 
 fn press(event: ButtonEvent, t3: &t3::Connection) {
