@@ -365,7 +365,6 @@ pub struct Thread {
     pub settled_override: Option<String>,
     pub snoozed_until: Option<Stamp>,
     pub snoozed_at: Option<Stamp>,
-    pub limit_recovery: Option<Recovery>,
 }
 
 pub struct WireStamp {
@@ -435,9 +434,6 @@ impl OptionValue {
         }
     }
 }
-
-#[derive(Deserialize)]
-pub struct Recovery {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
