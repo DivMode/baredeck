@@ -661,7 +661,120 @@ impl Focusable for TextInput {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
     use super::*;
+
+    /// A window on GPUI's test platform holding only the field, focused, with
+    /// its keys bound as the app binds them.
+    fn field(cx: &mut TestAppContext) -> (Entity<TextInput>, &mut VisualTestContext) {
+        cx.update(|cx| cx.bind_keys(bindings()));
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("", cx));
+        cx.focus(&input);
+        (input, cx)
+    }
+
+    /// The field's text and selection, in bytes. Fails unless the selection
+    /// lies on character boundaries.
+    fn state(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> (String, Range<usize>) {
+        input.read_with(cx, |input, _| {
+            let text = input.content.to_string();
+            let selection = input.selected_range.clone();
+            assert!(
+                text.is_char_boundary(selection.start) && text.is_char_boundary(selection.end),
+                "selection {selection:?} splits a character of {text:?}"
+            );
+            (text, selection)
+        })
+    }
+
+    #[gpui::test]
+    fn typing_puts_text_at_the_cursor(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        cx.simulate_input("http://127.0.0.1:3773");
+        assert_eq!(state(&input, cx), ("http://127.0.0.1:3773".into(), 21..21));
+        cx.simulate_keystrokes("left left left");
+        cx.simulate_input("8");
+        assert_eq!(state(&input, cx), ("http://127.0.0.1:38773".into(), 19..19));
+    }
+
+    #[gpui::test]
+    fn select_all_then_typing_replaces_the_text(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        cx.simulate_input("http://localhost:80");
+        cx.simulate_keystrokes("secondary-a");
+        assert_eq!(state(&input, cx), ("http://localhost:80".into(), 0..19));
+        cx.simulate_input("http://127.0.0.1:3773");
+        assert_eq!(state(&input, cx), ("http://127.0.0.1:3773".into(), 21..21));
+    }
+
+    #[gpui::test]
+    fn backspace_and_delete_remove_whole_characters(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        // 1, 2, 3, 4 and 1 bytes.
+        cx.simulate_input("aéｈ😀b");
+        assert_eq!(state(&input, cx), ("aéｈ😀b".into(), 11..11));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(state(&input, cx), ("aéｈ😀".into(), 10..10));
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(state(&input, cx), ("aéｈ".into(), 6..6));
+        cx.simulate_keystrokes("left delete");
+        assert_eq!(state(&input, cx), ("aé".into(), 3..3));
+        cx.simulate_keystrokes("left backspace");
+        assert_eq!(state(&input, cx), ("é".into(), 0..0));
+        cx.simulate_keystrokes("backspace delete delete");
+        assert_eq!(state(&input, cx), (String::new(), 0..0));
+    }
+
+    #[gpui::test]
+    fn arrows_home_and_end_move_by_character(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        // 1, 2 and 4 bytes: 7 in all.
+        cx.simulate_input("aé😀");
+        let cursor = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            state(&input, cx).1
+        };
+        assert_eq!(cursor("home", cx), 0..0);
+        assert_eq!(cursor("left", cx), 0..0);
+        assert_eq!(cursor("right", cx), 1..1);
+        assert_eq!(cursor("right", cx), 3..3);
+        assert_eq!(cursor("right", cx), 7..7);
+        assert_eq!(cursor("right", cx), 7..7);
+        assert_eq!(cursor("left", cx), 3..3);
+        assert_eq!(cursor("home end", cx), 7..7);
+    }
+
+    #[gpui::test]
+    fn a_composition_after_non_ascii_text_commits_where_it_was_marked(cx: &mut TestAppContext) {
+        let (input, cx) = field(cx);
+        // 2 UTF-16 units, 4 bytes.
+        cx.simulate_input("😀");
+        // What an input method sends while composing かな, then 仮名: each
+        // replaces the marked text. The second selects な, UTF-16 unit 1..2
+        // within the composed text.
+        let (marked, selected) = input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "か", None, window, cx);
+            input.replace_and_mark_text_in_range(None, "かな", Some(1..2), window, cx);
+            (
+                input.marked_text_range(window, cx),
+                input
+                    .selected_text_range(false, window, cx)
+                    .map(|selection| selection.range),
+            )
+        });
+        assert_eq!(state(&input, cx), ("😀かな".into(), 7..10));
+        assert_eq!((marked, selected), (Some(2..4), Some(3..4)));
+
+        input.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "仮名", window, cx);
+        });
+        assert_eq!(state(&input, cx), ("😀仮名".into(), 10..10));
+        assert_eq!(
+            input.read_with(cx, |input, _| input.marked_range.clone()),
+            None
+        );
+    }
 
     #[test]
     fn a_composed_selection_is_counted_within_the_composed_text() {

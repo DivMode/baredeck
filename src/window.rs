@@ -106,7 +106,7 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
             }]);
         }
         tray::forward_events(requests);
-        let view = cx.new(|cx| ui::AppView::new(path, program, cx));
+        let view = cx.new(|cx| ui::AppView::new(path, program, ui::Effects::real(), cx));
         let closed = view.clone();
         cx.on_window_closed(move |cx| {
             let gone = closed.read(cx).window.is_some_and(|handle| {

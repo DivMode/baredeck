@@ -89,6 +89,25 @@ impl Running {
         })
     }
 
+    /// A deck with no thread, for the window's tests: they read the commands
+    /// sent to it and publish its state. With no thread to wait for, `stop`
+    /// returns at once.
+    #[cfg(test)]
+    pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<Command>, watch::Sender<State>) {
+        let (commands, received) = mpsc::unbounded_channel();
+        let (publish, state) = watch::channel(State::default());
+        let (_, finished) = std_mpsc::channel::<()>();
+        (
+            Self {
+                commands,
+                state,
+                finished,
+            },
+            received,
+            publish,
+        )
+    }
+
     /// Turns the Stream Deck off and waits, at most `limit`, for the deck's
     /// thread to finish.
     pub fn stop(self, limit: Duration) {
