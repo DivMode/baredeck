@@ -18,7 +18,7 @@ use crate::{
     render::Renderer,
     service::{self, LoginItem},
     state::Face,
-    t3::{self, Address, NOT_RUNNING, token::NO_T3},
+    t3,
 };
 use anyhow::Result;
 use gpui::{
@@ -31,7 +31,9 @@ use gpui::{
 use super::{
     deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, same_key, writable},
     input::{self, TextInput},
-    keys, tray,
+    keys,
+    status::{self, Facts, File, Status},
+    tray,
 };
 
 /// Each key image pixel becomes a 3×3 block: 216 pixels, shown at 108 points,
@@ -88,7 +90,8 @@ pub struct AppView {
     _following: Option<Task<()>>,
     /// Why there is no deck, when it stopped or could not start.
     deck_error: Option<String>,
-    /// Why this deck's token can't reach T3 Code, when it can't.
+    /// The error that stops this deck's token reaching T3 Code, if any; the
+    /// status module words it.
     token_problem: Option<String>,
     /// How long the `deck.toml` thread's read has been outstanding; `None`
     /// when the thread could not start.
@@ -113,7 +116,8 @@ pub struct AppView {
 /// What the `deck.toml` thread makes of the file each time it changes.
 struct Loaded {
     file: DeckFile,
-    /// Why this deck's token can't reach T3 Code, when it can't.
+    /// The error that stops this deck's token reaching T3 Code, if any; the
+    /// status module words it.
     token_problem: Option<String>,
 }
 
@@ -419,7 +423,7 @@ impl AppView {
     fn show(&mut self, state: deck::State, cx: &mut Context<Self>) {
         let before = (self.status(), self.state.link.clone());
         self.state = state;
-        // Redraw only when a face, the status line or the address changed.
+        // Redraw only when a face, a status sentence or the address changed.
         if self.refresh_images(None, cx) || (self.status(), self.state.link.clone()) != before {
             cx.notify();
         }
@@ -429,130 +433,29 @@ impl AppView {
     /// The icon's menu says what the deck is doing.
     fn show_status(&self) {
         if let Some(tray) = &self.tray {
-            tray.set_status(&self.short_status());
+            tray.set_status(&self.status().short);
         }
     }
 
-    fn short_status(&self) -> String {
-        let link = &self.state.link;
-        match &self.screen {
-            _ if self.waiting => "Waiting to read deck.toml".into(),
-            Screen::Reading => "Reading deck.toml".into(),
-            Screen::Broken(_) if self.deck.is_none() => "deck.toml has a problem".into(),
-            _ if self.deck.is_none() => "Deck stopped".into(),
-            _ if !self.state.device => "Stream Deck unplugged".into(),
-            _ => match (&self.state.view, &link.address) {
-                (Some(_), Some(address)) => format!(
-                    "Deck connected to {} ({})",
-                    host(address),
-                    if address.automatic {
-                        "automatic"
-                    } else {
-                        "custom"
-                    }
-                ),
-                (Some(_), None) => "Deck connected".into(),
-                _ if link.problem.as_deref() == Some(NOT_RUNNING) => "T3 Code isn't running".into(),
-                (None, Some(address)) => format!(
-                    "T3 Code offline at {} ({})",
-                    host(address),
-                    if address.automatic {
-                        "automatic"
-                    } else {
-                        "custom"
-                    }
-                ),
-                (None, None) => "T3 Code offline".into(),
+    /// Everything BareDeck says about itself, from the facts as they are now.
+    fn status(&self) -> Status {
+        status::describe(&Facts {
+            path: &self.path,
+            file: match &self.screen {
+                Screen::Reading => File::Reading,
+                Screen::Broken(_) => File::Broken,
+                Screen::Deck(screen) => File::Loaded {
+                    custom: screen.file.config.origin.is_some(),
+                },
             },
-        }
-    }
-
-    /// One line on the deck and T3 Code, in plain words, and whether all is
-    /// well.
-    fn status(&self) -> (String, bool) {
-        if self.waiting {
-            return (format!("{}.", self.waiting_message()), false);
-        }
-        if let Some(error) = &self.deck_error {
-            return (format!("The deck is not running: {error}."), false);
-        }
-        let (t3, connected) = self.t3_status();
-        if self.state.device {
-            (t3, connected)
-        } else {
-            (format!("{t3} {}", self.device_status()), false)
-        }
-    }
-
-    /// The deck's T3 Code connection in plain words, and whether it is
-    /// connected.
-    fn t3_status(&self) -> (String, bool) {
-        let link = &self.state.link;
-        if self.state.view.is_some() {
-            let line = match &link.address {
-                Some(address) => format!(
-                    "Connected to T3 Code {}at {} ({}).",
-                    address
-                        .version
-                        .as_ref()
-                        .map_or(String::new(), |version| format!("{version} ")),
-                    address.origin,
-                    found_how(address)
-                ),
-                None => "Connected to T3 Code.".into(),
-            };
-            return (line, true);
-        }
-        if let Some(problem) = &self.token_problem {
-            return (problem.clone(), false);
-        }
-        let line = match (&link.problem, &link.address) {
-            (Some(problem), _) if problem == NOT_RUNNING || problem == NO_T3 => problem.clone(),
-            (Some(problem), Some(address)) => sentence(format!(
-                "Can't reach T3 Code at {} ({}): {problem}",
-                address.origin,
-                found_how(address)
-            )),
-            (Some(problem), None) => sentence(problem.clone()),
-            (None, Some(address)) => format!(
-                "Connecting to T3 Code at {} ({})…",
-                address.origin,
-                found_how(address)
-            ),
-            (None, None) => "Connecting to T3 Code…".into(),
-        };
-        (line, false)
-    }
-
-    fn device_status(&self) -> &'static str {
-        if self.state.device {
-            "A Stream Deck MK.2 is connected."
-        } else {
-            "No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds."
-        }
-    }
-
-    /// What the Settings screen says under Automatic: the address the deck
-    /// found, or why there is none. Automatic chosen but not yet saved leaves
-    /// the deck on the saved address, so it says that.
-    fn found_address(&self) -> String {
-        if let Screen::Deck(screen) = &self.screen
-            && screen.file.config.origin.is_some()
-        {
-            return "Save to find T3 Code automatically.".into();
-        }
-        let link = &self.state.link;
-        match (&link.address, &link.problem) {
-            (Some(address), _) if address.automatic => match &address.version {
-                Some(version) => format!("Found T3 Code {version} at {}.", address.origin),
-                None => format!("Found T3 Code at {}.", address.origin),
-            },
-            (_, Some(problem)) if problem == NOT_RUNNING => {
-                "Not found: T3 Code isn't running.".into()
-            }
-            (None, Some(problem)) => sentence(format!("Not found: {problem}")),
-            _ => "Looking for T3 Code…".into(),
-        }
+            waiting: self.waiting,
+            deck_running: self.deck.is_some(),
+            deck_error: self.deck_error.as_deref(),
+            device: self.state.device,
+            connected: self.state.view.is_some(),
+            link: &self.state.link,
+            token_problem: self.token_problem.as_deref(),
+        })
     }
 
     /// Every 500 ms: says so while a read of deck.toml is taking long, and
@@ -566,7 +469,7 @@ impl AppView {
         if waiting != self.waiting {
             self.waiting = waiting;
             if waiting {
-                eprintln!("{}", self.waiting_message());
+                eprintln!("{}", self.status().waiting);
                 // Quit stays at hand while the read is stuck.
                 self.show_icon();
             }
@@ -574,10 +477,6 @@ impl AppView {
             cx.notify();
         }
         self.show_pending(cx);
-    }
-
-    fn waiting_message(&self) -> String {
-        format!("Waiting to read deck.toml ({})", self.path.display())
     }
 
     /// Shows or hides the icon as the deck file says; shown until a deck file
@@ -589,7 +488,7 @@ impl AppView {
         {
             self.tray = None;
         } else if self.tray.is_none() && self.tray_error.is_none() {
-            match tray::Tray::new(&self.short_status()) {
+            match tray::Tray::new(&self.status().short) {
                 Ok(tray) => self.tray = Some(tray),
                 Err(error) => {
                     eprintln!("Could not show the BareDeck icon: {error:#}");
@@ -930,37 +829,11 @@ fn shows_same(a: &DeckFile, b: &DeckFile) -> bool {
         && a.config.show_menu_bar_icon == b.config.show_menu_bar_icon
 }
 
-/// Why T3 Code won't accept this deck's token, in plain words. A missing
-/// token is no problem: the deck's T3 Code connection issues it.
+/// Why this deck's token file can't be used. A missing token is no problem:
+/// the deck's T3 Code connection issues it.
 fn token_problem(config: &Config) -> Option<String> {
     let error = t3::read_token_file(&config.token_file).err()?;
-    (!t3::token::missing(&error, &config.token_file))
-        .then(|| format!("The T3 Code token can't be used: {error:#}."))
-}
-
-/// Whether the deck found `address` itself or deck.toml names it.
-fn found_how(address: &Address) -> &'static str {
-    if address.automatic {
-        "found automatically"
-    } else {
-        "custom address"
-    }
-}
-
-/// `address` without its `http://`, for the icon's short menu line.
-fn host(address: &Address) -> &str {
-    address
-        .origin
-        .strip_prefix("http://")
-        .unwrap_or(&address.origin)
-}
-
-/// `text` ending as a sentence does.
-fn sentence(mut text: String) -> String {
-    if !text.ends_with(['.', '?', '!']) {
-        text.push('.');
-    }
-    text
+    (!t3::token::missing(&error, &config.token_file)).then(|| format!("{error:#}"))
 }
 
 // Drawing.
@@ -1105,7 +978,7 @@ impl Render for AppView {
                     .items_center()
                     .justify_center()
                     .child(if self.waiting {
-                        text(14., AMBER).child(self.waiting_message())
+                        text(14., AMBER).child(self.status().waiting)
                     } else {
                         text(14., MUTED).child("Reading deck.toml…")
                     })
@@ -1129,7 +1002,7 @@ impl Render for AppView {
                     .child(text(14., MUTED).child(
                         "Fix the file; BareDeck reads it again by itself. Until then the deck shows the last version that worked.",
                     ))
-                    .when(self.waiting, |this| this.child(text(14., AMBER).child(self.waiting_message())))
+                    .when(self.waiting, |this| this.child(text(14., AMBER).child(self.status().waiting)))
                     .into_any_element(),
             };
         // Settings and the way back, for a deck that loaded.
@@ -1249,7 +1122,10 @@ impl AppView {
 
     /// The status line at the bottom of the window.
     fn render_status(&self) -> impl IntoElement {
-        let (status, well) = self.status();
+        let status::Line {
+            text: status,
+            ok: well,
+        } = self.status().line;
         div()
             .h(px(34.))
             .flex_none()
@@ -1351,7 +1227,16 @@ impl AppView {
         let enabled = deck.writable;
 
         // T3 Code.
-        let (t3, connected) = self.t3_status();
+        let Status {
+            t3:
+                status::Line {
+                    text: t3,
+                    ok: connected,
+                },
+            found,
+            device,
+            ..
+        } = self.status();
         let custom = deck.edits.origin.is_some();
         let mut choices = div().flex().gap(px(6.));
         for (position, (name, choice)) in [("Automatic", false), ("Custom", true)]
@@ -1368,9 +1253,7 @@ impl AppView {
             choices = choices.child(pill);
         }
         let address: AnyElement = match &deck.edits.origin {
-            None => text(13., MUTED)
-                .child(self.found_address())
-                .into_any_element(),
+            None => text(13., MUTED).child(found).into_any_element(),
             Some(origin) if enabled => {
                 let hint = match loopback_origin(origin) {
                     Ok(_) => text(13., MUTED).child(
@@ -1558,10 +1441,7 @@ impl AppView {
                 .flex()
                 .flex_col()
                 .gap(px(14.))
-                .child(text(14., TEXT).child(match &self.deck_error {
-                    Some(error) => format!("The deck is not running: {error}."),
-                    None => self.device_status().into(),
-                }))
+                .child(text(14., TEXT).child(device))
                 .child(
                     div()
                         .flex()

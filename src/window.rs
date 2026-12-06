@@ -6,6 +6,7 @@
 mod deck;
 mod input;
 mod keys;
+mod status;
 mod tray;
 mod ui;
 
