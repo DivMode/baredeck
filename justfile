@@ -19,15 +19,15 @@ fmt-check:
 
 # The lint floor in Cargo.toml and clippy.toml, warnings as errors.
 clippy:
-    cargo clippy --all-targets --locked -- -D warnings
+    cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run the tests.
 test:
-    cargo test --locked
+    cargo test --workspace --locked
 
 # Vulnerabilities, licences and sources of every dependency (deny.toml).
 deny:
-    cargo deny check
+    cargo deny --workspace check
 
 # Dependencies Cargo.toml names but the code never uses.
 machete:

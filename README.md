@@ -395,6 +395,70 @@ Not yet supported: SVG images, image file paths in `setImage`, property
 inspectors, and installing plugins from GitHub. The design is ADR 0006
 ([pull request #36](https://github.com/DivMode/baredeck/pull/36)).
 
+#### UniFi plugin
+
+[`plugins/unifi`](plugins/unifi) is a plugin, `com.divmode.unifi`, that shows
+a UniFi Network console's status through its local Network Integration API. It
+asks only while one of its keys is on the deck, and only for what those keys
+show: the clients every 15 seconds, the WAN rate every 5, the gateway and
+devices every 30. A press fetches that key's figure at once. It speaks the
+protocol OpenDeck uses, but it has no property inspector yet, so its settings
+come only from BareDeck's `deck.toml`.
+
+| Action | Shows |
+| --- | --- |
+| `com.divmode.unifi.clients` | Connected clients; `settings = { kind = "wired" }` or `"wireless"` counts one kind (default `"all"`) |
+| `com.divmode.unifi.throughput` | The gateway's WAN download and upload rate, in bits per second |
+| `com.divmode.unifi.gateway` | The gateway's state, CPU and memory use |
+| `com.divmode.unifi.devices` | Adopted devices online out of the total, led by how many the console cannot reach |
+
+Build it and install the program beside its manifest (on Windows the program
+is `bin\baredeck-unifi.exe`):
+
+```sh
+cargo build --release -p baredeck-unifi
+mkdir -p ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/bin
+cp plugins/unifi/manifest.json ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/
+cp target/release/baredeck-unifi ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/bin/
+```
+
+```toml
+keys = [
+  { type = "plugin", action = "com.divmode.unifi.clients", settings = { kind = "wireless" } },
+  { type = "plugin", action = "com.divmode.unifi.throughput" },
+  # ...
+]
+
+[plugins."com.divmode.unifi"]
+console = "https://192.168.1.1"
+# The API key, in a file of its own: deck.toml may be in version control.
+api_key_file = "~/.config/baredeck/unifi-key"
+# Optional: a site id or internalReference (default: the "default" site).
+# site = "default"
+# Optional: the SHA-256 fingerprint the console's certificate must have.
+# certificate = "AB:CD:…"
+```
+
+Create the key in UniFi Network under Settings → Control Plane →
+Integrations. A key carries the role of the admin who creates it, so a key
+made by a read-only admin is the safest; the plugin only reads.
+
+UniFi consoles use a self-signed certificate, so the plugin pins it instead of
+checking it against a certificate authority. A `certificate` in `deck.toml`
+is the pin. Without one, the plugin trusts the certificate it meets first and
+saves its fingerprint in `pins`, keyed by the console's origin (such as
+`https://192.168.1.1`), in
+`~/.config/baredeck/plugin-state/com.divmode.unifi.json`; `pins` is the only
+thing the plugin saves. Each console gets its own pin, so pointing `console`
+at another console trusts that one on first use and keeps the others' pins.
+From then on any other certificate is refused and the key shows `CERT
+CHANGED`. If the console's certificate really changed, the plugin's log
+(`plugin-state/com.divmode.unifi.log`) gives the new fingerprint: set it as
+`certificate` in `deck.toml`, or remove that console's entry from `pins` to
+trust its next certificate on first use. Other faces say what is wrong: `NO CONSOLE`,
+`NO KEY`, `BAD KEY` (the console refused the key), `OFFLINE`, `NO SITE` and
+`NO GATEWAY`, with the detail in the log.
+
 ## Development
 
 `just check` runs what CI runs: formatting, Clippy with warnings as errors,

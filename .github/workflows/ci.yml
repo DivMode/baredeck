@@ -42,7 +42,7 @@ jobs:
       - name: Test
         run: just test
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --workspace
 
   # Compiles nothing, and deny.toml already covers every target platform, so
   # one runner is enough.
