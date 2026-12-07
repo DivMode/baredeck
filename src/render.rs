@@ -85,6 +85,24 @@ impl Renderer {
             Face::Control(control) => self.control(&mut tile, control),
             Face::ControlResult(label) => self.control_result(&mut tile, label),
             Face::ControlReview(review) => self.control_review(&mut tile, review),
+            Face::Working { working, waiting } if *waiting > 0 => {
+                self.panel(&mut tile, BLUE, false);
+                self.text(&mut tile, &working.to_string(), 32.0, (36, 34), 61.0, TEXT);
+                self.text(&mut tile, "WORKING", 10.0, (36, 48), 64.0, BLUE);
+                self.text(
+                    &mut tile,
+                    &format!("{waiting} WAITING"),
+                    10.0,
+                    (36, 63),
+                    64.0,
+                    MUTED,
+                );
+            }
+            Face::Working { working, .. } => {
+                self.panel(&mut tile, BLUE, false);
+                self.text(&mut tile, &working.to_string(), 42.0, (36, 44), 61.0, TEXT);
+                self.text(&mut tile, "WORKING", 11.0, (36, 61), 64.0, BLUE);
+            }
             Face::Count(state, count) => {
                 let (label, accent) = match state {
                     Count::Working => ("WORKING", BLUE),

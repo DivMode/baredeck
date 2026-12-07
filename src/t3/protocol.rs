@@ -359,6 +359,8 @@ pub struct Thread {
     pub has_actionable_proposed_plan: bool,
     #[serde(default)]
     pub pending_background_tasks: Vec<Task>,
+    #[serde(default)]
+    pub blocked_on_thread_wait: bool,
     pub updated_at: WireStamp,
     pub deleted_at: Option<Stamp>,
     pub archived_at: Option<Stamp>,

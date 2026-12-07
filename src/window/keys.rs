@@ -134,7 +134,7 @@ pub fn about(key: Key) -> About {
             let (name, shows) = match state {
                 Count::Working => (
                     "Working threads",
-                    "How many T3 Code threads are busy working right now.",
+                    "How many T3 Code threads are busy working right now, and under that how many are waiting on their background tasks, their subagents or another thread.",
                 ),
                 Count::Needs => (
                     "Threads that need you",
