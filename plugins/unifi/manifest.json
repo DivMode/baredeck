@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.divmode.unifi",
+  "Name": "UniFi Network",
+  "Version": "0.1.0.0",
+  "Author": "DivMode",
+  "Description": "Clients, WAN throughput, gateway load and device status from a UniFi Network console.",
+  "URL": "https://github.com/DivMode/baredeck",
+  "Category": "UniFi",
+  "Icon": "imgs/plugin",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.5" },
+  "OS": [
+    { "Platform": "mac", "MinimumVersion": "10.15" },
+    { "Platform": "windows", "MinimumVersion": "10" },
+    { "Platform": "linux", "MinimumVersion": "0" }
+  ],
+  "CodePath": "bin/baredeck-unifi",
+  "CodePathMac": "bin/baredeck-unifi",
+  "CodePathLin": "bin/baredeck-unifi",
+  "CodePathWin": "bin/baredeck-unifi.exe",
+  "Actions": [
+    {
+      "UUID": "com.divmode.unifi.clients",
+      "Name": "Clients",
+      "Tooltip": "Connected clients: set kind to all, wired or wireless",
+      "Icon": "imgs/clients",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/clients" }]
+    },
+    {
+      "UUID": "com.divmode.unifi.throughput",
+      "Name": "WAN throughput",
+      "Tooltip": "The gateway's WAN download and upload rate",
+      "Icon": "imgs/throughput",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/throughput" }]
+    },
+    {
+      "UUID": "com.divmode.unifi.gateway",
+      "Name": "Gateway",
+      "Tooltip": "The gateway's state, CPU and memory use",
+      "Icon": "imgs/gateway",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/gateway" }]
+    },
+    {
+      "UUID": "com.divmode.unifi.devices",
+      "Name": "Devices",
+      "Tooltip": "Adopted devices online out of the total",
+      "Icon": "imgs/devices",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/devices" }]
+    }
+  ]
+}

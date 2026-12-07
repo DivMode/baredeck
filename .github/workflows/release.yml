@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The tag matches the crate version
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "baredeck") | .version')
           test "v$version" = "$TAG" || { echo "tag $TAG does not match version $version"; exit 1; }
       - name: Draft the release
         run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes

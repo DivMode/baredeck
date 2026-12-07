@@ -90,13 +90,20 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 # window's tests.
 gpui = { version = "0.2.2", features = ["test-support"] }
 
-# The lint floor (see clippy.toml for the test exemptions). CI runs clippy
-# with -D warnings, so "warn" fails CI as well; it only keeps local
-# iteration going.
-[lints.rust]
+[lints]
+workspace = true
+
+# BareDeck and the plugins built beside it (plugins/).
+[workspace]
+members = [".", "plugins/unifi"]
+
+# The lint floor of every crate here (see clippy.toml for the test
+# exemptions). CI runs clippy with -D warnings, so "warn" fails CI as well;
+# it only keeps local iteration going.
+[workspace.lints.rust]
 unsafe_code = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 # Every unsafe block says why it is sound; every suppression says why.
 undocumented_unsafe_blocks = "deny"
 allow_attributes_without_reason = "deny"
