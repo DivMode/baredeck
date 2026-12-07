@@ -63,12 +63,21 @@ steps 2 and 3 for you.
 
 1. Install BareDeck:
 
-   - macOS and Linux, with Homebrew: `brew trust --tap divmode/tap`, then
-     `brew install divmode/tap/baredeck` (Homebrew loads formulae only from
-     taps you trust). On macOS this installs `BareDeck.app`; Spotlight and
-     Launchpad do not list a linked app, so to find it there copy it, again
-     after each upgrade:
-     `ditto "$(brew --prefix)/opt/baredeck/BareDeck.app" ~/Applications/BareDeck.app`
+   - macOS, with Homebrew: `brew trust --tap divmode/tap` (Homebrew loads
+     casks only from taps you trust), then
+     `brew install --cask divmode/tap/baredeck`. This puts `BareDeck.app` in
+     Applications and the `baredeck` command on your PATH. The app is not
+     notarized, so allow its first launch once in System Settings, Privacy &
+     Security, "Open Anyway"
+     ([Apple's instructions](https://support.apple.com/en-us/102445));
+     `brew upgrade` keeps that approval, quits the
+     running BareDeck and opens the new one. Installed with the formula before
+     0.6.1? Switch once: quit BareDeck, delete any copy you made in
+     `~/Applications`, run `brew uninstall --formula baredeck`, install the
+     cask and open BareDeck from Applications. To remove it with its login
+     item, use `brew uninstall --zap --cask baredeck`.
+   - Linux, with Homebrew: `brew trust --tap divmode/tap`, then
+     `brew install divmode/tap/baredeck`.
    - macOS, by hand: the macOS archives on the
      [releases page](https://github.com/DivMode/baredeck/releases) hold
      `BareDeck.app`; its command is `BareDeck.app/Contents/MacOS/baredeck`.
@@ -226,7 +235,7 @@ Windows, BareDeck closes the console window Windows gives it. See
 ### Start at login
 
 Nothing starts BareDeck at login unless you ask. Install it somewhere stable
-(Homebrew and `cargo install` both do), then turn on "Start when I log in" in
+(Homebrew's cask and formula and `cargo install` all do), then turn on "Start when I log in" in
 the window's Settings, or put `start_at_login = true` in `deck.toml`. BareDeck applies the
 setting whenever it loads the file: on, it adds a login item that starts
 `baredeck --hidden --config <your deck>`, the deck and the icon without the
