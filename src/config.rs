@@ -38,6 +38,10 @@ pub struct Config {
     /// Each plugin's global settings, by plugin UUID: `[plugins."<uuid>"]`.
     #[serde(default)]
     pub plugins: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+    /// The deck file this was read from, as an absolute path: plugins' saved
+    /// key settings are found by it.
+    #[serde(skip)]
+    pub file: PathBuf,
 }
 
 fn shown() -> bool {
@@ -115,6 +119,8 @@ impl Config {
             path,
             env::home_dir().as_deref().map(Path::as_os_str),
         )?;
+        // Lexical: it reads nothing from the file system.
+        config.file = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         Ok(config)
     }
 }

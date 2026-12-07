@@ -39,7 +39,10 @@ use tokio_tungstenite::tungstenite::{
     protocol::WebSocketConfig,
 };
 
-use super::{Action, Image, Plugin, protocol};
+use super::{
+    Action, Image, Plugin, protocol,
+    store::{Saved, Store},
+};
 use crate::{
     config::KEYS,
     device::Press,
@@ -101,10 +104,11 @@ pub struct Host {
 }
 
 enum Order {
-    Show(
-        Box<[Option<Slot>; KEYS]>,
-        BTreeMap<String, Map<String, Value>>,
-    ),
+    Show {
+        slots: Box<[Option<Slot>; KEYS]>,
+        globals: BTreeMap<String, Map<String, Value>>,
+        deck: String,
+    },
     Press {
         index: usize,
         press: Press,
@@ -112,15 +116,15 @@ enum Order {
 }
 
 impl Host {
-    pub fn start() -> Self {
-        Self::with_launcher(Arc::new(launch))
+    pub fn start(store: Store) -> Self {
+        Self::with_launcher(Arc::new(launch), store)
     }
 
-    pub fn with_launcher(launcher: Launcher) -> Self {
+    pub fn with_launcher(launcher: Launcher, store: Store) -> Self {
         let (orders, received) = mpsc::unbounded_channel();
         let (publish, faces) = watch::channel(Faces::default());
         tokio::spawn(async move {
-            if let Err(error) = run(received, publish, launcher).await {
+            if let Err(error) = run(received, publish, launcher, store).await {
                 eprintln!("The plugin host stopped: {error:#}");
             }
         });
@@ -128,13 +132,22 @@ impl Host {
     }
 
     /// Runs the plugins `slots` need, with `globals` from deck.toml's
-    /// `[plugins."<uuid>"]` tables.
-    pub fn show(&self, slots: [Option<Slot>; KEYS], globals: BTreeMap<String, Map<String, Value>>) {
+    /// `[plugins."<uuid>"]` tables, for the keys of the deck file `deck`.
+    pub fn show(
+        &self,
+        slots: [Option<Slot>; KEYS],
+        globals: BTreeMap<String, Map<String, Value>>,
+        deck: &std::path::Path,
+    ) {
         #[expect(
             clippy::let_underscore_must_use,
             reason = "the send fails only once the host task has stopped, which it reported then"
         )]
-        let _ = self.orders.send(Order::Show(Box::new(slots), globals));
+        let _ = self.orders.send(Order::Show {
+            slots: Box::new(slots),
+            globals,
+            deck: deck.to_string_lossy().into_owned(),
+        });
     }
 
     pub fn press(&self, index: usize, press: Press) {
@@ -150,18 +163,22 @@ async fn run(
     mut orders: mpsc::UnboundedReceiver<Order>,
     publish: watch::Sender<Faces>,
     launcher: Launcher,
+    store: Store,
 ) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .context("open the plugin socket")?;
     let port = listener.local_addr()?.port();
     let (events, mut received) = mpsc::unbounded_channel();
-    let mut host = State::new(port, launcher, events);
+    let mut host = State::new(port, launcher, store, events);
     loop {
         let wake = host.deadline();
         tokio::select! {
             order = orders.recv() => match order {
-                Some(Order::Show(slots, globals)) => host.show(*slots, globals, Instant::now()),
+                Some(Order::Show { slots, globals, deck }) => {
+                    host.deck = deck;
+                    host.show(*slots, globals, Instant::now());
+                }
                 Some(Order::Press { index, press }) => host.press(index, press),
                 None => break,
             },
@@ -209,6 +226,13 @@ enum Event {
     Closed {
         uuid: String,
         connection: u64,
+    },
+    /// A plugin's saved settings, read just before its program starts, so
+    /// they are in before it can register.
+    Loaded {
+        uuid: String,
+        run: u64,
+        saved: Saved,
     },
     Launched {
         uuid: String,
@@ -325,15 +349,18 @@ struct Instance {
 }
 
 impl Instance {
-    fn new(index: usize, slot: Slot) -> Self {
+    fn new(index: usize, slot: Slot, saved: Option<&Saved>, deck: &str) -> Self {
         let states = slot.info.states.len();
+        let context = format!("{index}.{}", slot.action);
         Self {
-            context: format!("{index}.{}", slot.action),
+            written: saved
+                .map(|saved| stored(saved, deck, &context))
+                .unwrap_or_default(),
+            context,
             slot,
             state: 0,
             titles: vec![None; states],
             images: vec![None; states],
-            written: Map::new(),
             alert: None,
             pressed: false,
         }
@@ -382,8 +409,8 @@ struct Running {
     /// Stops since it last ran steadily.
     failures: u32,
     stop: Option<oneshot::Sender<()>>,
-    /// What the plugin stored with `setGlobalSettings`.
-    written: Map<String, Value>,
+    /// What the plugin stored, for every deck; empty until read.
+    saved: Saved,
 }
 
 enum Phase {
@@ -401,6 +428,9 @@ enum Phase {
 struct State {
     port: u16,
     launcher: Launcher,
+    store: Store,
+    /// The deck file whose keys these are.
+    deck: String,
     events: mpsc::UnboundedSender<Event>,
     keys: [Option<Instance>; KEYS],
     plugins: HashMap<String, Running>,
@@ -412,10 +442,17 @@ struct State {
 }
 
 impl State {
-    fn new(port: u16, launcher: Launcher, events: mpsc::UnboundedSender<Event>) -> Self {
+    fn new(
+        port: u16,
+        launcher: Launcher,
+        store: Store,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Self {
         Self {
             port,
             launcher,
+            store,
+            deck: String::new(),
             events,
             keys: Default::default(),
             plugins: HashMap::new(),
@@ -456,7 +493,7 @@ impl State {
         let mut globals = self
             .plugins
             .get(uuid)
-            .map(|running| running.written.clone())
+            .map(|running| running.saved.global.clone())
             .unwrap_or_default();
         if let Some(chosen) = self.globals.get(uuid) {
             globals.extend(chosen.clone());
@@ -505,7 +542,11 @@ impl State {
                 self.send(&old.slot.plugin.uuid, old.event("willDisappear", index));
             }
             if let Some(next) = next {
-                let instance = Instance::new(index, next);
+                let saved = self
+                    .plugins
+                    .get(&next.plugin.uuid)
+                    .map(|running| &running.saved);
+                let instance = Instance::new(index, next, saved, &self.deck);
                 self.send(
                     &instance.slot.plugin.uuid,
                     instance.event("willAppear", index),
@@ -545,7 +586,7 @@ impl State {
                             phase: Phase::Paused { until: now },
                             failures: 0,
                             stop: None,
-                            written: Map::new(),
+                            saved: Saved::default(),
                         },
                     );
                     self.launch(&uuid, now);
@@ -568,11 +609,24 @@ impl State {
         running.phase = Phase::Starting { since: now };
         let plugin = Arc::clone(&running.plugin);
         let launcher = Arc::clone(&self.launcher);
+        let store = self.store.clone();
         let events = self.events.clone();
         let port = self.port;
         let uuid = uuid.to_owned();
-        // Starting a program reads its files, which can block.
+        // Reading the saved settings and starting a program read files, which
+        // can block.
         tokio::task::spawn_blocking(move || {
+            let saved = store.load(&uuid);
+            let loaded = Event::Loaded {
+                uuid: uuid.clone(),
+                run,
+                saved,
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only once the host has stopped, and then no plugin needs its settings"
+            )]
+            let _ = events.send(loaded);
             let info = protocol::info(&plugin.uuid, &plugin.version);
             let result = launcher(&plugin, port, &info).map_err(|error| format!("{error:#}"));
             #[expect(
@@ -673,6 +727,21 @@ impl State {
                     self.down(&uuid, "its connection closed", now);
                 }
             }
+            Event::Loaded { uuid, run, saved } => {
+                let Some(running) = self
+                    .plugins
+                    .get_mut(&uuid)
+                    .filter(|running| running.run == run)
+                else {
+                    return;
+                };
+                for instance in self.keys.iter_mut().flatten() {
+                    if instance.slot.plugin.uuid == uuid {
+                        instance.written = stored(&saved, &self.deck, &instance.context);
+                    }
+                }
+                running.saved = saved;
+            }
             Event::Launched { uuid, run, result } => {
                 let Some(running) = self
                     .plugins
@@ -772,8 +841,27 @@ impl State {
                 }
             }
             Command::SetSettings { context, payload } => {
-                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
-                    instance.written = object(payload);
+                let Some((index, instance)) = own_key(&mut self.keys, uuid, &context) else {
+                    return;
+                };
+                let written = object(payload);
+                instance.written = written.clone();
+                let hidden = overridden(&written, &instance.slot.settings);
+                let deck = self.deck.clone();
+                if let Some(running) = self.plugins.get_mut(uuid) {
+                    running
+                        .saved
+                        .keys
+                        .entry(deck)
+                        .or_default()
+                        .insert(context, written);
+                    self.store.save(uuid, running.saved.clone());
+                }
+                if let Some(field) = hidden {
+                    self.log_once(format!(
+                        "The plugin {uuid} saved `{field}` for key {index}, but deck.toml sets it \
+                         for that key, so deck.toml's value is the one used."
+                    ));
                 }
             }
             Command::GetSettings { context } => {
@@ -783,8 +871,17 @@ impl State {
                 }
             }
             Command::SetGlobalSettings { payload } => {
-                if let Some(running) = self.plugins.get_mut(uuid) {
-                    running.written = object(payload);
+                let Some(running) = self.plugins.get_mut(uuid) else {
+                    return;
+                };
+                running.saved.global = object(payload);
+                self.store.save(uuid, running.saved.clone());
+                let chosen = self.globals.get(uuid).cloned().unwrap_or_default();
+                if let Some(field) = overridden(&running.saved.global, &chosen) {
+                    self.log_once(format!(
+                        "The plugin {uuid} saved the global setting `{field}`, but deck.toml sets \
+                         it in [plugins.\"{uuid}\"], so deck.toml's value is the one used."
+                    ));
                 }
             }
             Command::GetGlobalSettings {} => {
@@ -944,6 +1041,24 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
+/// What a plugin saved for key `context` of deck file `deck`.
+fn stored(saved: &Saved, deck: &str, context: &str) -> Map<String, Value> {
+    saved
+        .keys
+        .get(deck)
+        .and_then(|keys| keys.get(context))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// A field a plugin saved with a value deck.toml replaces.
+fn overridden(written: &Map<String, Value>, chosen: &Map<String, Value>) -> Option<String> {
+    written
+        .iter()
+        .find(|(field, value)| chosen.get(*field).is_some_and(|chosen| chosen != *value))
+        .map(|(field, _)| field.clone())
+}
+
 /// Keeps plugins from flooding the deck (ADR 0006 decision 11).
 #[derive(Default)]
 struct Limiter {
@@ -996,8 +1111,9 @@ impl Limiter {
     }
 }
 
-/// Where plugin logs go: `plugin-state/` beside the plugins folder.
-fn state_directory() -> Result<PathBuf> {
+/// Where plugin logs and saved settings go: `plugin-state/` beside the
+/// plugins folder.
+pub(super) fn state_directory() -> Result<PathBuf> {
     Ok(super::directory()?.with_file_name("plugin-state"))
 }
 
@@ -1094,6 +1210,8 @@ fn executable(program: &std::path::Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use base64::Engine;
     use serde_json::json;
     use tokio::net::TcpStream;
@@ -1207,6 +1325,26 @@ mod tests {
     }
 
     const WAIT: Duration = Duration::from_secs(5);
+    const DECK: &str = "/decks/deck.toml";
+
+    /// An empty folder for one test's saved settings.
+    fn scratch() -> Result<PathBuf> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir()
+            .join(format!("baredeck-host-{}", std::process::id()))
+            .join(number.to_string());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a folder left by an earlier run may or may not be there"
+        )]
+        let _ = fs::remove_dir_all(&directory);
+        Ok(directory)
+    }
+
+    fn store() -> Result<Store> {
+        Ok(Store::new(Ok(scratch()?)))
+    }
 
     async fn next(socket: &mut Socket) -> Result<Value> {
         loop {
@@ -1275,7 +1413,7 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_baredeck_started_drives_its_key() -> Result<()> {
         let (launcher, mut fakes) = fakes();
-        let mut host = Host::with_launcher(launcher);
+        let mut host = Host::with_launcher(launcher, store()?);
         let action = "com.example.net.clients";
         let globals = BTreeMap::from([(
             "com.example.net".to_owned(),
@@ -1284,6 +1422,7 @@ mod tests {
         host.show(
             keys(&[(7, slot(action, json!({ "site": "default" })))]),
             globals,
+            Path::new(DECK),
         );
         let Fake {
             mut socket,
@@ -1411,10 +1550,11 @@ mod tests {
     #[tokio::test]
     async fn only_the_plugin_baredeck_started_can_register_and_only_once() -> Result<()> {
         let (launcher, mut fakes) = fakes();
-        let host = Host::with_launcher(launcher);
+        let host = Host::with_launcher(launcher, store()?);
         host.show(
             keys(&[(0, slot("com.example.net.clients", json!({})))]),
             BTreeMap::new(),
+            Path::new(DECK),
         );
         let Fake {
             mut socket,
@@ -1458,10 +1598,11 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_that_exits_is_started_again_after_a_pause_that_grows() -> Result<()> {
         let (launcher, mut fakes) = fakes();
-        let mut host = Host::with_launcher(launcher);
+        let mut host = Host::with_launcher(launcher, store()?);
         host.show(
             keys(&[(3, slot("com.example.net.clients", json!({})))]),
             BTreeMap::new(),
+            Path::new(DECK),
         );
         let mut pauses = Vec::new();
         let mut fake = launched(&mut fakes).await?;
@@ -1481,10 +1622,11 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_whose_keys_go_hears_so_and_is_stopped() -> Result<()> {
         let (launcher, mut fakes) = fakes();
-        let host = Host::with_launcher(launcher);
+        let host = Host::with_launcher(launcher, store()?);
         host.show(
             keys(&[(1, slot("com.example.net.clients", json!({})))]),
             BTreeMap::new(),
+            Path::new(DECK),
         );
         let Fake {
             mut socket,
@@ -1494,7 +1636,7 @@ mod tests {
         } = launched(&mut fakes).await?;
         assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
         assert_eq!(next(&mut socket).await?["event"], "willAppear");
-        host.show(Default::default(), BTreeMap::new());
+        host.show(Default::default(), BTreeMap::new(), Path::new(DECK));
         assert_eq!(next(&mut socket).await?["event"], "willDisappear");
         time::timeout(WAIT, stopped).await?.ok();
         assert!(
@@ -1511,10 +1653,11 @@ mod tests {
     #[tokio::test]
     async fn a_message_over_4_mb_closes_the_plugins_connection() -> Result<()> {
         let (launcher, mut fakes) = fakes();
-        let mut host = Host::with_launcher(launcher);
+        let mut host = Host::with_launcher(launcher, store()?);
         host.show(
             keys(&[(1, slot("com.example.net.clients", json!({})))]),
             BTreeMap::new(),
+            Path::new(DECK),
         );
         let Fake {
             mut socket, exit, ..
@@ -1529,6 +1672,72 @@ mod tests {
             .await;
         face(&mut host, 1, |face| face.note == PluginNote::NotRunning).await?;
         drop(exit);
+        Ok(())
+    }
+
+    /// A BareDeck run, its settings saved in `directory`, with the plugin of
+    /// one key of deck file `deck` connected. Returns the host, the plugin's
+    /// socket, the settings its key appeared with and its global settings.
+    async fn start(
+        directory: &Path,
+        deck: &str,
+    ) -> Result<(Host, Socket, oneshot::Sender<()>, Value, Value)> {
+        let (launcher, mut fakes) = fakes();
+        let host = Host::with_launcher(launcher, Store::new(Ok(directory.to_owned())));
+        let slot = slot("com.example.net.clients", json!({ "site": "default" }));
+        host.show(keys(&[(4, slot)]), BTreeMap::new(), Path::new(deck));
+        let Fake {
+            mut socket, exit, ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        let settings = next(&mut socket).await?["payload"]["settings"].clone();
+        let ask = json!({ "event": "getGlobalSettings", "context": "com.example.net" });
+        send(&mut socket, ask).await?;
+        let globals = next(&mut socket).await?["payload"]["settings"].clone();
+        Ok((host, socket, exit, settings, globals))
+    }
+
+    #[tokio::test]
+    async fn what_a_plugin_saves_outlasts_baredeck_and_stays_with_its_deck() -> Result<()> {
+        let directory = scratch()?;
+        let (host, mut socket, exit, settings, globals) = start(&directory, DECK).await?;
+        assert_eq!(
+            (settings, globals),
+            (json!({ "site": "default" }), json!({}))
+        );
+        let saving = [
+            json!({ "event": "setSettings", "context": "4.com.example.net.clients",
+                    "payload": { "token": "abc", "site": "other" } }),
+            json!({ "event": "setGlobalSettings", "context": "com.example.net",
+                    "payload": { "polls": 2 } }),
+        ];
+        for message in saving {
+            send(&mut socket, message).await?;
+        }
+        // Written in the background: wait for the file.
+        let file = directory.join("com.example.net.json");
+        time::timeout(WAIT, async {
+            while !fs::read_to_string(&file).is_ok_and(|text| text.contains("polls")) {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the settings were never saved")?;
+        drop((host, socket, exit));
+
+        // The next run: the key gets what the plugin saved, deck.toml's
+        // `site` over it.
+        let (host, socket, exit, settings, globals) = start(&directory, DECK).await?;
+        assert_eq!(settings, json!({ "token": "abc", "site": "default" }));
+        assert_eq!(globals, json!({ "polls": 2 }));
+        drop((host, socket, exit));
+
+        // The same key of another deck file starts afresh; global settings
+        // are the plugin's own.
+        let (_host, _socket, _exit, settings, globals) =
+            start(&directory, "/decks/other.toml").await?;
+        assert_eq!(settings, json!({ "site": "default" }));
+        assert_eq!(globals, json!({ "polls": 2 }));
         Ok(())
     }
 
