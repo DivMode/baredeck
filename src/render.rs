@@ -10,7 +10,7 @@ use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
 
 use crate::{
     config::{Count, Provider},
-    state::{Attention, Face, PluginNote, Trouble},
+    state::{Alert, Attention, Face, PluginNote, Shown, Trouble},
 };
 
 const SIZE: u32 = 72;
@@ -85,9 +85,13 @@ impl Renderer {
             Face::Control(control) => self.control(&mut tile, control),
             Face::ControlResult(label) => self.control_result(&mut tile, label),
             Face::ControlReview(review) => self.control_review(&mut tile, review),
+            Face::Plugin(plugin) if plugin.shown.is_some() => {
+                self.plugin(&mut tile, plugin.shown.as_ref().expect("matched above"));
+            }
             Face::Plugin(plugin) => {
                 let (note, accent) = match plugin.note {
-                    PluginNote::Finding => ("PLUGIN", MUTED),
+                    PluginNote::Finding | PluginNote::Running => ("PLUGIN", MUTED),
+                    PluginNote::Starting => ("STARTING", MUTED),
                     PluginNote::NotInstalled => ("NOT INSTALLED", AMBER),
                     PluginNote::CannotRun => ("CAN’T RUN", RED),
                     PluginNote::NotRunning => ("NOT RUNNING", MUTED),
@@ -261,6 +265,89 @@ impl Renderer {
             }
         }
         tile
+    }
+
+    /// What a running plugin shows: its image filling the key, its title
+    /// over it, or an alert in their place while one is shown.
+    fn plugin(&self, tile: &mut Pixmap, shown: &Shown) {
+        match shown.alert {
+            Some(Alert::Ok) => {
+                self.panel(tile, MINT, true);
+                self.text(tile, "OK", 30.0, (36, 47), 60.0, MINT);
+                return;
+            }
+            Some(Alert::Warning) => {
+                self.panel(tile, AMBER, true);
+                self.text(tile, "!", 44.0, (36, 52), 60.0, AMBER);
+                return;
+            }
+            None => {}
+        }
+        tile.fill(color(BLACK));
+        let image = match &shown.image {
+            Some(image) => {
+                let drawn = self.image(tile, image.bytes());
+                if !drawn {
+                    self.text(tile, "UNSUPPORTED", 9.0, (36, 32), 64.0, MUTED);
+                    self.text(tile, "IMAGE", 9.0, (36, 44), 64.0, MUTED);
+                }
+                drawn
+            }
+            None => false,
+        };
+        let Some(title) = &shown.title else {
+            return;
+        };
+        // Up to three lines: at the bottom over an image, centred without.
+        let lines: Vec<&str> = title.lines().take(3).collect();
+        let height = 14 * lines.len() as i32;
+        let first = if image {
+            66 - height + 14
+        } else {
+            36 - height / 2 + 11
+        };
+        for (row, line) in lines.iter().enumerate() {
+            let baseline = first + 14 * row as i32;
+            if image {
+                // A dark edge keeps the title readable on any image.
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    self.text(tile, line, 12.0, (36 + dx, baseline + dy), 64.0, BLACK);
+                }
+            }
+            self.text(tile, line, 12.0, (36, baseline), 64.0, TEXT);
+        }
+    }
+
+    /// Draws a PNG or JPEG over the whole key. False when it can't be read.
+    /// Images over 1024 pixels a side are refused, so decoding never holds
+    /// up the deck's loop.
+    fn image(&self, tile: &mut Pixmap, bytes: &[u8]) -> bool {
+        let mut reader =
+            match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+                Ok(reader) => reader,
+                Err(_) => return false,
+            };
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(1024);
+        limits.max_image_height = Some(1024);
+        reader.limits(limits);
+        let Ok(decoded) = reader.decode() else {
+            return false;
+        };
+        let side = tile.width();
+        let rgba = image::imageops::resize(
+            &decoded.to_rgba8(),
+            side,
+            side,
+            image::imageops::FilterType::Triangle,
+        );
+        for (pixel, source) in tile.pixels_mut().iter_mut().zip(rgba.pixels()) {
+            let [red, green, blue, alpha] = source.0;
+            // Over the key's black background.
+            let over = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+            *pixel = ColorU8::from_rgba(over(red), over(green), over(blue), 255).premultiply();
+        }
+        true
     }
 
     fn panel(&self, tile: &mut Pixmap, accent: Rgb, flash: bool) {

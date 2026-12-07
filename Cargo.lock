@@ -566,9 +566,11 @@ name = "baredeck"
 version = "0.6.2"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "elgato-streamdeck",
  "fontdue",
+ "futures-util",
  "getrandom 0.4.3",
  "gpui",
  "image",
@@ -5852,6 +5854,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

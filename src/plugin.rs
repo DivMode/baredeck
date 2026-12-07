@@ -2,12 +2,19 @@
 //! `~/.config/baredeck/plugins`, each a native program. This part finds the
 //! plugin behind each plugin key and reads its manifest. It reads only the
 //! manifests of plugins whose actions the deck names, on a blocking thread,
-//! and only when that set of actions changes, so a deck with no plugin keys
-//! never touches the folder.
+//! and only while the deck has plugin keys, so a deck without them never
+//! touches the folder. `host` runs the plugins.
+
+mod host;
+mod protocol;
+
+use host::{Host, Slot};
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    env, fs, io,
+    env, fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -18,7 +25,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::{
-    config::{KEYS, Key},
+    config::{Config, KEYS, Key},
     state::{PluginFace, PluginNote},
 };
 
@@ -28,16 +35,75 @@ pub fn directory() -> Result<PathBuf> {
     Ok(crate::window::default_config()?.with_file_name("plugins"))
 }
 
+/// The largest image BareDeck takes from a plugin, as a file or in a
+/// message (ADR 0006 decision 11).
+pub const MAX_IMAGE: usize = 1024 * 1024;
+
 /// An installed plugin, as its manifest describes it.
 #[derive(Debug)]
 pub struct Plugin {
     pub uuid: String,
+    pub folder: PathBuf,
     pub name: String,
+    pub version: String,
     /// The program BareDeck runs, inside `folder`, or why it can't run this
     /// plugin on this system.
     pub program: Result<PathBuf, String>,
-    /// Each action's UUID and its name.
-    pub actions: BTreeMap<String, String>,
+    actions: BTreeMap<String, ManifestAction>,
+}
+
+/// One of a plugin's actions, with what its manifest says each state shows.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Action {
+    pub name: String,
+    pub states: Vec<State>,
+    /// Whether a key with two states switches between them when it is
+    /// pressed, as Elgato's app and OpenDeck do.
+    pub automatic_states: bool,
+}
+
+/// What a state shows until the plugin says otherwise.
+#[derive(Debug, PartialEq, Eq)]
+pub struct State {
+    pub image: Option<Image>,
+    pub title: Option<String>,
+    pub show_title: bool,
+}
+
+/// A PNG or JPEG for a key, hashed once so faces compare cheaply.
+#[derive(Clone, Debug)]
+pub struct Image {
+    hash: u64,
+    bytes: Arc<[u8]>,
+}
+
+impl Image {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        let mut hasher = DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Self {
+            hash: hasher.finish(),
+            bytes: bytes.into(),
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl PartialEq for Image {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.bytes == other.bytes
+    }
+}
+
+impl Eq for Image {}
+
+impl Hash for Image {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
 }
 
 /// What a plugin key's action turned out to be.
@@ -45,15 +111,12 @@ pub struct Plugin {
 pub enum Lookup {
     Found {
         plugin: Arc<Plugin>,
-        name: String,
+        action: Arc<Action>,
     },
     /// No installed plugin declares the action.
     Missing,
     /// The plugin the action belongs to has a manifest that can't be used.
-    Broken {
-        plugin: String,
-        reason: String,
-    },
+    Broken { plugin: String, reason: String },
 }
 
 /// The actions `keys` name, each once.
@@ -119,9 +182,13 @@ pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lo
             {
                 match manifest(uuid) {
                     Ok(plugin) => {
-                        if let Some(name) = plugin.actions.get(action) {
-                            let name = name.clone();
-                            return (action.clone(), Lookup::Found { plugin, name });
+                        if let Some(declared) = plugin.actions.get(action) {
+                            let found = Arc::new(load_action(&plugin.folder, declared));
+                            let lookup = Lookup::Found {
+                                plugin,
+                                action: found,
+                            };
+                            return (action.clone(), lookup);
                         }
                     }
                     Err(reason) if by_name && broken.is_none() => {
@@ -164,6 +231,7 @@ fn folders(directory: &Path) -> Result<BTreeMap<String, PathBuf>> {
 #[serde(rename_all = "PascalCase")]
 struct Manifest {
     name: String,
+    version: String,
     actions: Vec<ManifestAction>,
     #[serde(rename = "OS")]
     os: Vec<Os>,
@@ -174,12 +242,89 @@ struct Manifest {
     code_path_lin: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct ManifestAction {
     #[serde(rename = "UUID")]
     uuid: String,
     name: String,
+    #[serde(default)]
+    states: Vec<ManifestState>,
+    #[serde(default)]
+    disable_automatic_states: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ManifestState {
+    image: Option<String>,
+    title: Option<String>,
+    show_title: Option<bool>,
+}
+
+/// `declared` with each state's image read from `folder`. An image that is
+/// missing, too big or outside the folder leaves its state without one.
+fn load_action(folder: &Path, declared: &ManifestAction) -> Action {
+    let mut states: Vec<State> = declared
+        .states
+        .iter()
+        .map(|state| State {
+            image: state
+                .image
+                .as_deref()
+                .and_then(|path| read_image(folder, path)),
+            title: state.title.clone().filter(|title| !title.is_empty()),
+            show_title: state.show_title.unwrap_or(true),
+        })
+        .collect();
+    // Every action has at least one state.
+    if states.is_empty() {
+        states.push(State {
+            image: None,
+            title: None,
+            show_title: true,
+        });
+    }
+    Action {
+        name: declared.name.clone(),
+        automatic_states: !declared.disable_automatic_states,
+        states,
+    }
+}
+
+/// The image a manifest names: a path inside the plugin's folder, usually
+/// without its extension, which is then looked for as `@2x.png` and `.png`,
+/// as OpenDeck does.
+fn read_image(folder: &Path, path: &str) -> Option<Image> {
+    if !inside(path) {
+        return None;
+    }
+    let lower = path.to_lowercase();
+    let candidates = if [".png", ".jpg", ".jpeg"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        vec![folder.join(path)]
+    } else {
+        vec![
+            folder.join(format!("{path}@2x.png")),
+            folder.join(format!("{path}.png")),
+        ]
+    };
+    candidates.into_iter().find_map(|candidate| {
+        let size = fs::metadata(&candidate).ok()?.len();
+        if size > MAX_IMAGE as u64 {
+            return None;
+        }
+        fs::read(candidate).ok().map(Image::new)
+    })
+}
+
+/// Whether `path` stays inside the folder it is relative to.
+fn inside(path: &str) -> bool {
+    Path::new(path)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 #[derive(Deserialize)]
@@ -189,7 +334,7 @@ struct Os {
 }
 
 /// The name a manifest's `OS` list gives this system.
-const PLATFORM: &str = if cfg!(target_os = "macos") {
+pub(crate) const PLATFORM: &str = if cfg!(target_os = "macos") {
     "mac"
 } else if cfg!(windows) {
     "windows"
@@ -240,12 +385,14 @@ fn read_plugin(uuid: &str, folder: &Path) -> Result<Plugin> {
     let manifest: Manifest = serde_json::from_value(value).context("parse manifest.json")?;
     Ok(Plugin {
         uuid: uuid.to_owned(),
+        folder: folder.to_owned(),
         program: program(&manifest, folder),
         name: manifest.name,
+        version: manifest.version,
         actions: manifest
             .actions
             .into_iter()
-            .map(|action| (action.uuid, action.name))
+            .map(|action| (action.uuid.clone(), action))
             .collect(),
     })
 }
@@ -284,10 +431,7 @@ fn program(manifest: &Manifest, folder: &Path) -> Result<PathBuf, String> {
     {
         return Err("it is a web page plugin, which needs a web view".to_owned());
     }
-    let inside = Path::new(path)
-        .components()
-        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
-    if !inside {
+    if !inside(path) {
         return Err(format!("its program {path} is outside the plugin's folder"));
     }
     let program = folder.join(path);
@@ -326,8 +470,8 @@ pub fn face(action: &str, lookup: Option<&Lookup>) -> PluginFace {
         None => (short(), PluginNote::Finding),
         Some(Lookup::Missing) => (short(), PluginNote::NotInstalled),
         Some(Lookup::Broken { .. }) => (short(), PluginNote::CannotRun),
-        Some(Lookup::Found { plugin, name }) => (
-            name.clone(),
+        Some(Lookup::Found { plugin, action }) => (
+            action.name.clone(),
             if plugin.program.is_ok() {
                 PluginNote::NotRunning
             } else {
@@ -339,6 +483,7 @@ pub fn face(action: &str, lookup: Option<&Lookup>) -> PluginFace {
         action: action.to_owned(),
         name,
         note,
+        shown: None,
     }
 }
 
@@ -359,6 +504,81 @@ pub fn trouble(action: &str, lookup: &Lookup) -> Option<String> {
             "The plugin {plugin} for {action} can't be used: {reason}."
         )),
     }
+}
+
+/// The deck's plugins: finding the plugin behind each plugin key and, while
+/// a key's plugin can run, the host that runs it. A deck with no plugin keys
+/// has neither a lookup nor a host.
+pub struct Plugins {
+    finder: Finder,
+    host: Option<Host>,
+}
+
+impl Plugins {
+    pub fn new() -> Self {
+        Self {
+            finder: Finder::new(directory()),
+            host: None,
+        }
+    }
+
+    /// Uses `config` from now on: looks for its keys' plugins again, and
+    /// runs the ones found so far.
+    pub fn want(&mut self, config: &Config) {
+        self.finder.want(&config.keys);
+        self.run(config);
+    }
+
+    /// Starts the host for the keys whose plugins can run, gives it those
+    /// keys, or stops it when there are none.
+    fn run(&mut self, config: &Config) {
+        let slots = self.finder.slots(&config.keys);
+        if slots.iter().any(Option::is_some) {
+            self.host
+                .get_or_insert_with(Host::start)
+                .show(slots, config.plugins.clone());
+        } else {
+            self.host = None;
+        }
+    }
+
+    /// Waits until what a plugin key shows may have changed: a lookup came
+    /// in, or a plugin changed a face. Cancel-safe.
+    pub async fn changed(&mut self, config: &Config) {
+        tokio::select! {
+            () = self.finder.found() => self.run(config),
+            () = hosted(&mut self.host) => {}
+        }
+    }
+
+    /// What each of `keys` shows from its plugin; `None` for other keys.
+    pub fn faces(&self, keys: &[Key; KEYS]) -> [Option<PluginFace>; KEYS] {
+        let found = self.finder.faces(keys);
+        let hosted = self.host.as_ref().map(|host| host.faces.borrow().clone());
+        std::array::from_fn(|index| {
+            let own = found[index].as_ref()?;
+            hosted
+                .as_ref()
+                .and_then(|faces| faces[index].clone())
+                .filter(|face| face.action == own.action)
+                .or_else(|| found[index].clone())
+        })
+    }
+
+    pub fn press(&self, index: usize, down: bool) {
+        if let Some(host) = &self.host {
+            host.press(index, down);
+        }
+    }
+}
+
+async fn hosted(host: &mut Option<Host>) {
+    if let Some(host) = host
+        && host.faces.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// A lookup's result, numbered so a later lookup's result wins.
@@ -455,6 +675,27 @@ impl Finder {
             _ => None,
         })
     }
+
+    /// The keys whose plugin was found and can run, for the host.
+    pub fn slots(&self, keys: &[Key; KEYS]) -> [Option<Slot>; KEYS] {
+        std::array::from_fn(|index| {
+            let Key::Plugin { action, settings } = &keys[index] else {
+                return None;
+            };
+            match self.lookups.get(action)? {
+                Lookup::Found {
+                    plugin,
+                    action: info,
+                } if plugin.program.is_ok() => Some(Slot {
+                    action: action.clone(),
+                    settings: settings.clone(),
+                    plugin: Arc::clone(plugin),
+                    info: Arc::clone(info),
+                }),
+                _ => None,
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -530,10 +771,10 @@ mod tests {
             &["bin/net"],
         )?;
         let found = find(&plugins.0, &wanted(&["com.example.net.clients"]));
-        let Some(Lookup::Found { plugin, name }) = found.get("com.example.net.clients") else {
+        let Some(Lookup::Found { plugin, action }) = found.get("com.example.net.clients") else {
             bail!("not found: {found:?}");
         };
-        assert_eq!(name, "Clients");
+        assert_eq!(action.name, "Clients");
         assert_eq!(plugin.uuid, "com.example.net");
         assert_eq!(
             plugin.program.as_deref().ok(),

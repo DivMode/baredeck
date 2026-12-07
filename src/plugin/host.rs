@@ -1,0 +1,1528 @@
+//! Runs the plugins that a deck's keys use (ADR 0006 decisions 2, 3 and 11).
+//!
+//! The host is a task on the deck's runtime, started only while the deck has
+//! a key whose plugin can run; until then there is no socket, process or
+//! timer. It listens on a loopback port and starts each plugin with
+//! OpenAction's arguments. A connection that carries an `Origin` header (a
+//! web page) is refused, and only a plugin BareDeck has just started can
+//! register, once. A plugin that stops is started again after 1 s, 2 s, and
+//! so on up to 30 s; one whose keys have all gone is told so and stopped.
+//!
+//! What plugins show reaches the deck through `faces`, at most 10 times a
+//! second for a key and 30 key faces a second for the deck. Faster updates
+//! are coalesced, the newest face wins, and waiting keys are served in turn.
+//! The host sleeps while nothing changes: it wakes only for a message, a
+//! press, a process that exits, or a deadline it set itself.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fs::{self, File, OpenOptions},
+    net::Ipv4Addr,
+    path::PathBuf,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Map, Value};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{mpsc, oneshot, watch},
+    time::{self, Instant},
+};
+use tokio_tungstenite::tungstenite::{
+    Error as WsError, Message,
+    handshake::server::{ErrorResponse, Request, Response},
+    http::StatusCode,
+    protocol::WebSocketConfig,
+};
+
+use super::{Action, Image, Plugin, protocol};
+use crate::{
+    config::KEYS,
+    state::{Alert, PluginFace, PluginNote, Shown},
+};
+
+/// What each key's plugin shows; `None` for keys with no running plugin.
+pub type Faces = [Option<PluginFace>; KEYS];
+
+/// The largest message BareDeck takes from a plugin.
+const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+/// How long a started plugin has to connect and register.
+const REGISTER_WITHIN: Duration = Duration::from_secs(30);
+/// The first pause before a stopped plugin is started again; it doubles each
+/// time, up to `LONGEST_PAUSE`.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+/// A plugin that ran this long before it stopped starts again after
+/// `FIRST_PAUSE`.
+const STEADY: Duration = Duration::from_secs(30);
+/// How long `showAlert` and `showOk` show.
+const ALERT: Duration = Duration::from_millis(1500);
+/// At most 10 faces a second for one key, and 30 for the whole deck.
+const KEY_INTERVAL: Duration = Duration::from_millis(100);
+const DECK_FACES: usize = 30;
+const SECOND: Duration = Duration::from_secs(1);
+/// How long the host waits after the system refuses a connection.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+/// A plugin's log keeps earlier runs, so the reason it crashed survives its
+/// restart, until it passes this size and starts over.
+const LOG_LIMIT: u64 = 1024 * 1024;
+
+/// A plugin key whose plugin can run.
+#[derive(Clone)]
+pub struct Slot {
+    pub action: String,
+    /// The settings deck.toml gives the key.
+    pub settings: Map<String, Value>,
+    pub plugin: Arc<Plugin>,
+    pub info: Arc<Action>,
+}
+
+/// Starts a plugin's program, given the port and the `-info` argument.
+pub type Launcher = Arc<dyn Fn(&Plugin, u16, &str) -> Result<Process> + Send + Sync>;
+
+/// A plugin's running program.
+pub struct Process {
+    /// Resolves once the program has exited.
+    pub exited: oneshot::Receiver<()>,
+    /// Sent or dropped: the program is to stop.
+    pub stop: oneshot::Sender<()>,
+}
+
+/// The running plugin host. Dropping it tells every plugin its keys have
+/// gone and stops them.
+pub struct Host {
+    orders: mpsc::UnboundedSender<Order>,
+    pub faces: watch::Receiver<Faces>,
+}
+
+enum Order {
+    Show(
+        Box<[Option<Slot>; KEYS]>,
+        BTreeMap<String, Map<String, Value>>,
+    ),
+    Press {
+        index: usize,
+        down: bool,
+    },
+}
+
+impl Host {
+    pub fn start() -> Self {
+        Self::with_launcher(Arc::new(launch))
+    }
+
+    pub fn with_launcher(launcher: Launcher) -> Self {
+        let (orders, received) = mpsc::unbounded_channel();
+        let (publish, faces) = watch::channel(Faces::default());
+        tokio::spawn(async move {
+            if let Err(error) = run(received, publish, launcher).await {
+                eprintln!("The plugin host stopped: {error:#}");
+            }
+        });
+        Self { orders, faces }
+    }
+
+    /// Runs the plugins `slots` need, with `globals` from deck.toml's
+    /// `[plugins."<uuid>"]` tables.
+    pub fn show(&self, slots: [Option<Slot>; KEYS], globals: BTreeMap<String, Map<String, Value>>) {
+        let _ = self.orders.send(Order::Show(Box::new(slots), globals));
+    }
+
+    pub fn press(&self, index: usize, down: bool) {
+        let _ = self.orders.send(Order::Press { index, down });
+    }
+}
+
+async fn run(
+    mut orders: mpsc::UnboundedReceiver<Order>,
+    publish: watch::Sender<Faces>,
+    launcher: Launcher,
+) -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .context("open the plugin socket")?;
+    let port = listener.local_addr()?.port();
+    let (events, mut received) = mpsc::unbounded_channel();
+    let mut host = State::new(port, launcher, events);
+    loop {
+        let wake = host.deadline();
+        tokio::select! {
+            order = orders.recv() => match order {
+                Some(Order::Show(slots, globals)) => host.show(*slots, globals, Instant::now()),
+                Some(Order::Press { index, down }) => host.press(index, down),
+                None => break,
+            },
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    tokio::spawn(connection(stream, host.events.clone()));
+                }
+                // Out of file descriptors, say: accepting again at once
+                // would fail at once, spinning on the deck's thread.
+                Err(_) => time::sleep(ACCEPT_AGAIN).await,
+            },
+            Some(event) = received.recv() => host.handle(event, Instant::now()),
+            () = sleep(wake) => host.tick(Instant::now()),
+        }
+        if host.flush(Instant::now()) {
+            publish.send_replace(host.limiter.published.clone());
+        }
+    }
+    // Every key has gone: each plugin hears so before it is stopped.
+    host.show(Default::default(), BTreeMap::new(), Instant::now());
+    Ok(())
+}
+
+async fn sleep(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What the host's other tasks tell it.
+enum Event {
+    /// A connection asks to register as plugin `uuid`. The host answers on
+    /// `accepted` with the connection's number, or drops it to refuse.
+    Register {
+        uuid: String,
+        outbox: mpsc::UnboundedSender<String>,
+        accepted: oneshot::Sender<u64>,
+    },
+    Message {
+        uuid: String,
+        connection: u64,
+        text: String,
+    },
+    Closed {
+        uuid: String,
+        connection: u64,
+    },
+    Launched {
+        uuid: String,
+        run: u64,
+        result: Result<Process, String>,
+    },
+    Exited {
+        uuid: String,
+        run: u64,
+    },
+}
+
+/// A plugin's WebSocket: the handshake, which refuses browsers, the
+/// registration, then messages both ways until either side closes it.
+async fn connection(stream: TcpStream, events: mpsc::UnboundedSender<Event>) {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE))
+        .max_frame_size(Some(MAX_MESSAGE));
+    // Browsers always send Origin; native clients such as the openaction
+    // crate do not.
+    #[allow(clippy::result_large_err)]
+    let refuse_web_pages = |request: &Request, response: Response| {
+        if request.headers().contains_key("origin") {
+            let mut refusal = ErrorResponse::new(Some("BareDeck refuses web pages".to_owned()));
+            *refusal.status_mut() = StatusCode::FORBIDDEN;
+            return Err(refusal);
+        }
+        Ok(response)
+    };
+    let handshake =
+        tokio_tungstenite::accept_hdr_async_with_config(stream, refuse_web_pages, Some(config));
+    let Ok(Ok(socket)) = time::timeout(REGISTER_WITHIN, handshake).await else {
+        return;
+    };
+    let (mut write, mut read) = socket.split();
+    let Ok(Some(Ok(Message::Text(text)))) = time::timeout(REGISTER_WITHIN, read.next()).await
+    else {
+        return;
+    };
+    let Ok(registration) = serde_json::from_str::<protocol::Registration>(&text) else {
+        return;
+    };
+    if registration.event != "registerPlugin" {
+        return;
+    }
+    let uuid = registration.uuid;
+    let (outbox, mut outgoing) = mpsc::unbounded_channel::<String>();
+    let (accept, accepted) = oneshot::channel();
+    let register = Event::Register {
+        uuid: uuid.clone(),
+        outbox,
+        accepted: accept,
+    };
+    if events.send(register).is_err() {
+        return;
+    }
+    let Ok(connection) = accepted.await else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            message = read.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    let message = Event::Message { uuid: uuid.clone(), connection, text: text.to_string() };
+                    if events.send(message).is_err() {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Close(_))) | None => break,
+                Some(Ok(_)) => {}
+                Some(Err(WsError::Capacity(_))) => {
+                    eprintln!("The plugin {uuid} sent a message over 4 MB, so BareDeck closed its connection.");
+                    break;
+                }
+                Some(Err(_)) => break,
+            },
+            outgoing = outgoing.recv() => match outgoing {
+                Some(text) => {
+                    if write.send(Message::text(text)).await.is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let _ = write.close().await;
+                    break;
+                }
+            },
+        }
+    }
+    let _ = events.send(Event::Closed { uuid, connection });
+}
+
+/// One plugin key while its plugin is wanted.
+struct Instance {
+    slot: Slot,
+    context: String,
+    /// The state shown, an index into the action's states.
+    state: usize,
+    /// What the plugin set for each state; `None` shows the manifest's.
+    titles: Vec<Option<String>>,
+    images: Vec<Option<Image>>,
+    /// What the plugin stored with `setSettings`.
+    written: Map<String, Value>,
+    alert: Option<(Alert, Instant)>,
+    /// Whether the plugin was sent keyDown and not yet keyUp.
+    pressed: bool,
+}
+
+impl Instance {
+    fn new(index: usize, slot: Slot) -> Self {
+        let states = slot.info.states.len();
+        Self {
+            context: format!("{index}.{}", slot.action),
+            slot,
+            state: 0,
+            titles: vec![None; states],
+            images: vec![None; states],
+            written: Map::new(),
+            alert: None,
+            pressed: false,
+        }
+    }
+
+    /// The settings the plugin is given: what it stored, with deck.toml's
+    /// over them.
+    fn settings(&self) -> Map<String, Value> {
+        let mut settings = self.written.clone();
+        settings.extend(self.slot.settings.clone());
+        settings
+    }
+
+    fn event(&self, event: &str, index: usize) -> String {
+        protocol::key_event(
+            event,
+            &self.slot.action,
+            &self.context,
+            index,
+            self.state,
+            &self.settings(),
+        )
+    }
+
+    fn shown(&self) -> Shown {
+        let state = &self.slot.info.states[self.state];
+        Shown {
+            image: self.images[self.state]
+                .clone()
+                .or_else(|| state.image.clone()),
+            title: self.titles[self.state]
+                .clone()
+                .or_else(|| state.title.clone())
+                .filter(|_| state.show_title),
+            alert: self.alert.map(|(alert, _)| alert),
+        }
+    }
+}
+
+/// One plugin's program, while a key uses it.
+struct Running {
+    plugin: Arc<Plugin>,
+    /// The number of the current start; events from earlier ones are stale.
+    run: u64,
+    phase: Phase,
+    /// Stops since it last ran steadily.
+    failures: u32,
+    stop: Option<oneshot::Sender<()>>,
+    /// What the plugin stored with `setGlobalSettings`.
+    written: Map<String, Value>,
+}
+
+enum Phase {
+    /// Started, and not registered yet.
+    Starting { since: Instant },
+    Connected {
+        connection: u64,
+        outbox: mpsc::UnboundedSender<String>,
+        since: Instant,
+    },
+    /// Stopped; started again at `until`.
+    Paused { until: Instant },
+}
+
+struct State {
+    port: u16,
+    launcher: Launcher,
+    events: mpsc::UnboundedSender<Event>,
+    keys: [Option<Instance>; KEYS],
+    plugins: HashMap<String, Running>,
+    globals: BTreeMap<String, Map<String, Value>>,
+    next: u64,
+    limiter: Limiter,
+    /// What has been logged once and need not be again.
+    logged: HashSet<String>,
+}
+
+impl State {
+    fn new(port: u16, launcher: Launcher, events: mpsc::UnboundedSender<Event>) -> Self {
+        Self {
+            port,
+            launcher,
+            events,
+            keys: Default::default(),
+            plugins: HashMap::new(),
+            globals: BTreeMap::new(),
+            next: 0,
+            limiter: Limiter::default(),
+            logged: HashSet::new(),
+        }
+    }
+
+    fn number(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn log_once(&mut self, message: String) {
+        if self.logged.insert(message.clone()) {
+            eprintln!("{message}");
+        }
+    }
+
+    /// Sends `text` to plugin `uuid` if it is connected.
+    fn send(&self, uuid: &str, text: String) {
+        if let Some(Running {
+            phase: Phase::Connected { outbox, .. },
+            ..
+        }) = self.plugins.get(uuid)
+        {
+            let _ = outbox.send(text);
+        }
+    }
+
+    fn globals(&self, uuid: &str) -> Map<String, Value> {
+        let mut globals = self
+            .plugins
+            .get(uuid)
+            .map(|running| running.written.clone())
+            .unwrap_or_default();
+        if let Some(chosen) = self.globals.get(uuid) {
+            globals.extend(chosen.clone());
+        }
+        globals
+    }
+
+    fn show(
+        &mut self,
+        mut slots: [Option<Slot>; KEYS],
+        globals: BTreeMap<String, Map<String, Value>>,
+        now: Instant,
+    ) {
+        let before: BTreeMap<String, Map<String, Value>> = self
+            .plugins
+            .keys()
+            .map(|uuid| (uuid.clone(), self.globals(uuid)))
+            .collect();
+        self.globals = globals;
+        for (index, slot) in slots.iter_mut().enumerate() {
+            let next = slot.take();
+            let same = matches!(
+                (&self.keys[index], &next),
+                (Some(old), Some(new)) if old.slot.action == new.action && old.slot.plugin.uuid == new.plugin.uuid
+            );
+            if same {
+                let (Some(instance), Some(next)) = (self.keys[index].as_mut(), next) else {
+                    unreachable!("matched above");
+                };
+                let settings_changed = instance.slot.settings != next.settings;
+                if instance.slot.info.states.len() != next.info.states.len() {
+                    instance.state = 0;
+                    instance.titles = vec![None; next.info.states.len()];
+                    instance.images = vec![None; next.info.states.len()];
+                }
+                instance.slot = next;
+                if settings_changed {
+                    let text = instance.event("didReceiveSettings", index);
+                    let uuid = instance.slot.plugin.uuid.clone();
+                    self.send(&uuid, text);
+                }
+                continue;
+            }
+            if let Some(old) = self.keys[index].take() {
+                if old.pressed {
+                    self.send(&old.slot.plugin.uuid, old.event("keyUp", index));
+                }
+                self.send(&old.slot.plugin.uuid, old.event("willDisappear", index));
+            }
+            if let Some(next) = next {
+                let instance = Instance::new(index, next);
+                self.send(
+                    &instance.slot.plugin.uuid,
+                    instance.event("willAppear", index),
+                );
+                self.keys[index] = Some(instance);
+            }
+        }
+        // Start the plugins now wanted, with the newest manifest; stop the
+        // ones no key uses.
+        let mut wanted: HashMap<String, Arc<Plugin>> = HashMap::new();
+        for instance in self.keys.iter().flatten() {
+            wanted.insert(
+                instance.slot.plugin.uuid.clone(),
+                Arc::clone(&instance.slot.plugin),
+            );
+        }
+        self.plugins.retain(|uuid, running| {
+            let keep = wanted.contains_key(uuid);
+            if !keep && let Some(stop) = running.stop.take() {
+                let _ = stop.send(());
+            }
+            keep
+        });
+        for (uuid, plugin) in wanted {
+            match self.plugins.get_mut(&uuid) {
+                Some(running) => running.plugin = plugin,
+                None => {
+                    self.plugins.insert(
+                        uuid.clone(),
+                        Running {
+                            plugin,
+                            run: 0,
+                            phase: Phase::Paused { until: now },
+                            failures: 0,
+                            stop: None,
+                            written: Map::new(),
+                        },
+                    );
+                    self.launch(&uuid, now);
+                }
+            }
+        }
+        for (uuid, globals) in before {
+            if self.plugins.contains_key(&uuid) && self.globals(&uuid) != globals {
+                self.send(&uuid, protocol::global_settings(&self.globals(&uuid)));
+            }
+        }
+    }
+
+    fn launch(&mut self, uuid: &str, now: Instant) {
+        let run = self.number();
+        let Some(running) = self.plugins.get_mut(uuid) else {
+            return;
+        };
+        running.run = run;
+        running.phase = Phase::Starting { since: now };
+        let plugin = Arc::clone(&running.plugin);
+        let launcher = Arc::clone(&self.launcher);
+        let events = self.events.clone();
+        let port = self.port;
+        let uuid = uuid.to_owned();
+        // Starting a program reads its files, which can block.
+        tokio::task::spawn_blocking(move || {
+            let info = protocol::info(&plugin.uuid, &plugin.version);
+            let result = launcher(&plugin, port, &info).map_err(|error| format!("{error:#}"));
+            let _ = events.send(Event::Launched { uuid, run, result });
+        });
+    }
+
+    /// Plugin `uuid` stopped or must stop: it is started again after a
+    /// pause that doubles with each stop in a row.
+    fn down(&mut self, uuid: &str, why: &str, now: Instant) {
+        let run = self.number();
+        let Some(running) = self.plugins.get_mut(uuid) else {
+            return;
+        };
+        if let Some(stop) = running.stop.take() {
+            let _ = stop.send(());
+        }
+        let steady = matches!(running.phase, Phase::Connected { since, .. } if now.duration_since(since) >= STEADY);
+        running.failures = if steady { 1 } else { running.failures + 1 };
+        let pause = FIRST_PAUSE
+            .saturating_mul(1 << running.failures.saturating_sub(1).min(5))
+            .min(LONGEST_PAUSE);
+        running.run = run;
+        running.phase = Phase::Paused { until: now + pause };
+        eprintln!(
+            "The plugin {} stopped ({why}); BareDeck starts it again in {} s.",
+            running.plugin.name,
+            pause.as_secs()
+        );
+        for instance in self.keys.iter_mut().flatten() {
+            if instance.slot.plugin.uuid == uuid {
+                instance.pressed = false;
+            }
+        }
+    }
+
+    fn handle(&mut self, event: Event, now: Instant) {
+        match event {
+            Event::Register {
+                uuid,
+                outbox,
+                accepted,
+            } => {
+                let connection = self.number();
+                let Some(running) = self.plugins.get_mut(&uuid) else {
+                    eprintln!("Refused a plugin connection for {uuid}: no key uses it.");
+                    return;
+                };
+                if !matches!(running.phase, Phase::Starting { .. }) {
+                    eprintln!(
+                        "Refused a plugin connection for {uuid}: BareDeck did not just start it."
+                    );
+                    return;
+                }
+                if accepted.send(connection).is_err() {
+                    return;
+                }
+                running.phase = Phase::Connected {
+                    connection,
+                    outbox,
+                    since: now,
+                };
+                self.send(&uuid, protocol::device_did_connect());
+                for (index, instance) in self.keys.iter().enumerate() {
+                    if let Some(instance) = instance
+                        && instance.slot.plugin.uuid == uuid
+                    {
+                        self.send(&uuid, instance.event("willAppear", index));
+                    }
+                }
+            }
+            Event::Message {
+                uuid,
+                connection,
+                text,
+            } => {
+                let current = matches!(
+                    self.plugins.get(&uuid),
+                    Some(Running { phase: Phase::Connected { connection: open, .. }, .. }) if *open == connection
+                );
+                if current {
+                    self.command(&uuid, &text, now);
+                }
+            }
+            Event::Closed { uuid, connection } => {
+                let current = matches!(
+                    self.plugins.get(&uuid),
+                    Some(Running { phase: Phase::Connected { connection: open, .. }, .. }) if *open == connection
+                );
+                if current {
+                    self.down(&uuid, "its connection closed", now);
+                }
+            }
+            Event::Launched { uuid, run, result } => {
+                let Some(running) = self
+                    .plugins
+                    .get_mut(&uuid)
+                    .filter(|running| running.run == run)
+                else {
+                    // Its keys went, or it was restarted, while it started.
+                    if let Ok(process) = result {
+                        let _ = process.stop.send(());
+                    }
+                    return;
+                };
+                match result {
+                    Ok(Process { exited, stop }) => {
+                        running.stop = Some(stop);
+                        let events = self.events.clone();
+                        tokio::spawn(async move {
+                            let _ = exited.await;
+                            let _ = events.send(Event::Exited { uuid, run });
+                        });
+                    }
+                    Err(reason) => self.down(&uuid, &format!("it could not start: {reason}"), now),
+                }
+            }
+            Event::Exited { uuid, run } => {
+                if self
+                    .plugins
+                    .get(&uuid)
+                    .is_some_and(|running| running.run == run)
+                {
+                    self.down(&uuid, "it exited", now);
+                }
+            }
+        }
+    }
+
+    /// Carries out a message from plugin `uuid`.
+    fn command(&mut self, uuid: &str, text: &str, now: Instant) {
+        use protocol::Command;
+        let command = match protocol::command(text) {
+            Ok(command) => command,
+            Err(event) => {
+                return self.log_once(format!(
+                    "The plugin {uuid} sent {event}, which BareDeck does not support."
+                ));
+            }
+        };
+        match command {
+            Command::SetTitle { context, payload } => {
+                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
+                    set(&mut instance.titles, payload.state, payload.title);
+                }
+            }
+            Command::SetImage { context, payload } => {
+                let image = match payload.image.filter(|image| !image.trim().is_empty()) {
+                    None => Ok(None),
+                    Some(url) => protocol::data_url(&url).map(|bytes| Some(Image::new(bytes))),
+                };
+                match image {
+                    Ok(image) => {
+                        if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
+                            set(&mut instance.images, payload.state, image);
+                        }
+                    }
+                    Err(reason) => self.log_once(format!(
+                        "The plugin {uuid} sent an image BareDeck can't use: {reason}."
+                    )),
+                }
+            }
+            Command::SetState { context, payload } => {
+                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context)
+                    && payload.state < instance.slot.info.states.len()
+                {
+                    instance.state = payload.state;
+                }
+            }
+            Command::ShowAlert { context } => {
+                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
+                    instance.alert = Some((Alert::Warning, now + ALERT));
+                }
+            }
+            Command::ShowOk { context } => {
+                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
+                    instance.alert = Some((Alert::Ok, now + ALERT));
+                }
+            }
+            Command::SetSettings { context, payload } => {
+                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
+                    instance.written = object(payload);
+                }
+            }
+            Command::GetSettings { context } => {
+                if let Some((index, instance)) = own_key(&mut self.keys, uuid, &context) {
+                    let text = instance.event("didReceiveSettings", index);
+                    self.send(uuid, text);
+                }
+            }
+            Command::SetGlobalSettings { payload } => {
+                if let Some(running) = self.plugins.get_mut(uuid) {
+                    running.written = object(payload);
+                }
+            }
+            Command::GetGlobalSettings {} => {
+                self.send(uuid, protocol::global_settings(&self.globals(uuid)));
+            }
+            Command::OpenUrl { payload } => {
+                if payload.url.starts_with("https://") || payload.url.starts_with("http://") {
+                    crate::deck::open_link(payload.url);
+                } else {
+                    self.log_once(format!(
+                        "The plugin {uuid} asked to open a link that is not http or https."
+                    ));
+                }
+            }
+            Command::LogMessage { payload } => {
+                let message: String = payload.message.chars().take(500).collect();
+                eprintln!("{uuid}: {message}");
+            }
+        }
+    }
+
+    fn press(&mut self, index: usize, down: bool) {
+        let Some(instance) = self.keys[index].as_mut() else {
+            return;
+        };
+        let connected = matches!(
+            self.plugins.get(&instance.slot.plugin.uuid),
+            Some(Running {
+                phase: Phase::Connected { .. },
+                ..
+            })
+        );
+        if !connected {
+            return;
+        }
+        let event = if down {
+            instance.pressed = true;
+            "keyDown"
+        } else if instance.pressed {
+            instance.pressed = false;
+            let states = instance.slot.info.states.len();
+            if states == 2 && instance.slot.info.automatic_states {
+                instance.state = (instance.state + 1) % states;
+            }
+            "keyUp"
+        } else {
+            return;
+        };
+        let text = instance.event(event, index);
+        let uuid = instance.slot.plugin.uuid.clone();
+        self.send(&uuid, text);
+    }
+
+    /// The next time the host has something to do by itself.
+    fn deadline(&self) -> Option<Instant> {
+        let plugins = self.plugins.values().map(|running| match running.phase {
+            Phase::Starting { since } => Some(since + REGISTER_WITHIN),
+            Phase::Paused { until } => Some(until),
+            Phase::Connected { .. } => None,
+        });
+        let alerts = self
+            .keys
+            .iter()
+            .flatten()
+            .map(|instance| instance.alert.map(|(_, until)| until));
+        plugins
+            .chain(alerts)
+            .chain([self.limiter.next])
+            .flatten()
+            .min()
+    }
+
+    fn tick(&mut self, now: Instant) {
+        let due: Vec<(String, bool)> = self
+            .plugins
+            .iter()
+            .filter_map(|(uuid, running)| match running.phase {
+                Phase::Paused { until } if until <= now => Some((uuid.clone(), true)),
+                Phase::Starting { since } if since + REGISTER_WITHIN <= now => {
+                    Some((uuid.clone(), false))
+                }
+                _ => None,
+            })
+            .collect();
+        for (uuid, paused) in due {
+            if paused {
+                self.launch(&uuid, now);
+            } else {
+                self.down(&uuid, "it did not connect within 30 s", now);
+            }
+        }
+        for instance in self.keys.iter_mut().flatten() {
+            if instance.alert.is_some_and(|(_, until)| until <= now) {
+                instance.alert = None;
+            }
+        }
+    }
+
+    /// What each key shows now.
+    fn faces(&self) -> Faces {
+        std::array::from_fn(|index| {
+            let instance = self.keys[index].as_ref()?;
+            let running = self.plugins.get(&instance.slot.plugin.uuid)?;
+            let (note, shown) = match running.phase {
+                Phase::Connected { .. } => (PluginNote::Running, Some(instance.shown())),
+                Phase::Starting { .. } => (PluginNote::Starting, None),
+                Phase::Paused { .. } => (PluginNote::NotRunning, None),
+            };
+            Some(PluginFace {
+                action: instance.slot.action.clone(),
+                name: instance.slot.info.name.clone(),
+                note,
+                shown,
+            })
+        })
+    }
+
+    /// Passes the faces that changed to the deck, within its limits. True
+    /// when any did.
+    fn flush(&mut self, now: Instant) -> bool {
+        let faces = self.faces();
+        self.limiter.flush(&faces, now)
+    }
+}
+
+/// The key with `context`, when it belongs to plugin `uuid`: a plugin can only
+/// change its own keys.
+fn own_key<'a>(
+    keys: &'a mut [Option<Instance>; KEYS],
+    uuid: &str,
+    context: &str,
+) -> Option<(usize, &'a mut Instance)> {
+    keys.iter_mut().enumerate().find_map(|(index, instance)| {
+        instance
+            .as_mut()
+            .filter(|instance| instance.context == context && instance.slot.plugin.uuid == uuid)
+            .map(|instance| (index, instance))
+    })
+}
+
+/// Sets what a plugin gave for `state`, or for every state.
+fn set<T: Clone>(values: &mut [Option<T>], state: Option<usize>, value: Option<T>) {
+    match state {
+        Some(state) => {
+            if let Some(slot) = values.get_mut(state) {
+                *slot = value;
+            }
+        }
+        None => values.fill(value),
+    }
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    }
+}
+
+/// Keeps plugins from flooding the deck (ADR 0006 decision 11).
+#[derive(Default)]
+struct Limiter {
+    /// What the deck was last given.
+    published: Faces,
+    /// When each key's face was last passed on.
+    last: [Option<Instant>; KEYS],
+    /// When faces were passed on in the last second.
+    recent: VecDeque<Instant>,
+    /// The key served first next time, so every waiting key gets its turn.
+    cursor: usize,
+    /// When a face held back may be passed on.
+    next: Option<Instant>,
+}
+
+impl Limiter {
+    fn flush(&mut self, faces: &Faces, now: Instant) -> bool {
+        while self
+            .recent
+            .front()
+            .is_some_and(|sent| now.duration_since(*sent) >= SECOND)
+        {
+            self.recent.pop_front();
+        }
+        self.next = None;
+        let mut changed = false;
+        let start = self.cursor;
+        for step in 0..KEYS {
+            let index = (start + step) % KEYS;
+            if faces[index] == self.published[index] {
+                continue;
+            }
+            let key_ready = self.last[index].map(|last| last + KEY_INTERVAL);
+            if let Some(ready) = key_ready.filter(|ready| *ready > now) {
+                self.next = Some(self.next.map_or(ready, |next| next.min(ready)));
+                continue;
+            }
+            if self.recent.len() >= DECK_FACES {
+                let ready = self.recent[0] + SECOND;
+                self.next = Some(self.next.map_or(ready, |next| next.min(ready)));
+                continue;
+            }
+            self.published[index] = faces[index].clone();
+            self.last[index] = Some(now);
+            self.recent.push_back(now);
+            self.cursor = (index + 1) % KEYS;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Where plugin logs go: `plugin-state/` beside the plugins folder.
+fn state_directory() -> Result<PathBuf> {
+    Ok(super::directory()?.with_file_name("plugin-state"))
+}
+
+/// Starts a plugin's program, its output going to `plugin-state/<uuid>.log`.
+fn launch(plugin: &Plugin, port: u16, info: &str) -> Result<Process> {
+    let program = plugin
+        .program
+        .as_ref()
+        .map_err(|reason| anyhow!("{reason}"))?;
+    let log = log_file(&plugin.uuid)?;
+    executable(program)?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .current_dir(&plugin.folder)
+        .args(["-port", &port.to_string(), "-pluginUUID", &plugin.uuid])
+        .args(["-registerEvent", "registerPlugin", "-info", info])
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("start {}", program.display()))?;
+    let (stop, stopping) = oneshot::channel::<()>();
+    let (exit, exited) = oneshot::channel();
+    tokio::spawn(async move {
+        let stopped = tokio::select! {
+            _ = child.wait() => false,
+            _ = stopping => true,
+        };
+        // Its socket has closed, so an OpenAction plugin is on its way out.
+        if stopped
+            && time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let _ = exit.send(());
+    });
+    Ok(Process { exited, stop })
+}
+
+fn log_file(uuid: &str) -> Result<File> {
+    let directory = state_directory()?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&directory)
+        .with_context(|| format!("create {}", directory.display()))?;
+    let path = directory.join(format!("{uuid}.log"));
+    let full = fs::metadata(&path).is_ok_and(|metadata| metadata.len() > LOG_LIMIT);
+    let mut options = OpenOptions::new();
+    options.create(true);
+    if full {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))
+}
+
+/// Archives often drop the program's executable bit; OpenDeck sets it too.
+fn executable(program: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(program)?.permissions().mode();
+        if mode & 0o111 == 0 {
+            fs::set_permissions(program, fs::Permissions::from_mode(mode | 0o755))
+                .with_context(|| format!("make {} executable", program.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = program;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine;
+    use serde_json::json;
+    use tokio::net::TcpStream;
+    use tokio_tungstenite::{
+        MaybeTlsStream, WebSocketStream, connect_async, tungstenite::client::IntoClientRequest,
+    };
+
+    use super::*;
+    use crate::plugin::State as ManifestState;
+
+    type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+    /// A plugin program as the test plays it: it has connected and
+    /// registered; the test reads and writes its socket.
+    struct Fake {
+        socket: Socket,
+        port: u16,
+        info: Value,
+        /// Send or drop to make the "program" exit.
+        exit: oneshot::Sender<()>,
+        /// Resolves when the host stops the program.
+        stopped: oneshot::Receiver<()>,
+    }
+
+    /// A launcher whose programs connect and register as the plugin, then
+    /// hand their socket to the test.
+    fn fakes() -> (Launcher, mpsc::UnboundedReceiver<Fake>) {
+        let (send, received) = mpsc::unbounded_channel();
+        let launcher: Launcher = Arc::new(move |plugin: &Plugin, port: u16, info: &str| {
+            let (exit, exited_by_test) = oneshot::channel::<()>();
+            let (stop, stopped) = oneshot::channel::<()>();
+            let (exited, exited_here) = oneshot::channel();
+            let info: Value = serde_json::from_str(info)?;
+            let uuid = plugin.uuid.clone();
+            let send = send.clone();
+            tokio::spawn(async move {
+                let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}"))
+                    .await
+                    .expect("connect to the host");
+                let registration = json!({ "event": "registerPlugin", "uuid": uuid });
+                socket
+                    .send(Message::text(registration.to_string()))
+                    .await
+                    .expect("register");
+                let fake = Fake {
+                    socket,
+                    port,
+                    info,
+                    exit,
+                    stopped,
+                };
+                let _ = send.send(fake);
+                let _ = exited_by_test.await;
+                let _ = exited.send(());
+            });
+            Ok(Process {
+                exited: exited_here,
+                stop,
+            })
+        });
+        (launcher, received)
+    }
+
+    fn plugin() -> Arc<Plugin> {
+        Arc::new(Plugin {
+            uuid: "com.example.net".to_owned(),
+            folder: std::env::temp_dir(),
+            name: "Example".to_owned(),
+            version: "1.2.0".to_owned(),
+            program: Ok(PathBuf::from("unused")),
+            actions: BTreeMap::new(),
+        })
+    }
+
+    fn slot(action: &str, settings: Value) -> Slot {
+        let state = |title: &str| ManifestState {
+            image: None,
+            title: Some(title.to_owned()),
+            show_title: true,
+        };
+        Slot {
+            action: action.to_owned(),
+            settings: object(settings),
+            plugin: plugin(),
+            info: Arc::new(Action {
+                name: "Clients".to_owned(),
+                states: vec![state("Idle"), state("On")],
+                automatic_states: true,
+            }),
+        }
+    }
+
+    fn keys(at: &[(usize, Slot)]) -> [Option<Slot>; KEYS] {
+        let mut keys: [Option<Slot>; KEYS] = Default::default();
+        for (index, slot) in at {
+            keys[*index] = Some(slot.clone());
+        }
+        keys
+    }
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    async fn next(socket: &mut Socket) -> Result<Value> {
+        loop {
+            let message = time::timeout(WAIT, socket.next())
+                .await
+                .context("no message from the host")?
+                .context("the host closed the socket")??;
+            if let Message::Text(text) = message {
+                return Ok(serde_json::from_str(&text)?);
+            }
+        }
+    }
+
+    async fn send(socket: &mut Socket, message: Value) -> Result<()> {
+        Ok(socket.send(Message::text(message.to_string())).await?)
+    }
+
+    async fn launched(fakes: &mut mpsc::UnboundedReceiver<Fake>) -> Result<Fake> {
+        time::timeout(WAIT, fakes.recv())
+            .await
+            .context("the plugin was not started")?
+            .context("the launcher went away")
+    }
+
+    /// Waits until key `index` shows a face that passes `check`.
+    async fn face(
+        host: &mut Host,
+        index: usize,
+        check: impl Fn(&PluginFace) -> bool,
+    ) -> Result<PluginFace> {
+        time::timeout(WAIT, async {
+            loop {
+                if let Some(face) = host.faces.borrow_and_update()[index].clone()
+                    && check(&face)
+                {
+                    return Ok(face);
+                }
+                host.faces.changed().await?;
+            }
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "key {index} never showed the face: {:?}",
+                host.faces.borrow()[index]
+            )
+        })?
+    }
+
+    fn title(face: &PluginFace) -> Option<&str> {
+        face.shown.as_ref()?.title.as_deref()
+    }
+
+    fn png() -> Result<Vec<u8>> {
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            &[255, 0, 0, 255].repeat(4),
+            2,
+            2,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(png)
+    }
+
+    #[tokio::test]
+    async fn a_plugin_baredeck_started_drives_its_key() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher);
+        let action = "com.example.net.clients";
+        let globals = BTreeMap::from([(
+            "com.example.net".to_owned(),
+            object(json!({ "token_file": "~/token" })),
+        )]);
+        host.show(
+            keys(&[(7, slot(action, json!({ "site": "default" })))]),
+            globals,
+        );
+        let Fake {
+            mut socket,
+            info,
+            exit: _exit,
+            ..
+        } = launched(&mut fakes).await?;
+        // What the openaction crate needs to start, and what tells a plugin
+        // the host is BareDeck.
+        assert!(
+            info["application"]["version"]
+                .as_str()
+                .is_some_and(|version| version.starts_with("BareDeck "))
+        );
+        assert_eq!(
+            info["plugin"],
+            json!({ "uuid": "com.example.net", "version": "1.2.0" })
+        );
+        assert_eq!(
+            info["devices"][0]["size"],
+            json!({ "columns": 5, "rows": 3 })
+        );
+        assert_eq!(info["devices"][0]["type"], json!(0));
+
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        let appear = next(&mut socket).await?;
+        assert_eq!(appear["event"], "willAppear");
+        assert_eq!(appear["action"], action);
+        let context = appear["context"].as_str().context("a context")?.to_owned();
+        assert_eq!(
+            appear["payload"],
+            json!({
+                "settings": { "site": "default" },
+                "coordinates": { "column": 2, "row": 1 },
+                "controller": "Keypad",
+                "state": 0,
+                "isInMultiAction": false,
+            })
+        );
+        // Until the plugin sets anything, the manifest's state shows.
+        let shown = face(&mut host, 7, |face| face.note == PluginNote::Running).await?;
+        assert_eq!(title(&shown), Some("Idle"));
+
+        // A press and a release; a two-state key switches state on release.
+        host.press(7, true);
+        let down = next(&mut socket).await?;
+        assert_eq!(
+            (down["event"].as_str(), down["context"].as_str()),
+            (Some("keyDown"), Some(&*context))
+        );
+        host.press(7, false);
+        let up = next(&mut socket).await?;
+        assert_eq!(
+            (up["event"].as_str(), up["payload"]["state"].as_u64()),
+            (Some("keyUp"), Some(1))
+        );
+        face(&mut host, 7, |face| title(face) == Some("On")).await?;
+
+        send(&mut socket, json!({ "event": "setTitle", "context": context, "payload": { "title": "42\nclients" } })).await?;
+        face(&mut host, 7, |face| title(face) == Some("42\nclients")).await?;
+        let png = png()?;
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        send(
+            &mut socket,
+            json!({ "event": "setImage", "context": context, "payload": { "image": url } }),
+        )
+        .await?;
+        face(&mut host, 7, |face| {
+            face.shown
+                .as_ref()
+                .and_then(|shown| shown.image.as_ref())
+                .is_some_and(|image| image.bytes() == png)
+        })
+        .await?;
+        send(
+            &mut socket,
+            json!({ "event": "showOk", "context": context }),
+        )
+        .await?;
+        face(&mut host, 7, |face| {
+            face.shown
+                .as_ref()
+                .is_some_and(|shown| shown.alert == Some(Alert::Ok))
+        })
+        .await?;
+        // The alert goes by itself.
+        face(&mut host, 7, |face| {
+            face.shown
+                .as_ref()
+                .is_some_and(|shown| shown.alert.is_none())
+        })
+        .await?;
+
+        // Settings: what the plugin stores, with deck.toml's over it.
+        send(&mut socket, json!({ "event": "setSettings", "context": context, "payload": { "site": "other", "count": 3 } })).await?;
+        send(
+            &mut socket,
+            json!({ "event": "getSettings", "context": context }),
+        )
+        .await?;
+        let settings = next(&mut socket).await?;
+        assert_eq!(settings["event"], "didReceiveSettings");
+        assert_eq!(
+            settings["payload"]["settings"],
+            json!({ "site": "default", "count": 3 })
+        );
+        send(&mut socket, json!({ "event": "setGlobalSettings", "context": "com.example.net", "payload": { "polls": 2 } })).await?;
+        send(
+            &mut socket,
+            json!({ "event": "getGlobalSettings", "context": "com.example.net" }),
+        )
+        .await?;
+        let globals = next(&mut socket).await?;
+        assert_eq!(globals["event"], "didReceiveGlobalSettings");
+        assert_eq!(
+            globals["payload"]["settings"],
+            json!({ "token_file": "~/token", "polls": 2 })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_the_plugin_baredeck_started_can_register_and_only_once() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let host = Host::with_launcher(launcher);
+        host.show(
+            keys(&[(0, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+        );
+        let Fake {
+            mut socket,
+            port,
+            exit: _exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        let url = format!("ws://127.0.0.1:{port}");
+
+        // A web page: browsers always send Origin.
+        let mut request = url.as_str().into_client_request()?;
+        request
+            .headers_mut()
+            .insert("origin", "https://example.com".parse()?);
+        assert!(
+            connect_async(request).await.is_err(),
+            "a web page connected"
+        );
+
+        // A plugin BareDeck did not start, and a second registration of the
+        // one it did: both are closed without a word.
+        for uuid in ["com.example.other", "com.example.net"] {
+            let (mut intruder, _) = connect_async(&url).await?;
+            send(
+                &mut intruder,
+                json!({ "event": "registerPlugin", "uuid": uuid }),
+            )
+            .await?;
+            let answer = time::timeout(WAIT, intruder.next()).await?;
+            assert!(
+                matches!(answer, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+                "{uuid} got {answer:?}"
+            );
+        }
+        // The real plugin still gets its key.
+        assert_eq!(next(&mut socket).await?["event"], "willAppear");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plugin_that_exits_is_started_again_after_a_pause_that_grows() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher);
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+        );
+        let mut pauses = Vec::new();
+        let mut fake = launched(&mut fakes).await?;
+        for _ in 0..2 {
+            face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
+            let exited = Instant::now();
+            drop(fake.exit);
+            face(&mut host, 3, |face| face.note == PluginNote::NotRunning).await?;
+            fake = launched(&mut fakes).await?;
+            pauses.push(exited.elapsed());
+        }
+        assert!(pauses[0] >= Duration::from_millis(900), "{pauses:?}");
+        assert!(pauses[1] >= Duration::from_millis(1900), "{pauses:?}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plugin_whose_keys_go_hears_so_and_is_stopped() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let host = Host::with_launcher(launcher);
+        host.show(
+            keys(&[(1, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+        );
+        let Fake {
+            mut socket,
+            stopped,
+            exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        assert_eq!(next(&mut socket).await?["event"], "willAppear");
+        host.show(Default::default(), BTreeMap::new());
+        assert_eq!(next(&mut socket).await?["event"], "willDisappear");
+        time::timeout(WAIT, stopped).await?.ok();
+        assert!(
+            matches!(
+                time::timeout(WAIT, socket.next()).await?,
+                None | Some(Ok(Message::Close(_))) | Some(Err(_))
+            ),
+            "the socket stayed open"
+        );
+        drop(exit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_message_over_4_mb_closes_the_plugins_connection() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher);
+        host.show(
+            keys(&[(1, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+        );
+        let Fake {
+            mut socket, exit, ..
+        } = launched(&mut fakes).await?;
+        face(&mut host, 1, |face| face.note == PluginNote::Running).await?;
+        let _ = socket
+            .send(Message::text("x".repeat(MAX_MESSAGE + 1)))
+            .await;
+        face(&mut host, 1, |face| face.note == PluginNote::NotRunning).await?;
+        drop(exit);
+        Ok(())
+    }
+
+    fn titled(text: &str) -> Option<PluginFace> {
+        Some(PluginFace {
+            action: "a".to_owned(),
+            name: "A".to_owned(),
+            note: PluginNote::Running,
+            shown: Some(Shown {
+                image: None,
+                title: Some(text.to_owned()),
+                alert: None,
+            }),
+        })
+    }
+
+    #[test]
+    fn faces_reach_the_deck_at_most_10_a_second_per_key_and_30_for_the_deck() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut limiter = Limiter::default();
+        let all = |text: &str| -> Faces { std::array::from_fn(|_| titled(text)) };
+
+        let mut faces: Faces = Default::default();
+        faces[0] = titled("1");
+        assert!(limiter.flush(&faces, at(0)));
+        // Unchanged: nothing to pass on.
+        assert!(!limiter.flush(&faces, at(5)));
+        // Too soon for key 0: held back, and only the newest face is kept.
+        faces[0] = titled("2");
+        assert!(!limiter.flush(&faces, at(10)));
+        faces[0] = titled("3");
+        assert!(!limiter.flush(&faces, at(20)));
+        assert_eq!(limiter.next, Some(at(100)));
+        assert!(limiter.flush(&faces, at(100)));
+        assert_eq!(limiter.published[0], titled("3"));
+
+        // 2 faces so far this second; the deck takes 28 more.
+        assert!(limiter.flush(&all("a"), at(200))); // keys 0..15: 15 more, 17
+        assert!(limiter.flush(&all("b"), at(300))); // 13 of 15, 30
+        let held: Vec<usize> = (0..KEYS)
+            .filter(|index| limiter.published[*index] != titled("b"))
+            .collect();
+        assert_eq!(held.len(), 2);
+        // The keys held back are served first once the deck has room, and
+        // every key gets a turn before any key gets a second.
+        assert!(!limiter.flush(&all("c"), at(400)));
+        assert_eq!(limiter.next, Some(at(1000)));
+        // At 1.1 s the sends at 0 and 0.1 s have aged out: room for 2.
+        assert!(limiter.flush(&all("c"), at(1100)));
+        for index in &held {
+            assert_eq!(
+                limiter.published[*index],
+                titled("c"),
+                "key {index} was starved"
+            );
+        }
+        let served = (0..KEYS)
+            .filter(|index| limiter.published[*index] == titled("c"))
+            .count();
+        assert_eq!(served, 2, "the deck went over 30 faces a second");
+    }
+}

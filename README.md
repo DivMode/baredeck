@@ -41,9 +41,10 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
   Keys are drawn in Rust and sent as the small JPEGs the device expects.
 - **Declarative configuration.** A config file says what each key does, so a
   deck can live in version control or a Nix configuration.
-- **Integrations in Rust.** Built in, not plugins running in a JavaScript
-  runtime. Support for Elgato's JavaScript plugins may come later as an
-  opt-in extra that costs nothing when unused.
+- **Integrations in Rust.** T3 Code is built in. Other integrations are
+  native plugins that speak the OpenAction protocol, with no web view or
+  JavaScript runtime. A deck without plugin keys runs no plugin code: no
+  thread, socket or timer.
 - **Nothing heavy in the background.** One process drives the deck and shows
   a menu bar or tray icon; its window (GPUI) exists only while you have it
   open.
@@ -346,6 +347,48 @@ Preview takes a raw T3 Code shell snapshot or a recording with `snapshot` and
 `serverConfig` objects, as in the fixture. Include `serverConfig` to preview
 control faces and weekly usage. The weekly usage sample is in
 `tests/fixtures/snapshot.json`.
+
+### Plugins
+
+A plugin is an `.sdPlugin` folder in `~/.config/baredeck/plugins/`
+(`$HOME\.config\baredeck\plugins\` on Windows) whose program speaks the
+[OpenAction](https://openaction.amankhanna.me/) WebSocket protocol, the one
+OpenDeck uses. Plugins built on the Rust
+[`openaction`](https://crates.io/crates/openaction) crate run unchanged. A
+plugin key names one of its plugin's actions, with settings the plugin reads:
+
+```toml
+keys = [
+  # ...
+  { type = "plugin", action = "com.example.net.clients", settings = { site = "default" } },
+]
+
+# Settings every key of one plugin shares.
+[plugins."com.example.net"]
+token_file = "~/.config/example/token"
+```
+
+BareDeck starts a plugin when a key of the deck uses it and stops it when
+none does. It runs the program named by the manifest's `CodePath` for the
+system (`CodePathMac`, `CodePathWin` or `CodePathLin`, or `CodePaths` by
+target) and lets it connect only from this computer, only once, and only
+under the UUID it was started with. A plugin that exits is started again after
+1 second, doubling to at most 30. Its output goes to
+`plugin-state/<uuid>.log` beside the plugins folder.
+
+The key shows the action's manifest image and title until the plugin sets its
+own with `setTitle`, `setImage` (a PNG or JPEG data URL up to 1 MB)
+or `setState`; `showOk` and `showAlert` flash a mark. Each key's face changes
+at most 10 times a second and the deck's 30 times a second, the newest face
+winning. A press sends `keyDown` and `keyUp`, and a key with two states
+switches between them as OpenDeck does. `setGlobalSettings` lasts while a key
+uses the plugin, across its restarts, and `setSettings` while the key shows
+that action; settings from `deck.toml` win over both.
+`openUrl` opens http and https links.
+
+Not yet supported: SVG images, image file paths in `setImage`, settings that
+outlast BareDeck, property inspectors, and installing plugins from GitHub. The design is ADR 0006
+([pull request #36](https://github.com/DivMode/baredeck/pull/36)).
 
 ## License
 
