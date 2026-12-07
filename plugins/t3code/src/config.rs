@@ -4,16 +4,20 @@
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tungstenite::http::Uri;
 
-/// The global setting the plugin keeps the issued token's SHA-256 in.
+use crate::token::Issued;
+
+/// The global settings the plugin keeps the token it issued in: its SHA-256,
+/// and when, in seconds since the Unix epoch.
 pub const ISSUED: &str = "issued_token_sha256";
+pub const ISSUED_AT: &str = "issued_at";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -51,10 +55,17 @@ impl Config {
     }
 }
 
-/// The SHA-256 of the token the plugin issued last, from its global
-/// settings.
-pub fn issued(settings: &Map<String, Value>) -> Option<String> {
-    settings.get(ISSUED)?.as_str().map(str::to_owned)
+/// The token the plugin issued last, from its global settings.
+pub fn issued(settings: &Map<String, Value>) -> Option<Issued> {
+    Some(Issued {
+        digest: settings.get(ISSUED)?.as_str()?.to_owned(),
+        at: settings.get(ISSUED_AT)?.as_u64()?,
+    })
+}
+
+/// What the plugin keeps of the token it issued.
+pub fn keep(issued: &Issued) -> Value {
+    json!({ (ISSUED): issued.digest, (ISSUED_AT): issued.at })
 }
 
 /// T3 Code's address as the plugin connects to it: `origin`, which must be
@@ -97,12 +108,40 @@ pub fn loopback_origin(origin: &str) -> Result<String> {
     Ok(format!("http://{}", SocketAddr::new(ip, port)))
 }
 
-/// `~/` is the home directory.
+/// `~/` is the home directory. Any other path must be absolute: the plugin
+/// runs in its own folder and can't know where deck.toml is.
 fn expand_home(path: &str) -> Result<PathBuf, String> {
     match path.strip_prefix("~/") {
         Some(rest) => std::env::home_dir()
             .map(|home| home.join(rest))
             .ok_or_else(|| format!("{path} starts with ~/, but there is no home directory")),
-        None => Ok(PathBuf::from(path)),
+        None if Path::new(path).is_absolute() => Ok(PathBuf::from(path)),
+        None => Err(format!(
+            "The T3 Code plugin's token_file, {path}, must be an absolute path or start with ~/."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{Context, Result};
+    use serde_json::{Map, Value, json};
+
+    use super::Config;
+
+    /// A relative token file would be resolved in the plugin's own folder,
+    /// inside the app: it is refused, not written there.
+    #[test]
+    fn a_relative_token_file_is_refused() -> Result<()> {
+        let settings = |token_file: &str| {
+            serde_json::from_value::<Map<String, Value>>(json!({ "token_file": token_file }))
+        };
+        let refused = Config::from_settings(&settings("t3-token")?)
+            .err()
+            .context("a relative token file was accepted")?;
+        assert!(refused.contains("absolute"), "{refused}");
+        let home = Config::from_settings(&settings("~/t3-token")?).map_err(anyhow::Error::msg)?;
+        assert!(home.token_file.is_absolute());
+        Ok(())
     }
 }

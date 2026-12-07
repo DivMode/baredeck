@@ -11,6 +11,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -96,27 +97,56 @@ pub fn missing(error: &anyhow::Error, token_file: &Path) -> bool {
         && matches!(token_file.symlink_metadata(), Err(error) if error.kind() == io::ErrorKind::NotFound)
 }
 
+/// A token the plugin issued: its SHA-256, and when, in seconds since the
+/// Unix epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issued {
+    pub digest: String,
+    pub at: u64,
+}
+
+/// How long a token the plugin issued is not replaced when T3 Code rejects
+/// it: long enough that a plugin restarted over and over doesn't issue a
+/// token each time, short enough that one T3 Code revoked or let expire is
+/// replaced the next day.
+pub const NOT_REPLACED_FOR: u64 = 24 * 60 * 60;
+
+/// Seconds since the Unix epoch.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 /// The T3 Code connection's tokens: it issues one when the token file is
 /// missing, and one replacement for a token T3 Code rejects. A token it
 /// issued that is rejected too is reported, not replaced, until the token
-/// file changes.
+/// file changes or `NOT_REPLACED_FOR` has passed since it was issued.
 pub struct Tokens {
     /// T3 Code's command line, `t3_command()` outside tests.
     t3: Result<PathBuf, String>,
-    /// The SHA-256 of the token the plugin issued last, which is not
-    /// replaced again: from the global settings, then each one it issues.
-    issued: Option<String>,
-    /// Told the SHA-256 of each token issued, to keep in the global settings.
-    keep: UnboundedSender<String>,
+    /// The token the plugin issued last: from the global settings, then
+    /// each one it issues.
+    issued: Option<Issued>,
+    /// Told each token issued, to keep in the global settings.
+    keep: UnboundedSender<Issued>,
 }
 
 impl Tokens {
     pub fn new(
         t3: Result<PathBuf, String>,
-        issued: Option<String>,
-        keep: UnboundedSender<String>,
+        issued: Option<Issued>,
+        keep: UnboundedSender<Issued>,
     ) -> Self {
         Self { t3, issued, keep }
+    }
+
+    /// Whether `token` is the one the plugin issued, recently enough not to
+    /// be replaced.
+    fn kept(&self, token: &str) -> bool {
+        self.issued.as_ref().is_some_and(|issued| {
+            issued.digest == digest(token) && now().saturating_sub(issued.at) < NOT_REPLACED_FOR
+        })
     }
 
     /// A WebSocket ticket from `request`, which T3 Code answers with
@@ -132,10 +162,14 @@ impl Tokens {
             Err(error) => return Err(error),
         };
         match request(&token) {
-            Err(error)
-                if error.downcast_ref::<Rejected>().is_some()
-                    && self.issued.as_deref() != Some(digest(&token).as_str()) =>
-            {
+            Err(error) if error.downcast_ref::<Rejected>().is_some() => {
+                if self.kept(&token) {
+                    return Err(error.context(format!(
+                        "T3 Code rejected the token this plugin issued into {}. Delete that \
+                         file to issue another now; otherwise one is issued a day after it",
+                        token_file.display()
+                    )));
+                }
                 let token = self.issue(token_file)?;
                 request(&token)
             }
@@ -158,7 +192,10 @@ impl Tokens {
         let t3 = self.t3.as_ref().map_err(|error| anyhow!("{error}"))?;
         issue_token(t3, token_file)?;
         let token = read_token_file(token_file)?;
-        let issued = digest(&token);
+        let issued = Issued {
+            digest: digest(&token),
+            at: now(),
+        };
         self.issued = Some(issued.clone());
         #[expect(
             clippy::let_underscore_must_use,

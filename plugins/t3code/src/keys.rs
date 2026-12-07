@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     render::{Phase, Renderer},
     state::{Face, Key, View},
     t3::{self, Connection, Input, UsageLimits},
-    token::Tokens,
+    token::{Issued, Tokens},
 };
 
 /// What the actions and the host tell the plugin.
@@ -114,7 +114,7 @@ pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: 
                 None => break,
             },
             () = changed(plugin.connection.as_mut()) => {}
-            Some(hash) = issued.recv() => plugin.host.keep(json!({ (config::ISSUED): hash })).await,
+            Some(token) = issued.recv() => plugin.host.keep(config::keep(&token)).await,
         }
         plugin.follow();
         plugin.show().await;
@@ -138,8 +138,8 @@ struct Plugin<H> {
     host: H,
     renderer: Renderer,
     places: Places,
-    /// Where `Tokens` sends the SHA-256 of each token it issues.
-    keep: UnboundedSender<String>,
+    /// Where `Tokens` sends each token it issues, to keep its hash and time.
+    keep: UnboundedSender<Issued>,
     keys: BTreeMap<String, Key>,
     /// `None` until the plugin-wide settings arrive.
     config: Option<Result<Config, String>>,
@@ -344,7 +344,7 @@ fn target(key: Key, view: Option<&View>) -> Option<Target> {
 mod tests {
     use std::{net::TcpStream, path::Path, sync::atomic::Ordering, time::Duration};
 
-    use anyhow::{Context, Result, bail};
+    use anyhow::{Context, Result, bail, ensure};
     use serde_json::{Map, Value, json};
     use tokio::{
         sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
@@ -359,7 +359,7 @@ mod tests {
         render::{Phase, Renderer},
         state::{Attention, Face, Key},
         testing::{FakeT3, ISSUED, TIMEOUT, issued, scratch, write_token},
-        token::{digest, read_token_file},
+        token::{self, Issued, digest, read_token_file},
     };
 
     /// How long the tests wait to see that nothing happens.
@@ -449,13 +449,13 @@ mod tests {
         }
     }
 
-    fn globals(origin: &str, token_file: &Path, issued: Option<&str>) -> Result<Event> {
+    fn globals(origin: &str, token_file: &Path, issued: Option<&Issued>) -> Result<Event> {
         let mut globals: Map<String, Value> = serde_json::from_value(json!({
             "origin": origin,
             "token_file": token_file.to_str().context("a UTF-8 path")?,
         }))?;
-        if let Some(hash) = issued {
-            globals.insert(config::ISSUED.to_owned(), json!(hash));
+        if let Some(Value::Object(kept)) = issued.map(config::keep) {
+            globals.extend(kept);
         }
         Ok(Event::Globals(globals))
     }
@@ -564,7 +564,18 @@ mod tests {
         let token_file = directory.join("token");
         let mut fake = FakeT3::start()?;
         let hash = digest(ISSUED);
-        let kept = Record::Keep(json!({ "issued_token_sha256": hash }));
+        // What a run kept: only the token's hash, and when it was issued.
+        let kept = |record: Record| -> Result<Issued> {
+            let Record::Keep(Value::Object(kept)) = record else {
+                bail!("not kept settings: {record:?}");
+            };
+            ensure!(
+                kept.len() == 2,
+                "kept more than the hash and its time: {kept:?}"
+            );
+            config::issued(&kept).context("no hash and time kept")
+        };
+        let is_keep = |record: &Record| matches!(record, Record::Keep(_));
 
         // The token file is missing: the plugin issues a token into it and
         // keeps only the token's hash.
@@ -572,22 +583,19 @@ mod tests {
         first.tell(globals(&fake.origin, &token_file, None)?);
         first.tell(appear("overview", Key::Overview));
         assert_eq!(received(&mut fake.tickets).await?, ISSUED);
-        assert_eq!(
-            first
-                .next(|record| matches!(record, Record::Keep(_)))
-                .await?,
-            kept
-        );
+        let issued_first = kept(first.next(is_keep).await?)?;
+        assert_eq!(issued_first.digest, hash);
+        assert!(token::now() - issued_first.at < 60, "issued now");
         assert_eq!(read_token_file(&token_file)?, ISSUED);
         first.stop().await?;
         assert_eq!(issued(&directory), 1);
 
-        // T3 Code now rejects it. The next run is given the hash the first
-        // kept, so it knows the token is the one it issued and does not
-        // replace it again: it waits and tries again.
+        // T3 Code now rejects it. The next run is given what the first kept,
+        // so it knows the token is the one it issued and does not replace it
+        // again: it waits and tries again.
         fake.accepting.store(false, Ordering::SeqCst);
         let mut second = Plugin::start(&t3);
-        second.tell(globals(&fake.origin, &token_file, Some(&hash))?);
+        second.tell(globals(&fake.origin, &token_file, Some(&issued_first))?);
         second.tell(appear("overview", Key::Overview));
         assert_eq!(received(&mut fake.tickets).await?, ISSUED);
         assert_eq!(received(&mut fake.tickets).await?, ISSUED);
@@ -602,12 +610,26 @@ mod tests {
         assert_eq!(received(&mut fake.tickets).await?, "other-token");
         assert_eq!(received(&mut fake.tickets).await?, ISSUED);
         assert_eq!(issued(&directory), 2);
+        assert_eq!(kept(second.next(is_keep).await?)?.digest, hash);
+        second.stop().await?;
+
+        // A day after it was issued, a token T3 Code still rejects (revoked,
+        // or past its lifetime) is replaced once.
+        let day_old = Issued {
+            digest: hash.clone(),
+            at: token::now() - token::NOT_REPLACED_FOR - 1,
+        };
+        let mut third = Plugin::start(&t3);
+        third.tell(globals(&fake.origin, &token_file, Some(&day_old))?);
+        third.tell(appear("overview", Key::Overview));
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
         assert_eq!(
-            second
-                .next(|record| matches!(record, Record::Keep(_)))
-                .await?,
-            kept
+            issued(&directory),
+            3,
+            "a day-old rejected token is replaced"
         );
+        assert!(kept(third.next(is_keep).await?)?.at > day_old.at);
         Ok(())
     }
 

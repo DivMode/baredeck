@@ -548,8 +548,10 @@ There were four ways to add integrations without growing the core:
   Step 5 has begun (#59). The T3 Code plugin (`plugins/t3code`,
   `com.divmode.t3code`) is built and bundled like the others, with
   T3 Code's monitoring keys: the counts, unseen, most urgent, overview and
-  weekly limits, drawn pixel for pixel as the built-in keys draw them. It
-  connects only while one of its keys is on the deck and keeps only the
-  issued token's SHA-256 in the plugin state. No default deck uses it yet:
-  the built-in T3 Code keys, the controls among them, stay in the core until
-  the later steps of #59 move the controls and switch the decks to it.
+  weekly limits, drawn at 216 pixels exactly as the window previews the
+  built-in keys (the golden test checks both), which the host reduces to the
+  key by averaging. It connects only while one of its keys is on the deck and
+  keeps only the issued token's SHA-256 and its time in the plugin state.
+  No default deck uses it yet: the built-in T3 Code keys, the controls among
+  them, stay in the core until the later steps of #59 move the controls and
+  switch the decks to it.
