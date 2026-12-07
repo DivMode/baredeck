@@ -1,0 +1,40 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.divmode.grafana",
+  "Name": "Grafana Alerts",
+  "Version": "0.1.0.0",
+  "Author": "DivMode",
+  "Description": "Firing alerts and alert rule states from Grafana-managed alerting.",
+  "URL": "https://github.com/DivMode/baredeck",
+  "Category": "Grafana",
+  "Icon": "imgs/plugin",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.5" },
+  "OS": [
+    { "Platform": "mac", "MinimumVersion": "10.15" },
+    { "Platform": "windows", "MinimumVersion": "10" },
+    { "Platform": "linux", "MinimumVersion": "0" }
+  ],
+  "CodePath": "bin/baredeck-grafana",
+  "CodePathMac": "bin/baredeck-grafana",
+  "CodePathLin": "bin/baredeck-grafana",
+  "CodePathWin": "bin/baredeck-grafana.exe",
+  "Actions": [
+    {
+      "UUID": "com.divmode.grafana.firing",
+      "Name": "Firing alerts",
+      "Tooltip": "Firing alerts that are not silenced or inhibited, optionally narrowed by label matchers. Hold to open Grafana.",
+      "Icon": "imgs/firing",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/firing" }]
+    },
+    {
+      "UUID": "com.divmode.grafana.rule",
+      "Name": "Alert rule",
+      "Tooltip": "One alert rule's state, by its UID. Hold to open the rule in Grafana.",
+      "Icon": "imgs/rule",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/rule" }]
+    }
+  ]
+}

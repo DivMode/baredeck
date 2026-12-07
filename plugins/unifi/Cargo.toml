@@ -10,10 +10,13 @@ publish = false
 [dependencies]
 # The OpenAction plugin protocol, as BareDeck and OpenDeck speak it.
 openaction = "2.8"
-# The console's Network Integration API over HTTPS. No TLS roots: the
-# console's certificate is pinned (tls.rs), so reqwest only needs rustls with
-# the ring provider. 0.12, because 0.13's rustls features always compile in
-# the platform verifier, which a pinned client never uses.
+# The console's Network Integration API over HTTPS. The console's
+# certificate is pinned (tls.rs), with a TLS configuration of the plugin's
+# own, so reqwest only needs rustls with the ring provider. The release
+# builds the whole workspace, so Cargo's feature unification gives reqwest
+# the Grafana plugin's root features here too and compiles TLS roots in;
+# this client never uses them. 0.12, because 0.13's rustls features always
+# compile in the platform verifier.
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-manual-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

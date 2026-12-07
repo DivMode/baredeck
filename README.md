@@ -467,8 +467,8 @@ Not yet supported: property inspectors. The design is
 
 #### Plugins that come with BareDeck
 
-BareDeck's own plugins, today [UniFi](#unifi-plugin), come with it, built for
-the same system:
+BareDeck's own plugins, today [UniFi](#unifi-plugin) and
+[Grafana](#grafana-plugin), come with it, built for the same system:
 
 - `BareDeck.app` (the cask, or the macOS archives) holds them in
   `BareDeck.app/Contents/Resources/plugins`;
@@ -619,6 +619,80 @@ CHANGED`. If the console's certificate really changed, the plugin's log
 trust its next certificate on first use. Other faces say what is wrong: `NO CONSOLE`,
 `NO KEY`, `BAD KEY` (the console refused the key), `OFFLINE`, `NO SITE` and
 `NO GATEWAY`, with the detail in the log.
+
+#### Grafana plugin
+
+[`plugins/grafana`](plugins/grafana) is a plugin, `com.divmode.grafana`, that
+shows Grafana's alerts through Grafana-managed alerting's HTTP API, on
+Grafana Cloud or your own Grafana. It asks only while one of its keys is on
+the deck, every 30 seconds by default, and never writes to Grafana. A short
+press fetches that key's figure at once; holding a key for half a second
+opens the page behind it in your browser.
+
+| Action | Shows |
+| --- | --- |
+| `com.divmode.grafana.firing` | How many alerts are firing, leaving out silenced and inhibited ones, and blinks while any are; `settings = { matchers = 'severity="critical"' }` counts only those that match, in Alertmanager's syntax, several separated by commas. Holding it opens Grafana's alert list. |
+| `com.divmode.grafana.rule` | One alert rule's state, `settings = { uid = "<rule uid>" }`: Normal, Pending, FIRING, Recovering, No data, Error or Paused, blinking while it fires. Holding it opens the rule's page. |
+
+It comes with `BareDeck.app`, the Homebrew formula and the release archives
+(see [Plugins that come with BareDeck](#plugins-that-come-with-baredeck)). To
+build it yourself, install the program beside its manifest and
+`baredeck.json` (on Windows the program is `bin\baredeck-grafana.exe`):
+
+```sh
+cargo build --release -p baredeck-grafana
+mkdir -p ~/.config/baredeck/plugins/com.divmode.grafana.sdPlugin/bin
+cp plugins/grafana/manifest.json plugins/grafana/baredeck.json ~/.config/baredeck/plugins/com.divmode.grafana.sdPlugin/
+cp target/release/baredeck-grafana ~/.config/baredeck/plugins/com.divmode.grafana.sdPlugin/bin/
+```
+
+```toml
+keys = [
+  { type = "plugin", action = "com.divmode.grafana.firing", settings = { matchers = 'severity="critical"' } },
+  { type = "plugin", action = "com.divmode.grafana.rule", settings = { uid = "fe2kq0xy1abcde" } },
+  # ...
+]
+
+[plugins."com.divmode.grafana"]
+url = "https://example.grafana.net"
+# A service account token, in a file of its own: deck.toml may be in
+# version control.
+token_file = "~/.config/baredeck/grafana-token"
+# Optional: seconds between requests while a key is on the deck (default
+# 30, at least 10).
+# interval = 30
+```
+
+Make the token in Grafana under Administration → Users and access → Service
+accounts. The Viewer role is enough: the plugin reads alert instances and
+rules (`alert.instances:read`, `alert.rules:read`). A rule's UID is the part
+of its address between `/alerting/grafana/` and `/view`.
+
+Rule keys ask for their rules by UID (`rule_uid`), which Grafana filters by
+from 12.4 on. Older versions ignore it and return every rule, so on a large
+installation rule keys need Grafana 12.4 or later: the full list can run
+past the plugin's limits of 8 MB per reply and 8 seconds per request.
+
+`https://` addresses are checked against both the system's trust store and
+Mozilla's root certificates, so a Grafana with a certificate from a private
+CA works once that CA is in the system's trust store. `http://` works too,
+for a Grafana on your own network, but the token then crosses the network
+unencrypted. The plugin follows no redirects, so the token goes only to the
+address you set. It uses a proxy only when the environment BareDeck runs in
+sets one: `HTTPS_PROXY`, `HTTP_PROXY` or `ALL_PROXY` (or their lowercase
+forms), with `NO_PROXY` (or `no_proxy`) naming hosts to reach directly.
+
+The firing count comes from Grafana's own Alertmanager, and holding a firing
+key opens that Alertmanager's alert list. If your Grafana sends its alerts
+only to an external Alertmanager, that one holds them and the key shows
+`All clear`; point the key at rules with `uid` instead. Other faces say what
+is wrong: `NO URL`, `BAD URL`, `BAD SETTING`, `NO TOKEN`, `BAD TOKEN`
+(Grafana refused the token), `NO ACCESS` (the token's role can't read that
+key's alerts or rules), `OFFLINE`, `BAD CERT` (Grafana's certificate isn't
+trusted), `MOVED` (Grafana redirects elsewhere; the log names where, to set
+as `url`), `HTTP <status>` (another HTTP error), `BAD MATCHERS`, `NO UID`,
+`NO RULE` and `BAD REPLY`, with the detail in the plugin's log
+(`plugin-state/com.divmode.grafana.log`).
 
 ## Development
 

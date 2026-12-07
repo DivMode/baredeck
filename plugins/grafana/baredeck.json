@@ -1,0 +1,47 @@
+{
+  "plugin": [
+    {
+      "name": "url",
+      "label": "Grafana",
+      "type": "text",
+      "placeholder": "https://example.grafana.net",
+      "help": "Grafana's address, with its sub-path if it has one. With http:// the token crosses the network unencrypted."
+    },
+    {
+      "name": "token_file",
+      "label": "Token file",
+      "type": "file",
+      "placeholder": "~/.config/baredeck/grafana-token",
+      "help": "A file holding only a service account token, made in Grafana under Administration, Users and access, Service accounts. The Viewer role is enough. The token itself stays out of deck.toml."
+    },
+    {
+      "name": "interval",
+      "label": "Refresh every",
+      "type": "number",
+      "min": 10,
+      "default": 30,
+      "placeholder": "30",
+      "help": "Seconds between requests while a key is on the deck. At least 10."
+    }
+  ],
+  "actions": {
+    "com.divmode.grafana.firing": [
+      {
+        "name": "matchers",
+        "label": "Label matchers",
+        "type": "text",
+        "placeholder": "severity=\"critical\", team=~\"db|web\"",
+        "help": "Counts only the alerts these match, in Alertmanager's syntax, separated by commas. Leave it empty to count every firing alert."
+      }
+    ],
+    "com.divmode.grafana.rule": [
+      {
+        "name": "uid",
+        "label": "Rule UID",
+        "type": "text",
+        "placeholder": "fe2kq0xy1abcde",
+        "help": "The alert rule's UID, the part of its address in Grafana between /alerting/grafana/ and /view."
+      }
+    ]
+  }
+}

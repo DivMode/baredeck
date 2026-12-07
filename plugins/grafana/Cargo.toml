@@ -1,0 +1,36 @@
+[package]
+name = "baredeck-grafana"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Grafana alerts on Stream Deck keys: an OpenAction plugin for BareDeck"
+repository = "https://github.com/DivMode/baredeck"
+publish = false
+
+[dependencies]
+# The OpenAction plugin protocol, as BareDeck and OpenDeck speak it.
+openaction = "2.8"
+# Grafana's alerting HTTP API. rustls with ring, all already in the tree
+# through ureq and the UniFi plugin. Certificates are checked against the
+# system's trust store, which holds a private CA a Grafana on the local
+# network may use, and against Mozilla's roots compiled in (webpki-roots).
+# Plain http:// works too.
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots"] }
+# Only to tell a certificate reqwest refused from Grafana being away.
+rustls = { version = "0.23.48", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+anyhow = "1"
+# A self-signed certificate for the TLS listener in the tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# The TLS listener's own side of the handshake.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["test-util"] }
+# The fake Grafana in the tests: a real HTTP server.
+wiremock = "0.6"
+
+[lints]
+workspace = true

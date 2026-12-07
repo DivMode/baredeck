@@ -436,8 +436,11 @@ There were four ways to add integrations without growing the core:
         push channel an API key can open, so the UniFi plugin polls only the
         feeds its visible keys show: clients every 15 s, throughput every
         5 s, the device list and the gateway's statistics every 30 s, and a
-        failed request again after 5 s, doubling to 60 s. Grafana will poll
-        at most once every 30 s by default.
+        failed request again after 5 s, doubling to 60 s. The Grafana
+        plugin reads alerting's request-and-answer HTTP API, so it polls
+        too, by default once every 30 s and never more often than every
+        10 s: one request for each set of label matchers its firing-count
+        keys use, and one for all its rule keys, with the same backoff.
     - **BareDeck protects the deck from any plugin.**
       - A face identical to the one shown is dropped before it is drawn.
       - A key is redrawn at most 10 times a second, and the whole deck at
@@ -511,4 +514,8 @@ There were four ways to add integrations without growing the core:
   `BareDeck.app`, which the app installs when they are newer (decision 7).
   Nothing listed for it is still to come.
 
-  Step 3, UniFi, is built (#47).
+  Step 3, UniFi, is built (#47). Step 4, Grafana, is built: a count of
+  firing alerts, narrowed by label matchers, and one rule's state, each
+  blinking while it fires (`setAttention`), refreshed by a short press and
+  opening Grafana by a long one (`openUrl`), so with UniFi the protocol has
+  now carried live state, long presses and blinking (decision 8).

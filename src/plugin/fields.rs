@@ -389,29 +389,46 @@ mod tests {
         Ok(())
     }
 
-    /// UniFi's fields name only actions its manifest declares: an action
-    /// renamed in one file and not the other would lose its fields.
+    /// Each first-party plugin's fields name only actions its manifest
+    /// declares: an action renamed in one file and not the other would lose
+    /// its fields.
     #[test]
-    fn unifi_describes_only_actions_its_manifest_declares() -> Result<(), String> {
-        let fields = parse(include_str!("../../plugins/unifi/baredeck.json"))?;
-        let manifest: Value =
-            serde_json::from_str(include_str!("../../plugins/unifi/manifest.json"))
-                .map_err(|error| error.to_string())?;
-        let declared: BTreeSet<&str> = manifest["Actions"]
-            .as_array()
-            .map(|actions| {
-                actions
-                    .iter()
-                    .filter_map(|action| action["UUID"].as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(!fields.actions.is_empty() && !fields.plugin.is_empty());
-        for action in fields.actions.keys() {
+    fn plugins_describe_only_actions_their_manifests_declare() -> Result<(), String> {
+        let plugins = [
+            (
+                "unifi",
+                include_str!("../../plugins/unifi/baredeck.json"),
+                include_str!("../../plugins/unifi/manifest.json"),
+            ),
+            (
+                "grafana",
+                include_str!("../../plugins/grafana/baredeck.json"),
+                include_str!("../../plugins/grafana/manifest.json"),
+            ),
+        ];
+        for (plugin, fields, manifest) in plugins {
+            let fields = parse(fields)?;
+            let manifest: Value =
+                serde_json::from_str(manifest).map_err(|error| error.to_string())?;
+            let declared: BTreeSet<&str> = manifest["Actions"]
+                .as_array()
+                .map(|actions| {
+                    actions
+                        .iter()
+                        .filter_map(|action| action["UUID"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
             assert!(
-                declared.contains(action.as_str()),
-                "{action} is not in manifest.json"
+                !fields.actions.is_empty() && !fields.plugin.is_empty(),
+                "{plugin}"
             );
+            for action in fields.actions.keys() {
+                assert!(
+                    declared.contains(action.as_str()),
+                    "{plugin}: {action} is not in manifest.json"
+                );
+            }
         }
         Ok(())
     }
