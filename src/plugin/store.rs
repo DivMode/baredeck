@@ -125,7 +125,10 @@ impl Store {
                      without them and leaves the file alone until it can: {error:#}"
                 );
                 self.kept(uuid, |kept| {
-                    kept.unread = true;
+                    // Another load, overlapping this one, may have read it.
+                    if kept.saved.is_none() {
+                        kept.unread = true;
+                    }
                     kept.saved.get_or_insert_default().clone()
                 })
             }
@@ -169,8 +172,10 @@ impl Store {
                 Ok(directory) => write(directory, uuid, &saved),
                 Err(reason) => Err(anyhow::anyhow!("{reason}")),
             };
+            // Told once when saving starts failing, and once when it works
+            // again.
             let tell = self.kept(uuid, |kept| {
-                let tell = written.is_err() && !kept.failed;
+                let tell = written.is_err() != kept.failed;
                 kept.failed = written.is_err();
                 if written.is_err() {
                     kept.due = true;
@@ -178,7 +183,12 @@ impl Store {
                 tell
             });
             match written {
-                Ok(()) => retry = RETRY,
+                Ok(()) => {
+                    if tell {
+                        eprintln!("BareDeck saved the plugin {uuid}'s settings after all.");
+                    }
+                    retry = RETRY;
+                }
                 Err(error) => {
                     if tell {
                         eprintln!(
