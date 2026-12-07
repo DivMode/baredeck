@@ -3,7 +3,8 @@
 //! plugin behind each plugin key and reads its manifest. It reads only the
 //! manifests of plugins whose actions the deck names, on a blocking thread,
 //! and only while the deck has plugin keys, so a deck without them never
-//! touches the folder. `host` runs the plugins.
+//! touches the folder. The window reads every manifest (`installed`) only
+//! while it lists the plugins. `host` runs the plugins.
 
 pub mod cost;
 mod host;
@@ -290,6 +291,76 @@ pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lo
         .collect()
 }
 
+/// An installed plugin, as the window lists it to choose an action from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub uuid: String,
+    /// Its name from its manifest, or its folder's name when that can't be
+    /// used.
+    pub name: String,
+    /// Its actions, by name.
+    pub actions: Vec<Offered>,
+    /// Why BareDeck can't run it, when it can't: its manifest can't be used,
+    /// or its program can't run on this system.
+    pub cannot_run: Option<String>,
+}
+
+/// One of an installed plugin's actions, as its manifest describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offered {
+    pub uuid: String,
+    pub name: String,
+    /// What the action shows, in the manifest's words (`Tooltip`).
+    pub tooltip: Option<String>,
+    /// Whether the plugin offers it for a key, so the window lists it to
+    /// choose. A key in deck.toml may still name one it doesn't.
+    pub for_keys: bool,
+}
+
+/// Every plugin installed in `directory`, by name, with its actions,
+/// including the ones BareDeck can't run, with why. It reads every manifest
+/// there, so it runs off the window's thread, and only while the window lists
+/// the plugins (ADR 0006 decision 1). A missing folder has no plugins.
+pub fn installed(directory: &Path) -> Result<Vec<Installed>> {
+    let mut installed: Vec<Installed> = folders(directory)?
+        .into_iter()
+        .map(|(uuid, folder)| match read_plugin(&uuid, &folder) {
+            Ok(plugin) => {
+                let mut actions: Vec<Offered> = plugin
+                    .actions
+                    .values()
+                    .map(|action| Offered {
+                        uuid: action.uuid.clone(),
+                        name: action.name.clone(),
+                        tooltip: action.tooltip.clone().filter(|tooltip| !tooltip.is_empty()),
+                        // Not an action the plugin hides, nor one only for a
+                        // dial.
+                        for_keys: action.visible_in_actions_list
+                            && action.controllers.as_ref().is_none_or(|controllers| {
+                                controllers.iter().any(|controller| controller == "Keypad")
+                            }),
+                    })
+                    .collect();
+                actions.sort_by(|a, b| a.name.cmp(&b.name));
+                Installed {
+                    cannot_run: plugin.program.err(),
+                    name: plugin.name,
+                    actions,
+                    uuid,
+                }
+            }
+            Err(error) => Installed {
+                name: format!("{uuid}.sdPlugin"),
+                actions: Vec::new(),
+                cannot_run: Some(format!("{error:#}")),
+                uuid,
+            },
+        })
+        .collect();
+    installed.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(installed)
+}
+
 /// The plugin folders in `directory`, by plugin UUID. A missing folder has
 /// no plugins.
 fn folders(directory: &Path) -> Result<BTreeMap<String, PathBuf>> {
@@ -333,10 +404,22 @@ struct ManifestAction {
     #[serde(rename = "UUID")]
     uuid: String,
     name: String,
+    tooltip: Option<String>,
+    /// False for an action the plugin keeps out of the list of actions to
+    /// choose from.
+    #[serde(default = "shown_in_list")]
+    visible_in_actions_list: bool,
+    /// Where the action can go: `Keypad`, `Encoder`, or both; a key when
+    /// missing.
+    controllers: Option<Vec<String>>,
     #[serde(default)]
     states: Vec<ManifestState>,
     #[serde(default)]
     disable_automatic_states: bool,
+}
+
+fn shown_in_list() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -999,6 +1082,85 @@ mod tests {
                 PluginNote::CannotRun
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_window_lists_every_installed_plugin_and_why_one_cannot_run() -> Result<()> {
+        let plugins = Folder::new("installed")?;
+        let mut runs: Value = serde_json::from_str(&manifest(
+            &[
+                ("com.example.net.speed", "Speed"),
+                ("com.example.net.clients", "Clients"),
+                ("com.example.net.hidden", "Hidden"),
+                ("com.example.net.dial", "Dial"),
+            ],
+            &ALL,
+            "bin/net",
+        ))?;
+        runs["Name"] = "Network".into();
+        runs["Actions"][1]["Tooltip"] = "Connected clients".into();
+        // Neither is offered for a key: one the plugin hides, one for dials.
+        runs["Actions"][2]["VisibleInActionsList"] = false.into();
+        runs["Actions"][3]["Controllers"] = serde_json::json!(["Encoder"]);
+        plugins.plugin("com.example.net", &runs.to_string(), &["bin/net"])?;
+        plugins.plugin(
+            "com.example.gone",
+            &manifest(&[("com.example.gone.go", "Go")], &ALL, "bin/missing"),
+            &[],
+        )?;
+        plugins.plugin("com.example.bad", "{ not json", &[])?;
+
+        let listed = installed(&plugins.0)?;
+        let names: Vec<&str> = listed.iter().map(|plugin| plugin.name.as_str()).collect();
+        assert_eq!(names, ["Example", "Network", "com.example.bad.sdPlugin"]);
+        let [gone, net, bad] = &listed[..] else {
+            bail!("three plugins: {listed:?}");
+        };
+        let offered = |uuid: &str, name: &str, tooltip: Option<&str>, for_keys| Offered {
+            uuid: uuid.into(),
+            name: name.into(),
+            tooltip: tooltip.map(Into::into),
+            for_keys,
+        };
+        assert_eq!(
+            (net.uuid.as_str(), &net.cannot_run, &net.actions),
+            (
+                "com.example.net",
+                &None,
+                &vec![
+                    offered(
+                        "com.example.net.clients",
+                        "Clients",
+                        Some("Connected clients"),
+                        true
+                    ),
+                    offered("com.example.net.dial", "Dial", None, false),
+                    offered("com.example.net.hidden", "Hidden", None, false),
+                    offered("com.example.net.speed", "Speed", None, true),
+                ]
+            )
+        );
+        // A plugin whose program is missing is listed, with its actions, and
+        // can't run.
+        assert_eq!(gone.uuid, "com.example.gone");
+        assert_eq!(gone.actions.len(), 1);
+        assert!(
+            gone.cannot_run
+                .as_deref()
+                .is_some_and(|reason| reason.contains("bin/missing is missing")),
+            "{gone:?}"
+        );
+        assert!(
+            bad.actions.is_empty()
+                && bad
+                    .cannot_run
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("parse manifest.json")),
+            "{bad:?}"
+        );
+        // No plugins folder at all: nothing is installed.
+        assert_eq!(installed(&plugins.0.join("absent"))?, []);
         Ok(())
     }
 

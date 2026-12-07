@@ -368,6 +368,14 @@ keys = [
 token_file = "~/.config/example/token"
 ```
 
+The window makes a plugin key too: select a key, pick Plugin as its type,
+and choose one of the installed plugins' actions, then Save. The list shows
+every plugin in the plugins folder, read when it is shown, including the ones
+BareDeck can't run, with why. Actions a plugin hides from its list, or makes
+only for dials, are not offered. A key's settings show read-only in the window
+and are edited in `deck.toml` for now. Choosing another action drops the
+key's settings, since they belong to the action they were written for.
+
 BareDeck starts a plugin when a key of the deck uses it and stops it when
 none does. It runs the program named by the manifest's `CodePath` for the
 system (`CodePathMac`, `CodePathWin` or `CodePathLin`, or `CodePaths` by
