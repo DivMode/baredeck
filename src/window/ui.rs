@@ -2895,7 +2895,9 @@ mod tests {
         assert_eq!(shown("UUID").as_deref(), Some("com.example.net"));
         assert_eq!(shown("Version").as_deref(), Some("1.2.0"));
         assert_eq!(shown("Installed"), None);
-        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        let folder = path
+            .with_file_name("plugins")
+            .join("com.example.net.sdPlugin");
         assert_eq!(
             shown("Program"),
             Some(folder.join("bin").join("net").display().to_string())
@@ -3024,7 +3026,9 @@ mod tests {
             ),
             (Some("1.3.0"), Some("1.2.0"))
         );
-        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        let folder = path
+            .with_file_name("plugins")
+            .join("com.example.net.sdPlugin");
         assert!(
             fs::read_to_string(folder.join("manifest.json"))
                 .expect("read the manifest")
@@ -3058,7 +3062,9 @@ mod tests {
         step(&app, cx);
         click("install", cx);
         step(&app, cx);
-        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        let folder = path
+            .with_file_name("plugins")
+            .join("com.example.net.sdPlugin");
 
         // Another repository whose release holds the same plugin: it would
         // get the plugin's keys, so the window says where the copy came from.
