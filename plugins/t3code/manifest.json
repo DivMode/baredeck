@@ -1,0 +1,64 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.divmode.t3code",
+  "Name": "T3 Code",
+  "Version": "0.1.0.0",
+  "Author": "DivMode",
+  "Description": "T3 Code's threads on Stream Deck keys: how many are working or need you, the most urgent one, and weekly usage limits.",
+  "URL": "https://github.com/DivMode/baredeck",
+  "Category": "T3 Code",
+  "Icon": "imgs/plugin",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.5" },
+  "OS": [
+    { "Platform": "mac", "MinimumVersion": "10.15" },
+    { "Platform": "windows", "MinimumVersion": "10" },
+    { "Platform": "linux", "MinimumVersion": "0" }
+  ],
+  "CodePath": "bin/baredeck-t3code",
+  "CodePathMac": "bin/baredeck-t3code",
+  "CodePathLin": "bin/baredeck-t3code",
+  "CodePathWin": "bin/baredeck-t3code.exe",
+  "Actions": [
+    {
+      "UUID": "com.divmode.t3code.count",
+      "Name": "Count",
+      "Tooltip": "How many threads are working, need you, have a plan to review, or failed.",
+      "Icon": "imgs/count",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/count" }]
+    },
+    {
+      "UUID": "com.divmode.t3code.unseen",
+      "Name": "Unseen",
+      "Tooltip": "Threads that finished since you last looked, and the newest one's title. Press to open it in T3 Code.",
+      "Icon": "imgs/unseen",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/unseen" }]
+    },
+    {
+      "UUID": "com.divmode.t3code.urgent",
+      "Name": "Most urgent",
+      "Tooltip": "The thread that needs you most: an approval, a question, a failure or a finished run. Press to open it in T3 Code.",
+      "Icon": "imgs/urgent",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/urgent" }]
+    },
+    {
+      "UUID": "com.divmode.t3code.overview",
+      "Name": "Overview",
+      "Tooltip": "Working, needs, new and failed threads on one key.",
+      "Icon": "imgs/overview",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/overview" }]
+    },
+    {
+      "UUID": "com.divmode.t3code.weekly",
+      "Name": "Weekly limit",
+      "Tooltip": "The share of a provider's weekly usage left, and when it resets. Press to have T3 Code check again.",
+      "Icon": "imgs/weekly",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/weekly" }]
+    }
+  ]
+}

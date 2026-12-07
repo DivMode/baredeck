@@ -1,0 +1,51 @@
+[package]
+name = "baredeck-t3code"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "T3 Code's monitoring keys on Stream Deck keys: an OpenAction plugin for BareDeck"
+repository = "https://github.com/DivMode/baredeck"
+publish = false
+
+[dependencies]
+# Errors with their context, as BareDeck's own T3 Code connection gives them.
+anyhow = "1"
+# The faces as setImage data URLs.
+base64 = "0.22"
+# The faces as PNG: the encoder alone, and the golden test's decoder.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# The OpenAction plugin protocol, as BareDeck and OpenDeck speak it.
+openaction = "2.8"
+# Waits on the T3 Code socket until data, a deadline or a key press: kqueue,
+# epoll or IOCP.
+polling = "3"
+serde = { version = "1", features = ["derive"] }
+# T3 Code's RPC frames are read once, their items parsed only where needed.
+serde_json = { version = "1", features = ["raw_value"] }
+# The SHA-256 of the token the plugin issued, which it keeps.
+sha2 = "0.10"
+# The faces' text: the embedded Inter's glyph outlines, read only as drawn,
+# as BareDeck draws them.
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+# The faces' panels.
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["macros", "rt", "sync"] }
+# T3 Code's timestamps, read as BareDeck reads them (through toml there).
+toml_datetime = "1"
+# T3 Code's WebSocket, read with the synchronous API on the connection's
+# own thread, and the origin's URI.
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+# The WebSocket ticket, over plain HTTP: T3 Code is only ever on a loopback
+# address, so no TLS is built in.
+ureq = { version = "3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# The local calendar day of a weekly-limit reset.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
+
+[dev-dependencies]
+# The paused clock and timeouts in the tests.
+tokio = { version = "1", features = ["test-util", "time"] }
+
+[lints]
+workspace = true

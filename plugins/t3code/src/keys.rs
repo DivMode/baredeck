@@ -1,0 +1,698 @@
+//! The plugin's keys: what each shows, and what a press on it does. It
+//! connects to T3 Code only while one of its keys is on the deck and the
+//! plugin-wide settings can be used, as BareDeck's core does (`t3::wanted`),
+//! and drops the connection when the last key goes. Each key is sent its
+//! face only when the face changes, and a press acts on what the face it was
+//! last sent shows.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use serde_json::{Map, Value};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::{
+    config::{self, Config},
+    render::{Phase, Renderer},
+    state::{Face, Key, View},
+    t3::{self, Connection, Input, UsageLimits},
+    token::{Issued, Tokens},
+};
+
+/// What the actions and the host tell the plugin.
+#[derive(Debug)]
+pub enum Event {
+    /// A key appeared, or its settings changed.
+    Appear {
+        context: String,
+        key: Key,
+    },
+    Disappear {
+        context: String,
+    },
+    Down {
+        context: String,
+    },
+    Up {
+        context: String,
+    },
+    /// The plugin-wide settings, from `didReceiveGlobalSettings`.
+    Globals(Map<String, Value>),
+}
+
+/// The OpenAction host: where faces go, what the plugin keeps, and the
+/// system's handler for T3 Code's links.
+pub trait Host: Send + 'static {
+    /// `setImage`: the key's face, a PNG.
+    fn image(&mut self, context: &str, png: &[u8]) -> impl Future<Output = ()> + Send;
+    /// BareDeck's `setAttention`: the key blinks between its face and
+    /// `flash`, a PNG; with `None` it stops.
+    fn attention(&mut self, context: &str, flash: Option<&[u8]>)
+    -> impl Future<Output = ()> + Send;
+    /// `setGlobalSettings`: what the plugin keeps across runs.
+    fn keep(&mut self, settings: Value) -> impl Future<Output = ()> + Send;
+    /// Opens a `t3code://` link with the system's handler.
+    fn open(&mut self, url: &str) -> impl Future<Output = ()> + Send;
+}
+
+/// Where T3 Code keeps its command line and its runtime file: in the home
+/// directory outside tests.
+#[derive(Clone)]
+pub struct Places {
+    pub t3: Result<PathBuf, String>,
+    pub runtime_file: Result<PathBuf, String>,
+}
+
+/// What a press on a key does, as its face last sent shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    /// Opens the thread the key shows.
+    Open { environment: String, thread: String },
+    /// Asks T3 Code to rescan the usage limits.
+    Refresh,
+}
+
+/// What the plugin connects to T3 Code for: its settings, and whether a
+/// weekly-limit key is shown.
+type Wanted = (Config, UsageLimits);
+
+pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: Places) {
+    let renderer = match Renderer::new() {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("Could not start: {error:#}");
+            return;
+        }
+    };
+    let (keep, mut issued) = unbounded_channel();
+    let mut plugin = Plugin {
+        host,
+        renderer,
+        places,
+        keep,
+        keys: BTreeMap::new(),
+        config: None,
+        tokens: None,
+        connection: None,
+        shown: BTreeMap::new(),
+        blinking: BTreeSet::new(),
+        targets: BTreeMap::new(),
+        pressed: BTreeSet::new(),
+        told: None,
+    };
+    loop {
+        tokio::select! {
+            // A press goes before a newer view, so it acts on the face the
+            // key showed when it was pressed.
+            biased;
+            event = events.recv() => match event {
+                Some(event) => plugin.handle(event).await,
+                None => break,
+            },
+            () = changed(plugin.connection.as_mut()) => {}
+            Some(token) = issued.recv() => plugin.host.keep(config::keep(&token)).await,
+        }
+        plugin.follow();
+        plugin.show().await;
+    }
+}
+
+/// Waits for the connection's view to change; forever while there is none.
+async fn changed(connection: Option<&mut (Wanted, Connection)>) {
+    // Its thread ends only once the connection is dropped.
+    match connection {
+        Some((_, connection)) => {
+            if connection.views.changed().await.is_err() {
+                future::pending().await
+            }
+        }
+        None => future::pending().await,
+    }
+}
+
+struct Plugin<H> {
+    host: H,
+    renderer: Renderer,
+    places: Places,
+    /// Where `Tokens` sends each token it issues, to keep its hash and time.
+    keep: UnboundedSender<Issued>,
+    keys: BTreeMap<String, Key>,
+    /// `None` until the plugin-wide settings arrive.
+    config: Option<Result<Config, String>>,
+    /// The whole run's, made with the first settings, which carry the
+    /// SHA-256 of the token issued before; connections share it.
+    tokens: Option<Arc<Mutex<Tokens>>>,
+    connection: Option<(Wanted, Connection)>,
+    /// The face each key was last sent, and the keys sent blinking.
+    shown: BTreeMap<String, Face>,
+    blinking: BTreeSet<String>,
+    /// What a press on each key does, as the face it was last sent shows.
+    targets: BTreeMap<String, Target>,
+    /// The keys down now.
+    pressed: BTreeSet<String>,
+    /// The settings' problem last told, so it is told once.
+    told: Option<String>,
+}
+
+impl<H: Host> Plugin<H> {
+    async fn handle(&mut self, event: Event) {
+        match event {
+            Event::Appear { context, key } => {
+                self.keys.insert(context, key);
+            }
+            Event::Disappear { context } => {
+                self.keys.remove(&context);
+                self.shown.remove(&context);
+                // A key that comes back is a new key to the host, not
+                // blinking.
+                self.blinking.remove(&context);
+                self.targets.remove(&context);
+                self.pressed.remove(&context);
+            }
+            Event::Down { context } => {
+                self.pressed.insert(context.clone());
+                if let Some(Target::Open {
+                    environment,
+                    thread,
+                }) = self.targets.get(&context)
+                {
+                    // Turnkey (MIT), src/core/commands.ts. The desktop
+                    // handles this link.
+                    let url = format!(
+                        "t3code://threads/{}/{}",
+                        t3::url_component(environment),
+                        t3::url_component(thread)
+                    );
+                    self.host.open(&url).await;
+                }
+            }
+            Event::Up { context } => {
+                if self.pressed.remove(&context)
+                    && self.targets.get(&context) == Some(&Target::Refresh)
+                    && let Some((_, connection)) = &self.connection
+                    && let Err(error) = connection.commands.send(Input::Refresh)
+                {
+                    eprintln!("{error:#}");
+                }
+            }
+            Event::Globals(globals) => {
+                let config = Config::from_settings(&globals);
+                if let Err(problem) = &config
+                    && self.told.as_ref() != Some(problem)
+                {
+                    eprintln!("{problem}");
+                    self.told = Some(problem.clone());
+                }
+                if config.is_ok() {
+                    self.told = None;
+                }
+                self.config = Some(config);
+                self.tokens.get_or_insert_with(|| {
+                    Arc::new(Mutex::new(Tokens::new(
+                        self.places.t3.clone(),
+                        config::issued(&globals),
+                        self.keep.clone(),
+                    )))
+                });
+            }
+        }
+    }
+
+    /// Connects to T3 Code while a key is on the deck and the settings can
+    /// be used, connecting again when they or the usage limits' subscription
+    /// change; otherwise drops the connection, which ends its thread and
+    /// closes its socket.
+    fn follow(&mut self) {
+        let limits = if self
+            .keys
+            .values()
+            .any(|key| matches!(key, Key::WeeklyLimit(_)))
+        {
+            UsageLimits::Shown
+        } else {
+            UsageLimits::Hidden
+        };
+        let wanted = match (&self.config, &self.tokens) {
+            (Some(Ok(config)), Some(tokens)) if !self.keys.is_empty() => {
+                Some(((config.clone(), limits), tokens))
+            }
+            _ => None,
+        };
+        let now = self.connection.as_ref().map(|(wanted, _)| wanted);
+        if wanted.as_ref().map(|(wanted, _)| wanted) == now {
+            return;
+        }
+        self.connection = None;
+        let Some(((config, limits), tokens)) = wanted else {
+            return;
+        };
+        match t3::watch(
+            config.clone(),
+            limits,
+            self.places.runtime_file.clone(),
+            Arc::clone(tokens),
+        ) {
+            Ok(connection) => self.connection = Some(((config, limits), connection)),
+            Err(error) => eprintln!("Could not connect to T3 Code: {error:#}"),
+        }
+    }
+
+    /// Sends each key its face when it changed, blinking or not, and then
+    /// what a press on it does: a press acts only on what its face shows.
+    async fn show(&mut self) {
+        let view = self
+            .connection
+            .as_ref()
+            .and_then(|(_, connection)| connection.views.borrow().clone());
+        let changed: Vec<(String, Face)> = self
+            .keys
+            .iter()
+            .map(|(context, key)| (context.clone(), Face::for_key(*key, view.as_ref())))
+            .filter(|(context, face)| self.shown.get(context) != Some(face))
+            .collect();
+        // A key whose face can't be drawn keeps its face, and its target.
+        let mut kept = BTreeMap::new();
+        for (context, face) in changed {
+            let frames = self
+                .renderer
+                .png_bytes(&face, Phase::Normal)
+                .and_then(|png| {
+                    let flash = face
+                        .blinks()
+                        .then(|| self.renderer.png_bytes(&face, Phase::Alternate))
+                        .transpose()?;
+                    Ok((png, flash))
+                });
+            let (png, flash) = match frames {
+                Ok(frames) => frames,
+                Err(error) => {
+                    eprintln!("Could not draw a key: {error:#}");
+                    let target = self.targets.get(&context).cloned();
+                    kept.insert(context, target);
+                    continue;
+                }
+            };
+            self.host.image(&context, &png).await;
+            match flash {
+                Some(flash) => {
+                    self.host.attention(&context, Some(&flash)).await;
+                    self.blinking.insert(context.clone());
+                }
+                None if self.blinking.remove(&context) => {
+                    self.host.attention(&context, None).await;
+                }
+                None => {}
+            }
+            self.shown.insert(context, face);
+        }
+        let mut targets: BTreeMap<String, Target> = self
+            .keys
+            .iter()
+            .filter(|(context, _)| {
+                self.shown.contains_key(*context) && !kept.contains_key(*context)
+            })
+            .filter_map(|(context, key)| Some((context.clone(), target(*key, view.as_ref())?)))
+            .collect();
+        targets.extend(
+            kept.into_iter()
+                .filter_map(|(context, target)| Some((context, target?))),
+        );
+        self.targets = targets;
+    }
+}
+
+/// What a press on `key` does while it shows `view`.
+fn target(key: Key, view: Option<&View>) -> Option<Target> {
+    let view = view?;
+    match key {
+        Key::Unseen | Key::MostUrgent => view.target(key).map(|target| Target::Open {
+            environment: view.environment_id.clone(),
+            thread: target.id.clone(),
+        }),
+        Key::WeeklyLimit(_) => Some(Target::Refresh),
+        Key::Count(_) | Key::Overview => None,
+    }
+}
+
+// The tests' stand-in for `t3` is a shell script.
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::{net::TcpStream, path::Path, sync::atomic::Ordering, time::Duration};
+
+    use anyhow::{Context, Result, bail, ensure};
+    use serde_json::{Map, Value, json};
+    use tokio::{
+        sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+        task::JoinHandle,
+        time::timeout,
+    };
+    use tungstenite::{Message, WebSocket};
+
+    use super::{Event, Host, Places, run};
+    use crate::{
+        config,
+        render::{Phase, Renderer},
+        state::{Attention, Face, Key},
+        testing::{FakeT3, ISSUED, TIMEOUT, issued, scratch, write_token},
+        token::{self, Issued, digest, read_token_file},
+    };
+
+    /// How long the tests wait to see that nothing happens.
+    const QUIET: Duration = Duration::from_millis(300);
+
+    /// What the plugin asked of its host.
+    #[derive(Debug, PartialEq)]
+    enum Record {
+        Image(String, Vec<u8>),
+        Attention(String, Option<Vec<u8>>),
+        Keep(Value),
+        Open(String),
+    }
+
+    struct Recorder(UnboundedSender<Record>);
+
+    impl Recorder {
+        fn record(&self, record: Record) {
+            self.0.send(record).expect("the test is listening");
+        }
+    }
+
+    impl Host for Recorder {
+        async fn image(&mut self, context: &str, png: &[u8]) {
+            self.record(Record::Image(context.to_owned(), png.to_vec()));
+        }
+
+        async fn attention(&mut self, context: &str, flash: Option<&[u8]>) {
+            self.record(Record::Attention(
+                context.to_owned(),
+                flash.map(<[u8]>::to_vec),
+            ));
+        }
+
+        async fn keep(&mut self, settings: Value) {
+            self.record(Record::Keep(settings));
+        }
+
+        async fn open(&mut self, url: &str) {
+            self.record(Record::Open(url.to_owned()));
+        }
+    }
+
+    /// The plugin's loop, run as `main` runs it, with the fake `t3`.
+    struct Plugin {
+        events: UnboundedSender<Event>,
+        records: UnboundedReceiver<Record>,
+        task: JoinHandle<()>,
+    }
+
+    impl Plugin {
+        fn start(t3: &Path) -> Self {
+            let (events, received) = unbounded_channel();
+            let (record, records) = unbounded_channel();
+            let places = Places {
+                t3: Ok(t3.to_owned()),
+                runtime_file: Err("the tests give T3 Code's address".to_owned()),
+            };
+            let task = tokio::spawn(run(received, Recorder(record), places));
+            Self {
+                events,
+                records,
+                task,
+            }
+        }
+
+        fn tell(&self, event: Event) {
+            self.events.send(event).expect("the plugin is running");
+        }
+
+        /// The next record that `matches`, skipping the others.
+        async fn next(&mut self, matches: impl Fn(&Record) -> bool) -> Result<Record> {
+            loop {
+                let record = timeout(TIMEOUT, self.records.recv())
+                    .await?
+                    .context("the plugin stopped")?;
+                if matches(&record) {
+                    return Ok(record);
+                }
+            }
+        }
+
+        /// Stops the plugin as the host closing its events does.
+        async fn stop(self) -> Result<()> {
+            drop(self.events);
+            Ok(self.task.await?)
+        }
+    }
+
+    fn globals(origin: &str, token_file: &Path, issued: Option<&Issued>) -> Result<Event> {
+        let mut globals: Map<String, Value> = serde_json::from_value(json!({
+            "origin": origin,
+            "token_file": token_file.to_str().context("a UTF-8 path")?,
+        }))?;
+        if let Some(Value::Object(kept)) = issued.map(config::keep) {
+            globals.extend(kept);
+        }
+        Ok(Event::Globals(globals))
+    }
+
+    fn appear(context: &str, key: Key) -> Event {
+        Event::Appear {
+            context: context.to_owned(),
+            key,
+        }
+    }
+
+    async fn received<T>(receiver: &mut UnboundedReceiver<T>) -> Result<T> {
+        timeout(TIMEOUT, receiver.recv())
+            .await?
+            .context("the fake T3 Code stopped")
+    }
+
+    async fn quiet<T>(receiver: &mut UnboundedReceiver<T>) -> bool {
+        timeout(QUIET, receiver.recv()).await.is_err()
+    }
+
+    /// Reads T3 Code's side of a socket until the plugin's side goes.
+    fn closes(mut peer: WebSocket<TcpStream>) -> Result<()> {
+        loop {
+            match peer.read() {
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(error))
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    bail!("the plugin kept its socket open");
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+    }
+
+    fn read_json(peer: &mut WebSocket<TcpStream>) -> Result<Value> {
+        Ok(serde_json::from_str(&peer.read()?.into_text()?)?)
+    }
+
+    /// Sends one chunk on a subscription and reads the plugin's Ack, which
+    /// it sends once it has applied the chunk.
+    fn chunk(peer: &mut WebSocket<TcpStream>, id: &str, item: Value) -> Result<()> {
+        let frame = json!({ "_tag": "Chunk", "requestId": id, "values": [item] });
+        peer.send(Message::Text(frame.to_string().into()))?;
+        assert_eq!(read_json(peer)?, json!({ "_tag": "Ack", "requestId": id }));
+        Ok(())
+    }
+
+    /// A shell snapshot of one thread waiting on the user's approval.
+    fn approval(id: &str, title: &str, sequence: u64) -> Value {
+        json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "snapshotSequence": sequence,
+                "threads": [{
+                    "id": id,
+                    "title": title,
+                    "status": "waiting",
+                    "lineage": {},
+                    "interactionMode": "default",
+                    "hasActionableProposedPlan": false,
+                    "latestRunId": "run",
+                    "activeRunId": "run",
+                    "pendingRuntimeRequest": { "kind": "command", "blocking": true },
+                    "updatedAt": "2026-12-03T10:10:00.000Z",
+                    "lastVisitedAt": "2026-12-03T10:10:00.000Z"
+                }]
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_plugin_connects_only_while_one_of_its_keys_is_on_the_deck() -> Result<()> {
+        let (directory, t3) = scratch("on-demand")?;
+        let mut fake = FakeT3::start()?;
+        let plugin = Plugin::start(&t3);
+
+        plugin.tell(globals(&fake.origin, &directory.join("token"), None)?);
+        assert!(quiet(&mut fake.tickets).await, "no key, so no connection");
+        assert_eq!(issued(&directory), 0, "no key, so no `t3` run");
+
+        plugin.tell(appear("overview", Key::Overview));
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        let peer = received(&mut fake.sockets).await?;
+        assert_eq!(issued(&directory), 1);
+
+        plugin.tell(Event::Disappear {
+            context: "overview".to_owned(),
+        });
+        tokio::task::spawn_blocking(move || closes(peer)).await??;
+        assert!(
+            quiet(&mut fake.tickets).await,
+            "the last key is gone, so no reconnection"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_issued_tokens_hash_outlives_a_restart_and_the_token_stays_in_its_file()
+    -> Result<()> {
+        let (directory, t3) = scratch("restart")?;
+        let token_file = directory.join("token");
+        let mut fake = FakeT3::start()?;
+        let hash = digest(ISSUED);
+        // What a run kept: only the token's hash, and when it was issued.
+        let kept = |record: Record| -> Result<Issued> {
+            let Record::Keep(Value::Object(kept)) = record else {
+                bail!("not kept settings: {record:?}");
+            };
+            ensure!(
+                kept.len() == 2,
+                "kept more than the hash and its time: {kept:?}"
+            );
+            config::issued(&kept).context("no hash and time kept")
+        };
+        let is_keep = |record: &Record| matches!(record, Record::Keep(_));
+
+        // The token file is missing: the plugin issues a token into it and
+        // keeps only the token's hash and when it issued it.
+        let mut first = Plugin::start(&t3);
+        first.tell(globals(&fake.origin, &token_file, None)?);
+        first.tell(appear("overview", Key::Overview));
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        let issued_first = kept(first.next(is_keep).await?)?;
+        assert_eq!(issued_first.digest, hash);
+        assert!(
+            token::now().saturating_sub(issued_first.at) < 60,
+            "issued now"
+        );
+        assert_eq!(read_token_file(&token_file)?, ISSUED);
+        first.stop().await?;
+        assert_eq!(issued(&directory), 1);
+
+        // T3 Code now rejects it. The next run is given what the first kept,
+        // so it knows the token is the one it issued and does not replace it
+        // again: it waits and tries again.
+        fake.accepting.store(false, Ordering::SeqCst);
+        let mut second = Plugin::start(&t3);
+        second.tell(globals(&fake.origin, &token_file, Some(&issued_first))?);
+        second.tell(appear("overview", Key::Overview));
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert_eq!(
+            issued(&directory),
+            1,
+            "a rejected token the plugin issued is not replaced again"
+        );
+
+        // A token put in the file since is replaced once it is rejected.
+        write_token(&token_file, "other-token", 0o600)?;
+        assert_eq!(received(&mut fake.tickets).await?, "other-token");
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert_eq!(issued(&directory), 2);
+        assert_eq!(kept(second.next(is_keep).await?)?.digest, hash);
+        second.stop().await?;
+
+        // A day after it was issued, a token T3 Code still rejects (revoked,
+        // or past its lifetime) is replaced once.
+        let day_old = Issued {
+            digest: hash.clone(),
+            at: token::now() - token::NOT_REPLACED_FOR - 1,
+        };
+        let mut third = Plugin::start(&t3);
+        third.tell(globals(&fake.origin, &token_file, Some(&day_old))?);
+        third.tell(appear("overview", Key::Overview));
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert_eq!(
+            issued(&directory),
+            3,
+            "a day-old rejected token is replaced"
+        );
+        assert!(kept(third.next(is_keep).await?)?.at > day_old.at);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_press_opens_the_thread_its_key_showed_not_a_newer_one() -> Result<()> {
+        let (directory, t3) = scratch("press")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &token_file, None)?);
+        plugin.tell(appear("urgent", Key::MostUrgent));
+
+        let mut peer = received(&mut fake.sockets).await?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+        chunk(
+            &mut peer,
+            "shell",
+            approval("thread-a", "Approve the migration", 1),
+        )?;
+        chunk(
+            &mut peer,
+            "config",
+            json!({ "type": "snapshot", "config": {
+                "environment": { "environmentId": "test-environment" },
+                "providers": []
+            }}),
+        )?;
+        let shown = Renderer::new()?.png_bytes(
+            &Face::Urgent(Some((
+                "Approve the migration".to_owned(),
+                Attention::Approval,
+                true,
+            ))),
+            Phase::Normal,
+        )?;
+        plugin
+            .next(|record| *record == Record::Image("urgent".to_owned(), shown.clone()))
+            .await?;
+
+        // Another thread becomes the most urgent, and its view is published
+        // before the press reaches the plugin: the connection publishes a
+        // view before it reads the next frame, so the second Ack comes after
+        // it. Nothing here yields to the plugin until the press is sent.
+        chunk(
+            &mut peer,
+            "shell",
+            approval("thread-b", "Answer the question", 2),
+        )?;
+        chunk(&mut peer, "config", json!({ "type": "ignored" }))?;
+        plugin.tell(Event::Down {
+            context: "urgent".to_owned(),
+        });
+        assert_eq!(
+            plugin
+                .next(|record| matches!(record, Record::Open(_)))
+                .await?,
+            Record::Open("t3code://threads/test-environment/thread-a".to_owned())
+        );
+        Ok(())
+    }
+}

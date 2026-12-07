@@ -479,8 +479,9 @@ Not yet supported: property inspectors. The design is
 
 #### Plugins that come with BareDeck
 
-BareDeck's own plugins, today [UniFi](#unifi-plugin) and
-[Grafana](#grafana-plugin), come with it, built for the same system:
+BareDeck's own plugins, today [UniFi](#unifi-plugin),
+[Grafana](#grafana-plugin) and [T3 Code](#t3-code-plugin), come with it,
+built for the same system:
 
 - `BareDeck.app` (the cask, or the macOS archives) holds them in
   `BareDeck.app/Contents/Resources/plugins`;
@@ -724,6 +725,48 @@ trusted), `MOVED` (Grafana redirects elsewhere; the log names where, to set
 as `url`), `HTTP <status>` (another HTTP error), `BAD MATCHERS`, `NO UID`,
 `NO RULE` and `BAD REPLY`, with the detail in the plugin's log
 (`plugin-state/com.divmode.grafana.log`).
+
+#### T3 Code plugin
+
+[`plugins/t3code`](plugins/t3code) is a plugin, `com.divmode.t3code`, with
+T3 Code's monitoring keys, drawn as BareDeck's built-in keys draw them. It
+comes with BareDeck (see
+[Plugins that come with BareDeck](#plugins-that-come-with-baredeck)), but no
+default deck uses it yet: the example decks still use the built-in keys, and
+the control keys (`new`, `model`, `effort`, `send`, `plan`) are not part of
+it. Like them, it connects to T3 Code only while one of its keys is on the
+deck.
+
+| Action | Shows, as the built-in key |
+| --- | --- |
+| `com.divmode.t3code.count` | `count`: `settings = { state = "needs" }` counts `working` (the default), `needs`, `plan` or `failed`. |
+| `com.divmode.t3code.unseen` | `unseen`. A press opens the newest unseen thread in T3 Code. |
+| `com.divmode.t3code.urgent` | `most-urgent`. A press opens that thread in T3 Code. |
+| `com.divmode.t3code.overview` | `overview`. |
+| `com.divmode.t3code.weekly` | `weekly-limit`: `settings = { provider = "claudeAgent" }` or `"codex"` (the default). A press refreshes the limits, as on the built-in key ([Weekly limit keys](#weekly-limit-keys)). |
+
+A press opens the thread the key showed when it was pressed. Keys blink, as
+the built-in ones do, only under BareDeck, the one host with
+`setAttention`.
+
+```toml
+[plugins."com.divmode.t3code"]
+# The T3 Code token, which the plugin writes itself with T3 Code's own t3
+# command (mode 0600) when the file is missing or T3 Code rejects the token.
+# An absolute path, or one starting with ~/.
+token_file = "~/.config/baredeck/t3-token"
+# Optional: a fixed loopback address. Left unset, the plugin finds T3 Code
+# each time it connects, in ~/.t3/userdata/server-runtime.json.
+# origin = "http://127.0.0.1:3773"
+```
+
+The token stays in its file. To know, across restarts, that the token in
+the file is the one it issued, the plugin keeps only that token's SHA-256
+and when it was issued, in `plugin-state`, never in deck.toml. A token it
+issued that T3 Code rejects is not replaced until a day after it was issued,
+so a plugin that keeps restarting doesn't issue one each time; after that,
+one T3 Code revoked or let expire is replaced. Delete the file to have a new token issued at once.
+A token file that is a symbolic link is never replaced.
 
 ## Development
 

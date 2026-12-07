@@ -570,3 +570,14 @@ There were four ways to add integrations without growing the core:
   blinking while it fires (`setAttention`), refreshed by a short press and
   opening Grafana by a long one (`openUrl`), so with UniFi the protocol has
   now carried live state, long presses and blinking (decision 8).
+
+  Step 5 has begun (#59). The T3 Code plugin (`plugins/t3code`,
+  `com.divmode.t3code`) is built and bundled like the others, with
+  T3 Code's monitoring keys: the counts, unseen, most urgent, overview and
+  weekly limits, drawn at 216 pixels exactly as the window previews the
+  built-in keys (the golden test checks both), which the host reduces to the
+  key by averaging. It connects only while one of its keys is on the deck and
+  keeps only the issued token's SHA-256 and its time in the plugin state.
+  No default deck uses it yet: the built-in T3 Code keys, the controls among
+  them, stay in the core until the later steps of #59 move the controls and
+  switch the decks to it.

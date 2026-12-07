@@ -405,6 +405,11 @@ mod tests {
                 include_str!("../../plugins/grafana/baredeck.json"),
                 include_str!("../../plugins/grafana/manifest.json"),
             ),
+            (
+                "t3code",
+                include_str!("../../plugins/t3code/baredeck.json"),
+                include_str!("../../plugins/t3code/manifest.json"),
+            ),
         ];
         for (plugin, fields, manifest) in plugins {
             let fields = parse(fields)?;

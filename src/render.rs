@@ -1130,4 +1130,178 @@ mod tests {
         assert_eq!(drawn(&tile), filtered.into_raw());
         Ok(())
     }
+
+    /// The T3 Code monitoring faces whose goldens `plugins/t3code` keeps:
+    /// each face and, for a blinking one, its blink frame as
+    /// `<name>-blink.png`. The plugin's `render.rs` tests hold the same list.
+    fn t3code_goldens() -> Vec<(&'static str, Face)> {
+        use crate::state::Weekly;
+        let weekly = |left, reset: Option<&str>, stale| {
+            Some(Weekly {
+                left,
+                reset_date: reset.map(str::to_owned),
+                stale,
+            })
+        };
+        let urgent =
+            |title: &str, state, waiting| Face::Urgent(Some((title.to_owned(), state, waiting)));
+        vec![
+            ("offline", Face::Offline),
+            (
+                "working-0",
+                Face::Working {
+                    working: 0,
+                    waiting: 0,
+                },
+            ),
+            (
+                "working-3",
+                Face::Working {
+                    working: 3,
+                    waiting: 0,
+                },
+            ),
+            (
+                "working-2-waiting-1",
+                Face::Working {
+                    working: 2,
+                    waiting: 1,
+                },
+            ),
+            ("needs-0", Face::Count(Count::Needs, 0)),
+            ("needs-2", Face::Count(Count::Needs, 2)),
+            ("plan-0", Face::Count(Count::Plan, 0)),
+            ("plan-1", Face::Count(Count::Plan, 1)),
+            ("failed-0", Face::Count(Count::Failed, 0)),
+            ("failed-12", Face::Count(Count::Failed, 12)),
+            ("unseen-0", Face::Unseen(0, None)),
+            (
+                "unseen-1-short-title",
+                Face::Unseen(1, Some("Ship it".to_owned())),
+            ),
+            (
+                "unseen-3-long-title",
+                Face::Unseen(
+                    3,
+                    Some("Fix the flaky login test that fails on CI every other run".to_owned()),
+                ),
+            ),
+            ("urgent-none", Face::Urgent(None)),
+            (
+                "urgent-approval",
+                urgent("Approve the database migration", Attention::Approval, true),
+            ),
+            (
+                "urgent-question",
+                urgent("Which branch?", Attention::Question, true),
+            ),
+            (
+                "urgent-failed",
+                urgent("Release build", Attention::Failed, false),
+            ),
+            (
+                "urgent-done",
+                urgent("Refactor the parser", Attention::Done, false),
+            ),
+            (
+                "overview-0",
+                Face::Overview {
+                    working: 0,
+                    needs: 0,
+                    done: 0,
+                    failed: 0,
+                },
+            ),
+            (
+                "overview-calm",
+                Face::Overview {
+                    working: 5,
+                    needs: 0,
+                    done: 2,
+                    failed: 1,
+                },
+            ),
+            (
+                "overview-needs",
+                Face::Overview {
+                    working: 3,
+                    needs: 2,
+                    done: 1,
+                    failed: 0,
+                },
+            ),
+            (
+                "weekly-codex-72",
+                Face::Weekly(Provider::Codex, weekly(72, Some("Dec 8"), false)),
+            ),
+            (
+                "weekly-codex-30",
+                Face::Weekly(Provider::Codex, weekly(30, Some("Jan 12"), false)),
+            ),
+            (
+                "weekly-claude-10",
+                Face::Weekly(Provider::ClaudeAgent, weekly(10, None, false)),
+            ),
+            (
+                "weekly-codex-stale",
+                Face::Weekly(Provider::Codex, weekly(55, Some("Dec 8"), true)),
+            ),
+            ("weekly-codex-none", Face::Weekly(Provider::Codex, None)),
+            (
+                "weekly-claude-none",
+                Face::Weekly(Provider::ClaudeAgent, None),
+            ),
+            (
+                "weekly-codex-signed-out",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::SignedOut),
+            ),
+            (
+                "weekly-codex-error",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::Error),
+            ),
+            (
+                "weekly-codex-down",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::Down),
+            ),
+            (
+                "weekly-codex-no-access",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::NoAccess),
+            ),
+            (
+                "weekly-claude-down",
+                Face::WeeklyTrouble(Provider::ClaudeAgent, Trouble::Down),
+            ),
+        ]
+    }
+
+    /// The T3 Code plugin draws these faces with its own copy of this
+    /// renderer, checked against the same goldens; this keeps the core's
+    /// drawing from drifting from them until the core's T3 Code keys go.
+    #[test]
+    fn t3_code_faces_match_the_t3code_plugins_goldens() -> Result<()> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/t3code/tests/golden");
+        let renderer = Renderer::new()?;
+        let rgba = |png: &[u8]| -> Result<image::RgbaImage> {
+            Ok(image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8())
+        };
+        let mut checked = std::collections::BTreeSet::new();
+        for (name, face) in t3code_goldens() {
+            let mut frames = vec![(name.to_owned(), Phase::Normal)];
+            if face.blinks() {
+                frames.push((format!("{name}-blink"), Phase::Alternate));
+            }
+            for (file, phase) in frames {
+                let golden = std::fs::read(folder.join(format!("{file}.png")))
+                    .with_context(|| format!("read the golden {file}.png"))?;
+                let drawn = rgba(&renderer.png_bytes(&face, phase, PREVIEW_SCALE)?)?;
+                assert!(drawn.as_raw() == rgba(&golden)?.as_raw(), "{file} differs");
+                checked.insert(format!("{file}.png"));
+            }
+        }
+        let present: std::collections::BTreeSet<String> = std::fs::read_dir(&folder)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(present, checked);
+        Ok(())
+    }
 }
