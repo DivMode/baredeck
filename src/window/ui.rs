@@ -1144,6 +1144,18 @@ impl AppView {
         }
     }
 
+    /// Restart: the deck stops plugin `uuid` and starts it again now, rather
+    /// than after its pause. The plugin list says how that goes.
+    fn restart(&mut self, uuid: String) {
+        if let Some(running) = &self.deck {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a deck that stopped already says so in the status line"
+            )]
+            let _ = running.commands.send(Command::Restart(uuid));
+        }
+    }
+
     /// Writes the default deck, starting at login, off the main thread: a
     /// write can block as long as a read (ADR 0004). The deck's T3 Code
     /// connection issues the token it names.
@@ -1284,10 +1296,15 @@ fn pill(
 }
 
 /// A button, found by its `id` in tests.
-fn button(id: &'static str, name: &str, emphasis: Emphasis) -> gpui::Stateful<gpui::Div> {
+fn button(
+    id: impl Into<SharedString>,
+    name: &str,
+    emphasis: Emphasis,
+) -> gpui::Stateful<gpui::Div> {
+    let id: SharedString = id.into();
     let primary = emphasis == Emphasis::Primary;
     div()
-        .id(id)
+        .id(id.clone())
         .debug_selector(|| id.into())
         .px(px(16.))
         .py(px(8.))
@@ -1928,12 +1945,27 @@ impl AppView {
                     Condition::NotRunning => ("Not running".to_owned(), AMBER),
                     Condition::CannotRun(reason) => (format!("Can't run: {reason}"), RED),
                 };
+                // Restart, for each plugin BareDeck runs, whatever it is doing.
+                let restart = (!matches!(plugin.condition, Condition::CannotRun(_))).then(|| {
+                    let uuid = plugin.uuid.clone();
+                    button(
+                        format!("restart {uuid}"),
+                        "Restart",
+                        Emphasis::Secondary,
+                    )
+                    .flex_none()
+                    .on_click(cx.listener(move |app, _: &ClickEvent, _, _| {
+                        app.restart(uuid.clone());
+                    }))
+                });
                 rows = rows.child(
                     div()
                         .flex()
+                        .items_center()
                         .gap(px(12.))
                         .child(text(14., TEXT).flex_none().child(plugin.name.clone()))
-                        .child(text(13., color).flex_1().min_w(px(0.)).child(doing)),
+                        .child(text(13., color).flex_1().min_w(px(0.)).child(doing))
+                        .children(restart),
                 );
             }
             rows.child(text(13., MUTED).child(
@@ -2251,6 +2283,8 @@ mod tests {
         /// was last started with or told to use.
         plugins: PluginSettings,
         reconnects: usize,
+        /// The plugins the deck was told to restart, oldest first.
+        restarts: Vec<String>,
         received: Option<mpsc::UnboundedReceiver<Command>>,
         _state: Option<watch::Sender<deck::State>>,
     }
@@ -2271,6 +2305,7 @@ mod tests {
                         self.plugins = config.plugins;
                     }
                     Command::Reconnect => self.reconnects += 1,
+                    Command::Restart(uuid) => self.restarts.push(uuid),
                     Command::Quit => {}
                 }
             }
@@ -2293,6 +2328,12 @@ mod tests {
         fn reconnects(&mut self) -> usize {
             self.receive();
             self.reconnects
+        }
+
+        /// The plugins the deck was told to restart so far, oldest first.
+        fn restarts(&mut self) -> Vec<String> {
+            self.receive();
+            self.restarts.clone()
         }
     }
 
@@ -2500,6 +2541,41 @@ mod tests {
 
         click("reconnect", cx);
         assert_eq!(fake.borrow_mut().reconnects(), 1);
+    }
+
+    /// Each plugin BareDeck runs has a Restart that names it to the deck,
+    /// whatever it is doing; one BareDeck can't run has none.
+    #[gpui::test]
+    fn restart_tells_the_deck_which_plugin_to_start_again(cx: &mut TestAppContext) {
+        let path = scratch_deck("restart", None);
+        let (_, cx, fake) = open(cx, &path);
+        let plugin = |uuid: &str, condition| crate::plugin::InUse {
+            uuid: uuid.into(),
+            name: uuid.into(),
+            condition,
+        };
+        let in_use = vec![
+            plugin(
+                "com.example.broken",
+                Condition::CannotRun("no program".into()),
+            ),
+            plugin("com.example.net", Condition::Running { pid: None }),
+            plugin("com.example.paused", Condition::NotRunning),
+        ];
+        fake.borrow()
+            ._state
+            .as_ref()
+            .expect("the deck was started")
+            .send_modify(|state| state.in_use = in_use);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("restart com.example.broken").is_none());
+
+        click("restart com.example.paused", cx);
+        click("restart com.example.net", cx);
+        assert_eq!(
+            fake.borrow_mut().restarts(),
+            ["com.example.paused", "com.example.net"]
+        );
     }
 
     /// Whether the app reads plugin costs, and what it has read for `pid`.
