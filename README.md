@@ -448,9 +448,16 @@ a mark. An image is PNG, JPEG or SVG, up to 1 MB: in `setImage`, a data URL,
 an SVG string, or a path inside the plugin's folder, which, like a manifest
 image with no extension, is looked for as `.svg`, `@2x.png`, then `.png`. SVG
 text is drawn in BareDeck's own font, and an SVG's `<image>` elements are not
-drawn. BareDeck adds one event of its own:
+drawn. A PNG or JPEG whose sides are whole multiples of the key's, such as
+216 pixels for a 72-pixel key, is reduced by averaging each block of pixels,
+as an SVG is, so it stays sharp; one the key's size is drawn as it is, and
+any other size is resized. BareDeck adds one event of its own:
 `{"event":"setAttention","context":…,"payload":{"on":true}}` makes a key blink
-amber as T3 Code's waiting keys do, until `"on":false` or the plugin stops. A
+amber as T3 Code's waiting keys do, until `"on":false` or the plugin stops.
+With `"image"`, taken as `setImage` takes one and within the same limits, the
+key instead alternates between its face and that image, the title over both,
+and keeps that image when `setImage` changes the face; an image BareDeck
+refuses leaves the amber blink, and `"on":false` forgets the image. A
 plugin sends it only when `-info`'s `application.version` starts with
 `BareDeck`. Each key's face changes
 at most 10 times a second and the deck's 30 times a second, the newest face

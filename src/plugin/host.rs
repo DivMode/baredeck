@@ -394,13 +394,19 @@ struct Instance {
     /// thread and a flood of SVGs one parse.
     loading: Option<u64>,
     /// The images waiting their turn: only those still the newest for some
-    /// state, so at most one per state.
+    /// state or for the blink, so at most one per state and one for the blink.
     queued: VecDeque<Load>,
     /// What the plugin stored with `setSettings`.
     written: Map<String, Value>,
     alert: Option<(Alert, Instant)>,
     /// Whether the plugin asked the key to blink (`setAttention`).
     attention: bool,
+    /// The image the blink alternates with, from `setAttention`; `None`
+    /// flashes amber.
+    flash: Option<Image>,
+    /// The number of the `setAttention` whose image is being made, as
+    /// `asked` is for `setImage`, so an older one is dropped when done.
+    flash_asked: Option<u64>,
     /// Whether the plugin was sent keyDown and not yet keyUp.
     pressed: bool,
 }
@@ -423,6 +429,8 @@ impl Instance {
             queued: VecDeque::new(),
             alert: None,
             attention: false,
+            flash: None,
+            flash_asked: None,
             pressed: false,
         }
     }
@@ -458,14 +466,22 @@ impl Instance {
                 .filter(|_| state.show_title),
             alert: self.alert.map(|(alert, _)| alert),
             attention: self.attention,
+            flash: self.flash.clone(),
         }
     }
 
-    /// Makes `load`'s image off the deck's loop, now or once the image being
-    /// made is done. Call it after `asked` names `load`.
-    fn load(&mut self, events: &mpsc::UnboundedSender<Event>, load: Load) {
+    /// Drops the waiting images no longer the newest asked for a state or
+    /// for the blink.
+    fn drop_unwanted(&mut self) {
+        let (asked, flash) = (&self.asked, self.flash_asked);
         self.queued
-            .retain(|queued| self.asked.contains(&Some(queued.number)));
+            .retain(|queued| asked.contains(&Some(queued.number)) || flash == Some(queued.number));
+    }
+
+    /// Makes `load`'s image off the deck's loop, now or once the image being
+    /// made is done. Call it after `asked` or `flash_asked` names `load`.
+    fn load(&mut self, events: &mpsc::UnboundedSender<Event>, load: Load) {
+        self.drop_unwanted();
         if self.loading.is_some() {
             self.queued.push_back(load);
         } else {
@@ -476,8 +492,7 @@ impl Instance {
     /// The image being made is done: makes the next one still wanted.
     fn loaded(&mut self, events: &mpsc::UnboundedSender<Event>) {
         self.loading = None;
-        self.queued
-            .retain(|queued| self.asked.contains(&Some(queued.number)));
+        self.drop_unwanted();
         if let Some(next) = self.queued.pop_front() {
             self.start(events, next);
         }
@@ -890,6 +905,8 @@ impl State {
             if instance.slot.plugin.uuid == uuid {
                 instance.pressed = false;
                 instance.attention = false;
+                instance.flash = None;
+                instance.flash_asked = None;
                 // Images the stopped run sent but are not yet being made
                 // are never made; one being made is dropped when done.
                 instance.queued.clear();
@@ -1039,6 +1056,12 @@ impl State {
                 if !current {
                     return;
                 }
+                if instance.flash_asked == Some(number) {
+                    instance.flash_asked = None;
+                    // One that can't be read or drawn is refused, below, and
+                    // the key flashes amber instead.
+                    instance.flash = image.clone().filter(|image| image.trouble().is_none());
+                }
                 let what =
                     file.map_or_else(|| "an image".to_owned(), |path| format!("the image {path}"));
                 let Some(image) = image else {
@@ -1080,25 +1103,10 @@ impl State {
                 }
             }
             Command::SetImage { context, payload } => {
-                let source = match payload.image.filter(|image| !image.trim().is_empty()) {
-                    None => None,
-                    Some(image) => match protocol::image(&image) {
-                        Ok(source) => Some(source),
-                        Err(reason) => {
-                            return self.log_once(format!(
-                                "The plugin {uuid} sent an image BareDeck can't use: {reason}."
-                            ));
-                        }
-                    },
+                let source = match image_source(uuid, payload.image) {
+                    Ok(source) => source,
+                    Err(refused) => return self.log_once(refused),
                 };
-                if let Some(ImageSource::File(path)) = &source
-                    && !super::inside(path)
-                {
-                    return self.log_once(format!(
-                        "The plugin {uuid} sent the image {path}, which is outside its folder, \
-                         so BareDeck did not read it."
-                    ));
-                }
                 let number = self.number();
                 let run = self.plugins.get(uuid).map_or(0, |running| running.run);
                 // A state the key doesn't have is ignored, before anything
@@ -1152,9 +1160,49 @@ impl State {
                 }
             }
             Command::SetAttention { context, payload } => {
-                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
-                    instance.attention = payload.on;
-                }
+                // The blink's image is taken as setImage's is, within the
+                // same caps; one refused leaves the amber flash.
+                let image = payload.image.filter(|_| payload.on);
+                let source = image_source(uuid, image).unwrap_or_else(|refused| {
+                    self.log_once(refused);
+                    None
+                });
+                let number = self.number();
+                let run = self.plugins.get(uuid).map_or(0, |running| running.run);
+                let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) else {
+                    return;
+                };
+                instance.attention = payload.on;
+                // An image still being made for an earlier setAttention is
+                // dropped when done.
+                instance.flash_asked = None;
+                let source = match source {
+                    None => {
+                        instance.flash = None;
+                        return;
+                    }
+                    // A PNG or JPEG is kept at once, as setImage's is.
+                    Some(ImageSource::Bytes(bytes)) => match Image::raster(bytes) {
+                        Ok(image) => {
+                            instance.flash = Some(image);
+                            return;
+                        }
+                        Err(bytes) => ImageSource::Bytes(bytes),
+                    },
+                    Some(file) => file,
+                };
+                // A file, or an SVG to parse: made off the deck's loop in the
+                // key's image queue. Until then the blink keeps the image it
+                // had, as a key keeps its image while a setImage is made.
+                instance.flash_asked = Some(number);
+                instance.load(
+                    &self.events,
+                    Load {
+                        source,
+                        number,
+                        run,
+                    },
+                );
             }
             Command::SetSettings { context, payload } => {
                 let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) else {
@@ -1356,6 +1404,27 @@ fn own_key<'a>(
             .filter(|instance| instance.context == context && instance.slot.plugin.uuid == uuid)
             .map(|instance| (index, instance))
     })
+}
+
+/// What the image a `setImage` or `setAttention` from plugin `uuid` names
+/// is: `None` for none, or why BareDeck refuses it, for the log.
+fn image_source(
+    uuid: &str,
+    image: Option<String>,
+) -> Result<Option<protocol::ImageSource>, String> {
+    let Some(image) = image.filter(|image| !image.trim().is_empty()) else {
+        return Ok(None);
+    };
+    match protocol::image(&image) {
+        Ok(protocol::ImageSource::File(path)) if !super::inside(&path) => Err(format!(
+            "The plugin {uuid} sent the image {path}, which is outside its folder, \
+             so BareDeck did not read it."
+        )),
+        Ok(source) => Ok(Some(source)),
+        Err(reason) => Err(format!(
+            "The plugin {uuid} sent an image BareDeck can't use: {reason}."
+        )),
+    }
 }
 
 /// Sets what a plugin gave for `state`, or for every state.
@@ -2474,6 +2543,118 @@ mod tests {
         Ok(())
     }
 
+    fn flash_bytes(face: &PluginFace) -> Option<&[u8]> {
+        Some(face.shown.as_ref()?.flash.as_ref()?.bytes())
+    }
+
+    fn blinks(face: &PluginFace) -> bool {
+        crate::state::Face::Plugin(face.clone()).blinks()
+    }
+
+    fn data_url(png: &[u8]) -> String {
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png)
+        )
+    }
+
+    #[tokio::test]
+    async fn set_attention_with_an_image_blinks_between_the_face_and_that_image() -> Result<()> {
+        let Connected {
+            mut host,
+            mut socket,
+            exit: _exit,
+            context,
+            ..
+        } = connect(std::env::temp_dir()).await?;
+        let attention = |payload: Value| json!({ "event": "setAttention", "context": context, "payload": payload });
+        let face_svg = svg("#00f");
+        set_image(&mut socket, &context, &face_svg, None).await?;
+        face(&mut host, 2, showing(face_svg.as_bytes())).await?;
+
+        // A PNG is kept at once; the face stays the plugin's.
+        let png = png()?;
+        send(
+            &mut socket,
+            attention(json!({ "on": true, "image": data_url(&png) })),
+        )
+        .await?;
+        let shown = face(&mut host, 2, |face| flash_bytes(face) == Some(&png[..])).await?;
+        assert!(blinks(&shown));
+        assert_eq!(image_bytes(&shown), Some(face_svg.as_bytes()));
+
+        // A new face while blinking keeps the second image.
+        let next = svg("#f0f");
+        set_image(&mut socket, &context, &next, None).await?;
+        let shown = face(&mut host, 2, showing(next.as_bytes())).await?;
+        assert!(blinks(&shown));
+        assert_eq!(flash_bytes(&shown), Some(&png[..]));
+
+        // An SVG string is parsed off the deck's loop, then blinks.
+        let flash_svg = svg("#0f0");
+        send(
+            &mut socket,
+            attention(json!({ "on": true, "image": flash_svg })),
+        )
+        .await?;
+        let shown = face(&mut host, 2, |face| {
+            flash_bytes(face) == Some(flash_svg.as_bytes())
+        })
+        .await?;
+        assert!(blinks(&shown));
+
+        // Off stops the blink and forgets the image: on again without one
+        // blinks the default way.
+        send(&mut socket, attention(json!({ "on": false }))).await?;
+        let shown = face(&mut host, 2, |face| !blinks(face)).await?;
+        assert_eq!(flash_bytes(&shown), None);
+        send(&mut socket, attention(json!({ "on": true }))).await?;
+        let shown = face(&mut host, 2, blinks).await?;
+        assert_eq!(flash_bytes(&shown), None);
+        assert_eq!(image_bytes(&shown), Some(next.as_bytes()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_second_image_baredeck_refuses_leaves_the_default_blink() -> Result<()> {
+        let Connected {
+            mut host,
+            mut socket,
+            exit: _exit,
+            context,
+            ..
+        } = connect(std::env::temp_dir()).await?;
+        let attention = |image: &str| json!({ "event": "setAttention", "context": context, "payload": { "on": true, "image": image } });
+        let png = png()?;
+        let has_png = |face: &PluginFace| flash_bytes(face) == Some(&png[..]);
+
+        // Over 1 MB, though the message is under 4 MB: refused, and the key
+        // still blinks, the default way.
+        send(&mut socket, attention(&data_url(&png))).await?;
+        face(&mut host, 2, has_png).await?;
+        // A real PNG, padded past the cap: without the cap it would be kept.
+        let mut padded = png.clone();
+        padded.resize(crate::plugin::MAX_IMAGE + 1, 0);
+        let huge = data_url(&padded);
+        send(&mut socket, attention(&huge)).await?;
+        let shown = face(&mut host, 2, |face| !has_png(face)).await?;
+        assert!(blinks(&shown));
+        assert_eq!(flash_bytes(&shown), None);
+
+        // An SVG that doesn't parse is refused once made.
+        send(&mut socket, attention(&data_url(&png))).await?;
+        face(&mut host, 2, has_png).await?;
+        send(
+            &mut socket,
+            attention(r#"<svg xmlns="http://www.w3.org/2000/svg"><rect"#),
+        )
+        .await?;
+        let shown = face(&mut host, 2, |face| !has_png(face)).await?;
+        assert!(blinks(&shown));
+        assert_eq!(flash_bytes(&shown), None);
+        Ok(())
+    }
+
     /// A BareDeck run, its settings saved in `directory`, with the plugin of
     /// one key of deck file `deck` connected. Returns the host, the plugin's
     /// socket, the settings its key appeared with and its global settings.
@@ -2550,6 +2731,7 @@ mod tests {
                 title: Some(text.to_owned()),
                 alert: None,
                 attention: false,
+                flash: None,
             }),
         })
     }

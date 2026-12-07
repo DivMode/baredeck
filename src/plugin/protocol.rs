@@ -162,6 +162,9 @@ pub struct StatePayload {
 #[derive(Debug, Deserialize)]
 pub struct AttentionPayload {
     pub on: bool,
+    /// The blink's second image, taken as `setImage` takes one; without it
+    /// the key flashes amber.
+    pub image: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
