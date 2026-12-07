@@ -74,6 +74,27 @@ enum Mode {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Install or update a plugin from a GitHub release.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// Install the plugin in a GitHub repository's latest release, or in the
+    /// release with the given tag, once you confirm.
+    Install {
+        /// github.com/<owner>/<repo>, optionally followed by @<tag>.
+        repository: String,
+    },
+    /// Install the latest release of the repository a plugin was installed
+    /// from, once you confirm.
+    Update {
+        /// The plugin's UUID, its folder's name without .sdPlugin.
+        uuid: String,
+    },
 }
 
 fn main() -> Result<()> {
@@ -104,6 +125,12 @@ fn main() -> Result<()> {
             snapshot,
             out,
         } => preview(&Config::load(&config)?, &snapshot, &out),
+        Mode::Plugin {
+            command: PluginCommand::Install { repository },
+        } => plugin::install::install(&repository),
+        Mode::Plugin {
+            command: PluginCommand::Update { uuid },
+        } => plugin::install::update(&uuid),
     }
 }
 

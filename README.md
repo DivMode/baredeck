@@ -454,9 +454,45 @@ to another slot by hand starts with `deck.toml`'s settings alone. Where
 `deck.toml` sets a field the plugin also saved, `deck.toml` wins and BareDeck
 says so once.
 
-Not yet supported: property inspectors, and installing plugins from GitHub.
-The design is
+Not yet supported: property inspectors. The design is
 [ADR 0006](docs/adr/0006-plugins.md).
+
+#### Installing and updating plugins
+
+A plugin published as a GitHub release installs from its repository:
+
+```sh
+baredeck plugin install github.com/<owner>/<repo>          # the latest release
+baredeck plugin install github.com/<owner>/<repo>@v1.2.0   # the release tagged v1.2.0
+baredeck plugin update <plugin uuid>                       # the latest release again
+```
+
+`https://github.com/<owner>/<repo>` and a trailing `.git` work too. BareDeck
+asks GitHub for the release, with no account and nothing about you, and
+downloads its one `.streamDeckPlugin` file, or else its one `.zip`, up to
+64 MB. Before installing anything it checks the archive's list of entries:
+one `<uuid>.sdPlugin` folder and nothing beside it, no absolute paths, `..`
+or symbolic links, at most 4096 entries and 256 MB unpacked, and a
+`manifest.json` naming a program for this system that is in the archive. It
+then shows the repository, the release, the plugin's name, UUID and version,
+the program it will run, and for an update the version installed now, and
+asks `Install it? [y/N]`. A plugin is a program that runs as you, with your
+access, so answer yes only for one you trust. It asks only in a terminal:
+with standard input from anything else it refuses, and no option skips the
+question.
+
+The plugin goes into the plugins folder, with a `baredeck-source.json` in
+its folder recording the repository, tag and file it came from, which
+`update` reads; a plugin copied in by hand has none, and updates by hand.
+`install` refuses a plugin already installed, and `update` replaces the
+whole folder, keeping nothing of the old one. A running BareDeck uses a
+newly installed plugin for keys that name its actions the next time it looks
+plugins up: when `deck.toml` changes, when you edit the deck in the window,
+or when the window shows its list of plugins. After an update, quit BareDeck
+and open it again, so the new version runs; on Windows, quit it before
+updating. Releases marked as pre-releases install only when named with
+`@<tag>`. BareDeck never checks for updates by
+itself.
 
 #### UniFi plugin
 
