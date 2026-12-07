@@ -56,6 +56,8 @@ pub enum Trouble {
 pub struct View {
     pub environment_id: String,
     pub working: usize,
+    /// Threads T3 Code's sidebar shows as "Waiting": held by background work.
+    pub waiting: usize,
     pub needs: usize,
     pub plan: usize,
     pub failed: usize,
@@ -161,7 +163,14 @@ impl View {
                     // `limitRecovery`, which outlives the run it was set for.
                 } else if runtime == Some(Status::Failed) {
                     view.failed += 1;
-                } else if runtime.is_some_and(Status::active) || held_by_background(thread) {
+                } else if (runtime == Some(Status::Idle) && held_by_background(thread))
+                    || (runtime == Some(Status::Running) && thread.blocked_on_thread_wait)
+                {
+                    // T3 Code's sidebar shows "Waiting", not "Working", for a
+                    // thread that waits on its background tasks or subagents,
+                    // or whose run waits on another thread.
+                    view.waiting += 1;
+                } else if runtime.is_some_and(Status::active) {
                     view.working += 1;
                 } else if unseen_completion {
                     view.done_unseen += 1;
@@ -839,6 +848,10 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
 pub enum Face {
     Empty,
     Offline,
+    Working {
+        working: usize,
+        waiting: usize,
+    },
     Count(Count, usize),
     Unseen(usize, Option<String>),
     Urgent(Option<(String, Attention, bool)>),
@@ -882,6 +895,12 @@ impl Face {
         }
         match key {
             Key::Empty => Self::Empty,
+            Key::Count {
+                state: Count::Working,
+            } => Self::Working {
+                working: view.working,
+                waiting: view.waiting,
+            },
             Key::Count { state } => Self::Count(
                 state,
                 match state {

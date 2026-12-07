@@ -6,7 +6,7 @@ use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    config::{KEYS, Key, Provider},
+    config::{Count, KEYS, Key, Provider},
     controls::{Action, Board, Control, Cue, Icon},
     device::{ButtonTarget, ButtonTargets, Deck},
     state::{Attention, Controller, Trouble, Weekly},
@@ -307,24 +307,60 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
 }
 
 #[test]
-fn a_limit_recovery_left_from_an_older_run_does_not_hide_a_working_thread() -> Result<()> {
-    // As T3 Code 0.1.14 sent it on 2026-12-06: the latest run finished and the
-    // thread waits on an awaited background command, while `limitRecovery`
-    // still names the run a usage limit stopped hours earlier.
+fn only_a_running_thread_counts_as_working_not_one_t3_code_shows_waiting() -> Result<()> {
+    // As T3 Code showed them on 2026-12-06: one thread "Working", two
+    // "Waiting". One waits on its subagents; the other's run finished and it
+    // waits on an awaited background command, while `limitRecovery` still
+    // names a run a usage limit stopped hours earlier.
     let recorded: serde_json::Value = serde_json::from_slice(SNAPSHOT)?;
-    let mut thread = recorded["snapshot"]["threads"][4].clone();
-    thread["latestRunId"] = "run:65".into();
-    thread["activityRunStatus"] = Value::Null;
-    thread["pendingBackgroundTasks"] = json!([
+    let threads = &recorded["snapshot"]["threads"];
+    let running = threads[2].clone();
+    let mut subagents = threads[4].clone();
+    subagents["id"] = "subagents".into();
+    subagents["status"] = "waiting".into();
+    subagents["pendingBackgroundTasks"] = json!([
+        {"taskId": "audit", "kind": "subagent", "description": "Audit", "childThreadId": "audit"}
+    ]);
+    let mut command = threads[4].clone();
+    command["id"] = "command".into();
+    command["latestRunId"] = "run:65".into();
+    command["pendingBackgroundTasks"] = json!([
         {"taskId": "release", "kind": "command", "description": "Run production release", "awaited": true}
     ]);
-    thread["limitRecovery"] = json!({
+    command["limitRecovery"] = json!({
         "runId": "run:56", "resetAt": "2026-12-03T06:00:00.000Z", "autoResume": true
     });
-    let recording = json!({"snapshotSequence": 82, "threads": [thread]});
+    // T3 Code's sidebar also shows "Waiting" for a run blocked on another thread.
+    let mut blocked = threads[2].clone();
+    blocked["id"] = "blocked".into();
+    blocked["blockedOnThreadWait"] = true.into();
+    let recording = json!({
+        "snapshotSequence": 82, "threads": [running, subagents, command, blocked]
+    });
     let (shell, _) = read_recording(recording.to_string().as_bytes())?;
     let now = Stamp::from_iso("2026-12-03T13:00:00.000Z").unwrap();
-    assert_eq!(View::derive(&shell.threads, None, now).0.working, 1);
+    let (view, _) = View::derive(&shell.threads, None, now);
+    assert_eq!(
+        (
+            view.working,
+            view.waiting,
+            view.needs,
+            view.plan,
+            view.failed,
+            view.done_unseen
+        ),
+        (1, 3, 0, 0, 0, 0)
+    );
+    let key = Key::Count {
+        state: Count::Working,
+    };
+    assert_eq!(
+        Face::for_key(0, key, Some(&view)),
+        Face::Working {
+            working: 1,
+            waiting: 3
+        }
+    );
     Ok(())
 }
 
