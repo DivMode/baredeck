@@ -7,6 +7,7 @@
 //! while it lists the plugins. `host` runs the plugins.
 
 pub mod cost;
+pub mod fields;
 mod host;
 mod protocol;
 mod store;
@@ -292,7 +293,7 @@ pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lo
 }
 
 /// An installed plugin, as the window lists it to choose an action from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Installed {
     pub uuid: String,
     /// Its name from its manifest, or its folder's name when that can't be
@@ -303,6 +304,9 @@ pub struct Installed {
     /// Why BareDeck can't run it, when it can't: its manifest can't be used,
     /// or its program can't run on this system.
     pub cannot_run: Option<String>,
+    /// Its settings as `baredeck.json` describes them, or why that file
+    /// can't be used; `None` when it has none (ADR 0006 decision 6).
+    pub fields: Option<Result<fields::Fields, String>>,
 }
 
 /// One of an installed plugin's actions, as its manifest describes it.
@@ -317,10 +321,11 @@ pub struct Offered {
     pub for_keys: bool,
 }
 
-/// Every plugin installed in `directory`, by name, with its actions,
-/// including the ones BareDeck can't run, with why. It reads every manifest
-/// there, so it runs off the window's thread, and only while the window lists
-/// the plugins (ADR 0006 decision 1). A missing folder has no plugins.
+/// Every plugin installed in `directory`, by name, with its actions and the
+/// fields its `baredeck.json` describes, including the ones BareDeck can't
+/// run, with why. It reads every manifest there, so it runs off the window's
+/// thread, and only while the window lists the plugins (ADR 0006 decision 1).
+/// A missing folder has no plugins.
 pub fn installed(directory: &Path) -> Result<Vec<Installed>> {
     let mut installed: Vec<Installed> = folders(directory)?
         .into_iter()
@@ -346,6 +351,7 @@ pub fn installed(directory: &Path) -> Result<Vec<Installed>> {
                     cannot_run: plugin.program.err(),
                     name: plugin.name,
                     actions,
+                    fields: fields::read(&folder),
                     uuid,
                 }
             }
@@ -353,6 +359,7 @@ pub fn installed(directory: &Path) -> Result<Vec<Installed>> {
                 name: format!("{uuid}.sdPlugin"),
                 actions: Vec::new(),
                 cannot_run: Some(format!("{error:#}")),
+                fields: None,
                 uuid,
             },
         })
@@ -1103,7 +1110,11 @@ mod tests {
         // Neither is offered for a key: one the plugin hides, one for dials.
         runs["Actions"][2]["VisibleInActionsList"] = false.into();
         runs["Actions"][3]["Controllers"] = serde_json::json!(["Encoder"]);
-        plugins.plugin("com.example.net", &runs.to_string(), &["bin/net"])?;
+        let net = plugins.plugin("com.example.net", &runs.to_string(), &["bin/net"])?;
+        fs::write(
+            net.join(fields::FILE),
+            r#"{ "plugin": [{ "name": "site", "label": "Site", "type": "text" }] }"#,
+        )?;
         plugins.plugin(
             "com.example.gone",
             &manifest(&[("com.example.gone.go", "Go")], &ALL, "bin/missing"),
@@ -1141,6 +1152,14 @@ mod tests {
                 ]
             )
         );
+        // Its baredeck.json comes with the listing; a plugin without one has
+        // no fields.
+        assert!(
+            matches!(&net.fields, Some(Ok(fields)) if fields.plugin.len() == 1 && fields.plugin[0].name == "site"),
+            "{:?}",
+            net.fields
+        );
+        assert_eq!(gone.fields, None);
         // A plugin whose program is missing is listed, with its actions, and
         // can't run.
         assert_eq!(gone.uuid, "com.example.gone");
