@@ -742,9 +742,9 @@ token_file = "~/.config/baredeck/t3-token"
 The token stays in its file. To know, across restarts, that the token in
 the file is the one it issued, the plugin keeps only that token's SHA-256
 and when it was issued, in `plugin-state`, never in deck.toml. A token it
-issued that T3 Code rejects is not replaced for a day, so a plugin that keeps
-restarting doesn't issue one each time; after that, one T3 Code revoked or
-let expire is replaced. Delete the file to have a new token issued at once.
+issued that T3 Code rejects is not replaced until a day after it was issued,
+so a plugin that keeps restarting doesn't issue one each time; after that,
+one T3 Code revoked or let expire is replaced. Delete the file to have a new token issued at once.
 A token file that is a symbolic link is never replaced.
 
 ## Development

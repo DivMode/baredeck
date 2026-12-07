@@ -578,14 +578,17 @@ mod tests {
         let is_keep = |record: &Record| matches!(record, Record::Keep(_));
 
         // The token file is missing: the plugin issues a token into it and
-        // keeps only the token's hash.
+        // keeps only the token's hash and when it issued it.
         let mut first = Plugin::start(&t3);
         first.tell(globals(&fake.origin, &token_file, None)?);
         first.tell(appear("overview", Key::Overview));
         assert_eq!(received(&mut fake.tickets).await?, ISSUED);
         let issued_first = kept(first.next(is_keep).await?)?;
         assert_eq!(issued_first.digest, hash);
-        assert!(token::now() - issued_first.at < 60, "issued now");
+        assert!(
+            token::now().saturating_sub(issued_first.at) < 60,
+            "issued now"
+        );
         assert_eq!(read_token_file(&token_file)?, ISSUED);
         first.stop().await?;
         assert_eq!(issued(&directory), 1);

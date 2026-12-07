@@ -1,8 +1,9 @@
 //! The plugin's T3 Code token, as BareDeck's core handles it
 //! (`src/t3/token.rs`): issued by T3 Code's own command line into
 //! `token_file` when there is none, or when T3 Code rejects it. The SHA-256
-//! of the token the plugin issued is kept in its global settings, so a
-//! plugin started again does not issue another for the same rejected token.
+//! of the token the plugin issued, and when, are kept in its global
+//! settings, so a plugin started again does not issue another for the same
+//! rejected token until a day after it was issued.
 //! The token itself is written only to `token_file`.
 
 use std::{
