@@ -381,13 +381,18 @@ own with `setTitle`, `setImage` (a PNG or JPEG data URL up to 1 MB)
 or `setState`; `showOk` and `showAlert` flash a mark. Each key's face changes
 at most 10 times a second and the deck's 30 times a second, the newest face
 winning. A press sends `keyDown` and `keyUp`, and a key with two states
-switches between them as OpenDeck does. `setGlobalSettings` lasts while a key
-uses the plugin, across its restarts, and `setSettings` while the key shows
-that action; settings from `deck.toml` win over both.
-`openUrl` opens http and https links.
+switches between them as OpenDeck does. `openUrl` opens http and https
+links.
 
-Not yet supported: SVG images, image file paths in `setImage`, settings that
-outlast BareDeck, property inspectors, and installing plugins from GitHub. The design is ADR 0006
+What a plugin saves with `setSettings` and `setGlobalSettings` is kept in
+`plugin-state/<uuid>.json`, readable only by you, never in `deck.toml`. A
+key's saved settings belong to its deck file, slot and action, so a key moved
+to another slot by hand starts with `deck.toml`'s settings alone. Where
+`deck.toml` sets a field the plugin also saved, `deck.toml` wins and BareDeck
+says so once.
+
+Not yet supported: SVG images, image file paths in `setImage`, property
+inspectors, and installing plugins from GitHub. The design is ADR 0006
 ([pull request #36](https://github.com/DivMode/baredeck/pull/36)).
 
 ## Development

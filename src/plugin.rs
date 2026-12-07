@@ -7,8 +7,10 @@
 
 mod host;
 mod protocol;
+mod store;
 
 use host::{Host, Slot};
+use store::Store;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -518,6 +520,8 @@ pub fn trouble(action: &str, lookup: &Lookup) -> Option<String> {
 pub struct Plugins {
     finder: Finder,
     host: Option<Host>,
+    /// What plugins saved; it outlasts the host, which writes to it.
+    store: Store,
 }
 
 impl Plugins {
@@ -525,6 +529,7 @@ impl Plugins {
         Self {
             finder: Finder::new(directory()),
             host: None,
+            store: Store::new(host::state_directory()),
         }
     }
 
@@ -541,8 +546,8 @@ impl Plugins {
         let slots = self.finder.slots(&config.keys);
         if slots.iter().any(Option::is_some) {
             self.host
-                .get_or_insert_with(Host::start)
-                .show(slots, config.plugins.clone());
+                .get_or_insert_with(|| Host::start(self.store.clone()))
+                .show(slots, config.plugins.clone(), &config.file);
         } else {
             self.host = None;
         }
