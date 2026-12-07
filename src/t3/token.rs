@@ -141,6 +141,10 @@ pub fn issue_token(t3: &Path, token: &Path) -> Result<()> {
         fs::rename(&partial, token).with_context(|| format!("write {}", token.display()))
     });
     if result.is_err() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup: the issue's own error is the one returned"
+        )]
         let _ = fs::remove_file(&partial);
     }
     result

@@ -14,6 +14,10 @@ impl Stamp {
         Self(millis)
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "milliseconds since 1970 fit in i64 for millions of years"
+    )]
     pub fn now() -> Self {
         Self(
             SystemTime::now()
@@ -24,9 +28,13 @@ impl Stamp {
     }
 
     pub fn until(self, later: Self) -> Duration {
-        Duration::from_millis((later.0 - self.0).max(0) as u64)
+        Duration::from_millis(u64::try_from(later.0 - self.0).unwrap_or(0))
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "callers add deadlines of seconds to minutes, far below i64 milliseconds"
+    )]
     pub fn after(self, duration: Duration) -> Self {
         Self(self.0 + duration.as_millis() as i64)
     }
@@ -70,6 +78,10 @@ impl Stamp {
 }
 
 #[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "the local time zone is reached only through the C library's localtime_r"
+)]
 fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
     use std::ffi::{c_char, c_int, c_long};
     use std::mem::MaybeUninit;
@@ -96,8 +108,9 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
 
     let seconds: c_long = epoch_seconds;
     let mut result = MaybeUninit::<Tm>::uninit();
-    // Both pointers refer to live, correctly sized storage. On success
-    // localtime_r initializes the output, and the zone pointer is never read.
+    // SAFETY: both pointers refer to live, correctly sized storage. On
+    // success localtime_r initializes the output, and the zone pointer is
+    // never read.
     let local = unsafe {
         if localtime_r(&seconds, result.as_mut_ptr()).is_null() {
             return None;
@@ -108,6 +121,10 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
 }
 
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "the local time zone is reached only through Win32 time calls"
+)]
 fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
@@ -118,14 +135,20 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
     let ticks = u64::try_from(epoch_seconds.checked_add(11_644_473_600)?)
         .ok()?
         .checked_mul(10_000_000)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "FILETIME holds the tick count's low and high 32 bits"
+    )]
     let file_time = FILETIME {
         dwLowDateTime: ticks as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
+    // SAFETY: SYSTEMTIME is plain integers, for which all zeros is valid.
     let mut utc = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
+    // SAFETY: SYSTEMTIME is plain integers, for which all zeros is valid.
     let mut local = unsafe { std::mem::zeroed::<SYSTEMTIME>() };
-    // Both calls read and write only these live structs; a null zone means
-    // the zone the user chose in Windows settings.
+    // SAFETY: both calls read and write only these live structs; a null
+    // zone means the zone the user chose in Windows settings.
     let converted = unsafe {
         FileTimeToSystemTime(&file_time, &mut utc) != 0
             && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0

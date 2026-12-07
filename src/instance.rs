@@ -146,6 +146,10 @@ const SHOW: &str = r"Local\io.github.divmode.baredeck.show";
 impl Lock {
     /// Calls `show` on its own thread whenever another launch asks for the
     /// window.
+    #[expect(
+        unsafe_code,
+        reason = "a named event is reached only through its Win32 API"
+    )]
     pub fn listen(&self, show: impl Fn() + Send + 'static) -> Result<()> {
         use windows_sys::Win32::{
             Foundation::WAIT_OBJECT_0,
@@ -163,9 +167,17 @@ impl Lock {
                 let event =
                     Handle(unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(SHOW).as_ptr()) });
                 if event.0.is_null() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "listen waits on the receiver until this first send"
+                    )]
                     let _ = created.send(Err(std::io::Error::last_os_error()));
                     return;
                 }
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "listen waits on the receiver until this first send"
+                )]
                 let _ = created.send(Ok(()));
                 // SAFETY: the handle is open until `event` drops after the loop.
                 while unsafe { WaitForSingleObject(event.0, INFINITE) } == WAIT_OBJECT_0 {
@@ -182,6 +194,10 @@ impl Lock {
 
 /// Asks the running copy to show its window.
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "a named event is reached only through its Win32 API"
+)]
 pub fn ask_to_show() -> Result<()> {
     use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
 

@@ -104,6 +104,10 @@ impl DeadlineStream {
     }
 
     /// From now on a key press interrupts a read, which returns WouldBlock.
+    #[expect(
+        unsafe_code,
+        reason = "polling's Poller::add is unsafe; Drop upholds its contract"
+    )]
     fn wake_on(&mut self, wake: Arc<Wake>) -> io::Result<()> {
         // SAFETY: Drop deletes the stream from this poller before the stream
         // is closed, and the stream is not registered anywhere else.
@@ -123,6 +127,10 @@ impl DeadlineStream {
 impl Drop for DeadlineStream {
     fn drop(&mut self) {
         if let Some(wake) = &self.wake {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop has no caller to tell, and the stream closes right after"
+            )]
             let _ = wake.poller.delete(&self.stream);
         }
     }
@@ -204,6 +212,10 @@ impl Commands {
 impl Drop for Commands {
     /// Wakes the reader so it sees that nobody is listening any more.
     fn drop(&mut self) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a reader that already stopped needs no wake"
+        )]
         let _ = self.wake.ring();
     }
 }
@@ -231,6 +243,14 @@ fn command_channel() -> io::Result<(Commands, CommandQueue)> {
         },
         CommandQueue { receiver, wake },
     ))
+}
+
+/// Whether the deck shows weekly usage limits, so T3 Code reports them and
+/// BareDeck asks it to rescan them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageLimits {
+    Shown,
+    Hidden,
 }
 
 /// What the deck's keys need from T3 Code: usage limits, and the controls.
@@ -382,6 +402,11 @@ fn reconnect(
     tokens: &Mutex<Tokens>,
 ) {
     let (show_limits, show_controls) = subscriptions(config);
+    let limits = if show_limits {
+        UsageLimits::Shown
+    } else {
+        UsageLimits::Hidden
+    };
     let agent = agent();
     let runtime_file = token::server_runtime_file();
     let mut delay = Duration::from_secs(1);
@@ -403,7 +428,7 @@ fn reconnect(
                 while queue.receiver.try_recv().is_ok() {}
                 socket.get_mut().wake_on(Arc::clone(&queue.wake))?;
                 let controls = show_controls.then(|| ControlSession::new(&mut board, opens));
-                subscribe(&mut socket, sender, show_limits, queue, controls)
+                subscribe(&mut socket, sender, limits, queue, controls)
             })
         });
         if sender.send_if_modified(|previous| previous.take().is_some()) {
@@ -552,13 +577,12 @@ fn connect(
 }
 
 pub fn url_component(value: &str) -> String {
-    use std::fmt::Write;
     let mut result = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             result.push(char::from(byte));
         } else {
-            write!(result, "%{byte:02X}").expect("writing to a string");
+            result.push_str(&format!("%{byte:02X}"));
         }
     }
     result
@@ -580,11 +604,19 @@ fn request(id: &str, tag: &str, payload: Value) -> Value {
     json!({ "_tag": "Request", "id": id, "tag": tag, "payload": payload, "headers": [] })
 }
 
-fn refresh_request(id: &str, full: bool) -> Value {
+/// How much a provider refresh rescans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefreshScope {
+    /// Usage limits, provider health and model discovery.
+    Full,
+    LimitsOnly,
+}
+
+fn refresh_request(id: &str, scope: RefreshScope) -> Value {
     // The config stream above carries the refreshed providers and limits, so
     // the reply is unused: omitProviders keeps it small. limitsOnly skips
     // health checks and model discovery.
-    let payload = if full {
+    let payload = if scope == RefreshScope::Full {
         json!({ "workspaceSnapshotsOnDemand": true, "omitProviders": true })
     } else {
         json!({ "limitsOnly": true, "omitProviders": true, "workspaceSnapshotsOnDemand": true })
@@ -619,10 +651,17 @@ impl Refresher {
         if self.next.is_none_or(|at| at > now) {
             return None;
         }
-        let full = self.scheduled.is_multiple_of(FULL_REFRESH_EVERY);
+        let scope = if self.scheduled.is_multiple_of(FULL_REFRESH_EVERY) {
+            RefreshScope::Full
+        } else {
+            RefreshScope::LimitsOnly
+        };
         self.scheduled += 1;
         self.next = Some(now + LIMITS_REFRESH_INTERVAL);
-        Some(refresh_request(&format!("limits-{}", self.scheduled), full))
+        Some(refresh_request(
+            &format!("limits-{}", self.scheduled),
+            scope,
+        ))
     }
 
     /// A press on a weekly-limit key: a full refresh at once (Turnkey's
@@ -639,7 +678,7 @@ impl Refresher {
         self.pressed += 1;
         let id = format!("refresh-{}", self.pressed);
         self.in_flight = Some((id.clone(), now + PRESS_REFRESH_WAIT));
-        Some(refresh_request(&id, true))
+        Some(refresh_request(&id, RefreshScope::Full))
     }
 
     fn answered(&mut self, id: &str) {
@@ -662,7 +701,7 @@ fn send(socket: &mut Socket, message: Value) -> Result<()> {
 fn subscribe(
     socket: &mut Socket,
     sender: &watch::Sender<Option<View>>,
-    show_limits: bool,
+    limits: UsageLimits,
     queue: &CommandQueue,
     mut controls: Option<ControlSession<'_>>,
 ) -> Result<()> {
@@ -679,7 +718,7 @@ fn subscribe(
             json!({
                 "omitKeybindings": true,
                 "workspaceSnapshotsOnDemand": true,
-                "usageLimitSources": show_limits
+                "usageLimitSources": limits == UsageLimits::Shown
             }),
         ),
     )?;
@@ -691,7 +730,7 @@ fn subscribe(
     let mut idle_by = started + IDLE_TIMEOUT;
     let sync_by = started + SYNC_TIMEOUT;
     // The first refresh goes out as soon as both snapshots have arrived.
-    let mut refresher = Refresher::new(show_limits.then_some(started));
+    let mut refresher = Refresher::new((limits == UsageLimits::Shown).then_some(started));
     while !sender.is_closed() {
         let now = Instant::now();
         let stamp = Stamp::now();

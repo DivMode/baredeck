@@ -42,6 +42,7 @@ use tokio_tungstenite::tungstenite::{
 use super::{Action, Image, Plugin, protocol};
 use crate::{
     config::KEYS,
+    device::Press,
     state::{Alert, PluginFace, PluginNote, Shown},
 };
 
@@ -106,7 +107,7 @@ enum Order {
     ),
     Press {
         index: usize,
-        down: bool,
+        press: Press,
     },
 }
 
@@ -129,11 +130,19 @@ impl Host {
     /// Runs the plugins `slots` need, with `globals` from deck.toml's
     /// `[plugins."<uuid>"]` tables.
     pub fn show(&self, slots: [Option<Slot>; KEYS], globals: BTreeMap<String, Map<String, Value>>) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only once the host task has stopped, which it reported then"
+        )]
         let _ = self.orders.send(Order::Show(Box::new(slots), globals));
     }
 
-    pub fn press(&self, index: usize, down: bool) {
-        let _ = self.orders.send(Order::Press { index, down });
+    pub fn press(&self, index: usize, press: Press) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only once the host task has stopped, which it reported then"
+        )]
+        let _ = self.orders.send(Order::Press { index, press });
     }
 }
 
@@ -153,7 +162,7 @@ async fn run(
         tokio::select! {
             order = orders.recv() => match order {
                 Some(Order::Show(slots, globals)) => host.show(*slots, globals, Instant::now()),
-                Some(Order::Press { index, down }) => host.press(index, down),
+                Some(Order::Press { index, press }) => host.press(index, press),
                 None => break,
             },
             accepted = listener.accept() => match accepted {
@@ -220,7 +229,6 @@ async fn connection(stream: TcpStream, events: mpsc::UnboundedSender<Event>) {
         .max_frame_size(Some(MAX_MESSAGE));
     // Browsers always send Origin; native clients such as the openaction
     // crate do not.
-    #[allow(clippy::result_large_err)]
     let refuse_web_pages = |request: &Request, response: Response| {
         if request.headers().contains_key("origin") {
             let mut refusal = ErrorResponse::new(Some("BareDeck refuses web pages".to_owned()));
@@ -283,12 +291,20 @@ async fn connection(stream: TcpStream, events: mpsc::UnboundedSender<Event>) {
                     }
                 }
                 None => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the host has dropped this connection, which ends here whether or not the close frame goes out"
+                    )]
                     let _ = write.close().await;
                     break;
                 }
             },
         }
     }
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the send fails only once the host has stopped, and then nothing waits for the plugin"
+    )]
     let _ = events.send(Event::Closed { uuid, connection });
 }
 
@@ -428,6 +444,10 @@ impl State {
             ..
         }) = self.plugins.get(uuid)
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only when the connection has ended, and the host hears that as Event::Closed and stops the plugin"
+            )]
             let _ = outbox.send(text);
         }
     }
@@ -457,15 +477,13 @@ impl State {
             .collect();
         self.globals = globals;
         for (index, slot) in slots.iter_mut().enumerate() {
-            let next = slot.take();
-            let same = matches!(
-                (&self.keys[index], &next),
-                (Some(old), Some(new)) if old.slot.action == new.action && old.slot.plugin.uuid == new.plugin.uuid
-            );
-            if same {
-                let (Some(instance), Some(next)) = (self.keys[index].as_mut(), next) else {
-                    unreachable!("matched above");
-                };
+            let mut next = slot.take();
+            if let Some(instance) = self.keys[index].as_mut()
+                && let Some(next) = next.take_if(|new| {
+                    instance.slot.action == new.action
+                        && instance.slot.plugin.uuid == new.plugin.uuid
+                })
+            {
                 let settings_changed = instance.slot.settings != next.settings;
                 if instance.slot.info.states.len() != next.info.states.len() {
                     instance.state = 0;
@@ -507,6 +525,10 @@ impl State {
         self.plugins.retain(|uuid, running| {
             let keep = wanted.contains_key(uuid);
             if !keep && let Some(stop) = running.stop.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the send fails only when the program has already exited"
+                )]
                 let _ = stop.send(());
             }
             keep
@@ -553,6 +575,10 @@ impl State {
         tokio::task::spawn_blocking(move || {
             let info = protocol::info(&plugin.uuid, &plugin.version);
             let result = launcher(&plugin, port, &info).map_err(|error| format!("{error:#}"));
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only once the host has stopped; dropping the result drops its stop sender, which stops the program"
+            )]
             let _ = events.send(Event::Launched { uuid, run, result });
         });
     }
@@ -565,6 +591,10 @@ impl State {
             return;
         };
         if let Some(stop) = running.stop.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only when the program has already exited"
+            )]
             let _ = stop.send(());
         }
         let steady = matches!(running.phase, Phase::Connected { since, .. } if now.duration_since(since) >= STEADY);
@@ -651,6 +681,10 @@ impl State {
                 else {
                     // Its keys went, or it was restarted, while it started.
                     if let Ok(process) = result {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the send fails only when the program has already exited"
+                        )]
                         let _ = process.stop.send(());
                     }
                     return;
@@ -660,7 +694,15 @@ impl State {
                         running.stop = Some(stop);
                         let events = self.events.clone();
                         tokio::spawn(async move {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "an error means the watcher ended without a send; either way the program is gone"
+                            )]
                             let _ = exited.await;
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "the send fails only once the host has stopped, and then nothing waits for the plugin"
+                            )]
                             let _ = events.send(Event::Exited { uuid, run });
                         });
                     }
@@ -764,7 +806,7 @@ impl State {
         }
     }
 
-    fn press(&mut self, index: usize, down: bool) {
+    fn press(&mut self, index: usize, press: Press) {
         let Some(instance) = self.keys[index].as_mut() else {
             return;
         };
@@ -778,7 +820,7 @@ impl State {
         if !connected {
             return;
         }
-        let event = if down {
+        let event = if press == Press::Down {
             instance.pressed = true;
             "keyDown"
         } else if instance.pressed {
@@ -994,8 +1036,16 @@ fn launch(plugin: &Plugin, port: u16, info: &str) -> Result<Process> {
                 .await
                 .is_err()
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "nothing more can be done here; kill_on_drop tries again when the child is dropped at the end of this task"
+            )]
             let _ = child.kill().await;
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only when the host no longer watches this run"
+        )]
         let _ = exit.send(());
     });
     Ok(Process { exited, stop })
@@ -1095,8 +1145,20 @@ mod tests {
                     exit,
                     stopped,
                 };
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the test may stop listening before every fake has registered"
+                )]
                 let _ = send.send(fake);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the test sends or drops exit to end the fake; both mean exit"
+                )]
                 let _ = exited_by_test.await;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the host may no longer watch this run"
+                )]
                 let _ = exited.send(());
             });
             Ok(Process {
@@ -1266,13 +1328,13 @@ mod tests {
         assert_eq!(title(&shown), Some("Idle"));
 
         // A press and a release; a two-state key switches state on release.
-        host.press(7, true);
+        host.press(7, Press::Down);
         let down = next(&mut socket).await?;
         assert_eq!(
             (down["event"].as_str(), down["context"].as_str()),
             (Some("keyDown"), Some(&*context))
         );
-        host.press(7, false);
+        host.press(7, Press::Up);
         let up = next(&mut socket).await?;
         assert_eq!(
             (up["event"].as_str(), up["payload"]["state"].as_u64()),
@@ -1458,6 +1520,10 @@ mod tests {
             mut socket, exit, ..
         } = launched(&mut fakes).await?;
         face(&mut host, 1, |face| face.note == PluginNote::Running).await?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the host may close the connection while the oversized message is still being sent"
+        )]
         let _ = socket
             .send(Message::text("x".repeat(MAX_MESSAGE + 1)))
             .await;

@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{Config, KEYS, Key},
+    device::Press,
     state::{PluginFace, PluginNote},
 };
 
@@ -151,6 +152,10 @@ pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lo
         }
     };
     let mut read: BTreeMap<&str, Result<Arc<Plugin>, String>> = BTreeMap::new();
+    #[expect(
+        clippy::expect_used,
+        reason = "manifest is called only with keys of folders, below"
+    )]
     let mut manifest = |uuid: &str| {
         read.entry(folders.get_key_value(uuid).expect("a listed folder").0)
             .or_insert_with(|| {
@@ -451,6 +456,7 @@ fn merge(target: &mut Value, patch: Value) {
     if !target.is_object() {
         *target = Value::Object(serde_json::Map::new());
     }
+    #[expect(clippy::unreachable, reason = "target was made an object above")]
     let Value::Object(target) = target else {
         unreachable!("made an object above")
     };
@@ -565,9 +571,9 @@ impl Plugins {
         })
     }
 
-    pub fn press(&self, index: usize, down: bool) {
+    pub fn press(&self, index: usize, press: Press) {
         if let Some(host) = &self.host {
-            host.press(index, down);
+            host.press(index, press);
         }
     }
 }
@@ -637,6 +643,10 @@ impl Finder {
                     })
                     .collect(),
             };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the receiver lives in this Finder; it is gone only once the Finder is dropped, when no lookup is wanted"
+            )]
             let _ = send.send((number, found));
         });
     }
@@ -711,6 +721,10 @@ mod tests {
         fn new(name: &str) -> Result<Self> {
             let path =
                 env::temp_dir().join(format!("baredeck-plugins-{name}-{}", std::process::id()));
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a folder left by an earlier run may or may not be there"
+            )]
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path)?;
             Ok(Self(path))
@@ -732,6 +746,10 @@ mod tests {
 
     impl Drop for Folder {
         fn drop(&mut self) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of a temporary folder; Drop has no caller to tell"
+            )]
             let _ = fs::remove_dir_all(&self.0);
         }
     }

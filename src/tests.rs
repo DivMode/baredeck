@@ -7,7 +7,7 @@ use tokio::time::Instant;
 use super::*;
 use crate::{
     config::{Count, KEYS, Key, Provider},
-    controls::{Action, Board, Control, Cue, Icon},
+    controls::{Action, Board, Control, Cue, Icon, Ultrathink},
     device::{ButtonTarget, ButtonTargets, Deck},
     state::{Attention, Controller, PluginFace, PluginNote, Trouble, Weekly},
     t3::protocol::{ConfigItem, OptionValue, ShellItem},
@@ -148,12 +148,12 @@ fn cycles_wrap_in_picker_order_and_ultrathink_only_changes_the_prompt() -> Resul
     board.refresh(&shell, &config, now);
     let panel = board.panel(&shell, &config);
     assert_eq!(panel.view([None; KEYS]).faces[2].label, "High");
-    let Ok(Some(Action::Arm(id, true))) =
+    let Ok(Some(Action::Arm(id, Ultrathink::Arm))) =
         panel.press(Control::Effort, Some("urgent"), Duration::ZERO)
     else {
         panic!("Ultrathink must arm without sending a model option");
     };
-    board.select_effort(id, true);
+    board.select_effort(id, Ultrathink::Arm);
     let panel = board.panel(&shell, &config);
     assert_eq!(panel.view([None; KEYS]).faces[2].label, "Ultrathink");
     let Ok(Some(Action::Review(draft))) = panel.press(
@@ -666,7 +666,12 @@ fn each_weekly_trouble_has_its_own_face() -> Result<()> {
         Trouble::Down,
         Trouble::NoAccess,
     ]
-    .map(|trouble| renderer.jpeg(&Face::WeeklyTrouble(Provider::Codex, trouble), false));
+    .map(|trouble| {
+        renderer.jpeg(
+            &Face::WeeklyTrouble(Provider::Codex, trouble),
+            render::Phase::Normal,
+        )
+    });
     for (index, face) in faces.iter().enumerate() {
         for other in &faces[index + 1..] {
             assert_ne!(face.as_ref().unwrap(), other.as_ref().unwrap());
@@ -783,6 +788,10 @@ async fn the_deck_toml_thread_sends_each_state_of_the_file_once() -> Result<()> 
 
     static WRITABLE: AtomicBool = AtomicBool::new(true);
     let path = scratch_file("watched.toml")?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a file left by an earlier run may or may not be there"
+    )]
     let _ = fs::remove_file(&path);
     let (mut states, _) = ConfigFile::watch(
         path.clone(),
@@ -854,6 +863,10 @@ async fn a_blocked_read_is_outstanding_until_the_file_can_be_read() -> Result<()
     use crate::config::FileState;
 
     let path = scratch_file("blocked.toml")?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a file left by an earlier run may or may not be there"
+    )]
     let _ = fs::remove_file(&path);
     let made = std::process::Command::new("mkfifo").arg(&path).status()?;
     assert!(made.success());

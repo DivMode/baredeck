@@ -33,6 +33,8 @@ use windows_sys::Win32::{
     },
 };
 
+use super::Previous;
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE: &str = "baredeck";
 /// Held by 0.3's running supervisor; it is gone once that has exited.
@@ -47,13 +49,20 @@ pub fn definition(program: &Path, config: &Path) -> Result<String> {
     command_line(program, config)
 }
 
-/// Writes the `Run` value; Windows runs it at the next login. `headless` says
-/// the value there now starts 0.3's `baredeck run`, whose supervisor is
-/// stopped first.
-pub fn install(command: &str, headless: bool) -> Result<()> {
-    if headless {
+/// Writes the `Run` value; Windows runs it at the next login.
+/// `Previous::Headless` says the value there now starts 0.3's `baredeck run`,
+/// whose supervisor is stopped first.
+#[expect(
+    unsafe_code,
+    reason = "the registry is reached only through its Win32 API"
+)]
+pub fn install(command: &str, previous: Previous) -> Result<()> {
+    if previous == Previous::Headless {
         stop()?;
     }
+    // SAFETY: the key and value names are NUL-terminated UTF-16 buffers, and
+    // the data is the command's NUL-terminated UTF-16 buffer whose byte length
+    // is passed with it; all live until the call returns.
     let status = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -73,8 +82,12 @@ pub fn install(command: &str, headless: bool) -> Result<()> {
 
 /// Removes the `Run` value. A running supervisor is stopped only when it is
 /// 0.3's: the app's own supervisor is this process's parent.
-pub fn uninstall(headless: bool) -> Result<()> {
-    if headless {
+#[expect(
+    unsafe_code,
+    reason = "the registry is reached only through its Win32 API"
+)]
+pub fn uninstall(previous: Previous) -> Result<()> {
+    if previous == Previous::Headless {
         stop()?;
     }
     // SAFETY: both names are NUL-terminated UTF-16 buffers that live until
@@ -94,10 +107,16 @@ pub fn uninstall(headless: bool) -> Result<()> {
 }
 
 /// The command line in our `Run` value.
+#[expect(
+    unsafe_code,
+    reason = "the registry is reached only through its Win32 API"
+)]
 pub fn installed_definition() -> Result<Option<String>> {
     let mut size = 0u32;
     let key = wide(RUN_KEY);
     let value = wide(VALUE);
+    // SAFETY: `key` and `value` are NUL-terminated UTF-16 buffers that outlive
+    // the call; with a null data pointer it writes only the size to `size`.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -117,6 +136,8 @@ pub fn installed_definition() -> Result<Option<String>> {
             .context("read the BareDeck login item from the registry");
     }
     let mut buffer = vec![0u16; (size as usize).div_ceil(2)];
+    // SAFETY: `buffer` holds at least `size` bytes, the size passed in, and
+    // the call writes no more than that; the names outlive the call.
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -204,18 +225,27 @@ fn log_path() -> Result<PathBuf> {
 }
 
 /// Asks 0.3's running supervisor to stop and waits until it has.
+#[expect(
+    unsafe_code,
+    reason = "0.3's supervisor is reached only through Win32 named objects"
+)]
 fn stop() -> Result<()> {
+    // SAFETY: the name is a NUL-terminated UTF-16 buffer that outlives the call.
     let running = Handle(unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(RUNNING).as_ptr()) });
     if running.0.is_null() {
         return Ok(());
     }
     // The supervisor creates the event before the mutex, so it exists.
+    // SAFETY: the name is a NUL-terminated UTF-16 buffer that outlives the call.
     let event = Handle(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(STOP).as_ptr()) });
+    // SAFETY: `event` is an open handle with EVENT_MODIFY_STATE access.
     if event.0.is_null() || unsafe { SetEvent(event.0) } == 0 {
         return Err(io::Error::last_os_error()).context("ask BareDeck 0.3 to stop");
     }
+    // SAFETY: `running` is an open handle with SYNCHRONIZE access.
     match unsafe { WaitForSingleObject(running.0, STOP_TIMEOUT_MS) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => {
+            // SAFETY: the wait above gave this thread ownership of the mutex.
             unsafe { ReleaseMutex(running.0) };
             Ok(())
         }
@@ -268,8 +298,16 @@ fn run_once(program: &Path, config: &Path, log: &Path) -> Result<bool> {
 
 fn append_to_log(log: &Path, line: &str) {
     use std::io::Write;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the open below fails too then, and this log is where failures would go"
+    )]
     let _ = fs::create_dir_all(log.parent().unwrap_or(log));
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a line this log cannot take has nowhere else to go"
+        )]
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -277,10 +315,16 @@ fn append_to_log(log: &Path, line: &str) {
 /// A console program started at login or from Explorer gets a console window
 /// of its own. Leave it, so no window stays open; a terminal's console has
 /// other processes.
+#[expect(
+    unsafe_code,
+    reason = "the console is reached only through its Win32 API"
+)]
 pub fn leave_own_console() {
     let mut processes = [0u32; 2];
+    // SAFETY: `processes` has room for the 2 process ids the call is told of.
     let count = unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) };
     if count == 1 {
+        // SAFETY: a plain call with no pointers.
         unsafe { FreeConsole() };
     }
 }
@@ -293,8 +337,13 @@ pub fn wide(text: &str) -> Vec<u16> {
 pub struct Handle(pub HANDLE);
 
 impl Drop for Handle {
+    #[expect(
+        unsafe_code,
+        reason = "a kernel handle is closed only through its Win32 API"
+    )]
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: the handle is open and owned by this value, which drops once.
             unsafe { CloseHandle(self.0) };
         }
     }
@@ -303,7 +352,7 @@ impl Drop for Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{Plan, plan};
+    use crate::service::{Plan, StartAtLogin, plan};
 
     #[test]
     fn the_login_item_runs_only_the_deck_it_was_installed_with() -> Result<()> {
@@ -344,9 +393,18 @@ mod tests {
         let command = command_line(Path::new(r"C:\Users\me\.cargo\bin\baredeck.exe"), deck)?;
         assert!(runs_headless(old));
         assert!(!runs_headless(&command));
-        assert_eq!(plan(Some(old), &command, deck, true), Plan::Write);
-        assert_eq!(plan(Some(old), &command, deck, false), Plan::Remove);
-        assert_eq!(plan(Some(&command), &command, deck, true), Plan::Keep);
+        assert_eq!(
+            plan(Some(old), &command, deck, StartAtLogin::On),
+            Plan::Write
+        );
+        assert_eq!(
+            plan(Some(old), &command, deck, StartAtLogin::Off),
+            Plan::Remove
+        );
+        assert_eq!(
+            plan(Some(&command), &command, deck, StartAtLogin::On),
+            Plan::Keep
+        );
         Ok(())
     }
 }

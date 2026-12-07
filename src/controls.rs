@@ -196,11 +196,14 @@ impl Board {
         candidates.wake
     }
 
-    pub fn select_effort(&mut self, thread_id: String, arm: bool) {
-        if arm {
-            self.armed.insert(thread_id);
-        } else {
-            self.armed.remove(&thread_id);
+    pub fn select_effort(&mut self, thread_id: String, ultrathink: Ultrathink) {
+        match ultrathink {
+            Ultrathink::Arm => {
+                self.armed.insert(thread_id);
+            }
+            Ultrathink::Disarm => {
+                self.armed.remove(&thread_id);
+            }
         }
     }
 
@@ -232,8 +235,24 @@ pub enum Action {
         payload: Value,
         disarm: Option<String>,
     },
-    Arm(String, bool),
+    Arm(String, Ultrathink),
     Review(SendDraft),
+}
+
+/// Whether the Effort key arms Ultrathink for a thread's next send or
+/// disarms it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ultrathink {
+    Arm,
+    Disarm,
+}
+
+/// Where a new thread is launched: in the selected thread's project, whose
+/// model it may fall back to, or in a scratch project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchIn {
+    ThreadProject,
+    Scratch,
 }
 
 pub struct Panel<'a> {
@@ -400,6 +419,10 @@ impl Panel<'_> {
             }))
         };
         match control {
+            #[expect(
+                clippy::unreachable,
+                reason = "New returns above, before a thread is required"
+            )]
             Control::New => unreachable!("handled before checking for a thread"),
             Control::Model => {
                 let catalog = self.catalog();
@@ -438,10 +461,12 @@ impl Panel<'_> {
                 let next = &effort.choices[index].id;
                 if effort.option.prompt_injected_values.contains(next) {
                     return Ok((next == ULTRATHINK && !self.armed)
-                        .then(|| Action::Arm(thread.id.clone(), true)));
+                        .then(|| Action::Arm(thread.id.clone(), Ultrathink::Arm)));
                 }
                 if effort.actual == Some(next.as_str()) {
-                    return Ok(self.armed.then(|| Action::Arm(thread.id.clone(), false)));
+                    return Ok(self
+                        .armed
+                        .then(|| Action::Arm(thread.id.clone(), Ultrathink::Disarm)));
                 }
                 let mut selection = effort.selection.clone();
                 selection
@@ -495,10 +520,10 @@ impl Panel<'_> {
         project_id: &str,
         thread_id: &str,
         command_id: &str,
-        near_thread: bool,
+        launch_in: LaunchIn,
     ) -> Result<Value, &'static str> {
         let selection = self
-            .launch_model(project_id, near_thread)
+            .launch_model(project_id, launch_in)
             .ok_or("No default model")?;
         let settings = &self.config.settings;
         let runtime = settings
@@ -515,7 +540,7 @@ impl Panel<'_> {
         }))
     }
 
-    fn launch_model(&self, project: &str, near_thread: bool) -> Option<ModelSelection> {
+    fn launch_model(&self, project: &str, launch_in: LaunchIn) -> Option<ModelSelection> {
         let settings = &self.config.settings;
         settings
             .project_settings_overrides
@@ -529,7 +554,7 @@ impl Panel<'_> {
                 .and_then(|entry| entry.default_model_selection.as_ref()))
             .or(self
                 .thread
-                .filter(|_| near_thread)
+                .filter(|_| launch_in == LaunchIn::ThreadProject)
                 .and_then(|thread| thread.model_selection.as_ref()))
             .cloned()
             .or_else(|| {
@@ -827,6 +852,11 @@ fn provider_initials(provider: &ProviderStatus) -> String {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a rounded colour channel; `as` saturates any overshoot to 0 or 255"
+)]
 pub fn mix_rgb(a: [u8; 3], b: [u8; 3], fraction: f32) -> [u8; 3] {
     std::array::from_fn(|index| {
         let from = f32::from(a[index]);
@@ -873,6 +903,12 @@ fn effort_palette(accent: Option<[u8; 3]>) -> [[u8; 3]; 3] {
     let c = light_factor * (chroma / light_factor * 1.1).min(1.0);
     let x = c * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
     let m = lightness - c / 2.0;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "hue is in 0..6 and truncating it picks its sextant; a rounded colour \
+                  channel saturates to 0..=255"
+    )]
     let top = match hue as u8 {
         0 => [c, x, 0.0],
         1 => [x, c, 0.0],

@@ -11,6 +11,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::Previous;
+
 pub const LABEL: &str = "io.github.divmode.baredeck";
 
 fn home() -> Result<PathBuf> {
@@ -33,11 +35,12 @@ pub fn definition(program: &Path, config: &Path) -> Result<String> {
     Ok(agent_plist(program, config, &log))
 }
 
-/// Writes the agent; launchd loads it at the next login. `headless` says the
-/// agent there now runs 0.3's `baredeck run`, which is stopped first.
-pub fn install(plist: &str, headless: bool) -> Result<()> {
+/// Writes the agent; launchd loads it at the next login.
+/// `Previous::Headless` says the agent there now runs 0.3's `baredeck run`,
+/// which is stopped first.
+pub fn install(plist: &str, previous: Previous) -> Result<()> {
     let path = plist_path(&home()?);
-    if headless {
+    if previous == Previous::Headless {
         stop(&domain()?)?;
     }
     fs::create_dir_all(path.parent().context("LaunchAgents path")?)
@@ -47,10 +50,10 @@ pub fn install(plist: &str, headless: bool) -> Result<()> {
 
 /// Removes the agent. A job launchd already loaded is booted out only when it
 /// is 0.3's `baredeck run`: the app's own job is this process.
-pub fn uninstall(headless: bool) -> Result<()> {
+pub fn uninstall(previous: Previous) -> Result<()> {
     let path = plist_path(&home()?);
     // Keep the plist while 0.3's job still runs, so this can be retried.
-    if headless {
+    if previous == Previous::Headless {
         stop(&domain()?)?;
     }
     match fs::remove_file(&path) {
@@ -181,6 +184,10 @@ fn stop(domain: &str) -> Result<()> {
         return Ok(());
     }
     // Its own error is not decisive; whether launchd still lists the job is.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "whether launchd still lists the job, checked below, decides the outcome"
+    )]
     let _ = launchctl(&["bootout", &target]);
     for _ in 0..50 {
         if !loaded(&target) {
@@ -214,7 +221,7 @@ fn launchctl(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{Plan, plan};
+    use crate::service::{Plan, StartAtLogin, plan};
 
     #[test]
     fn another_agent_that_starts_baredeck_blocks_install_but_ours_does_not() {
@@ -284,15 +291,24 @@ mod tests {
         );
         assert!(runs_headless(AGENT_0_3));
         assert!(!runs_headless(&plist));
-        assert_eq!(plan(Some(AGENT_0_3), &plist, deck, true), Plan::Write);
-        assert_eq!(plan(Some(AGENT_0_3), &plist, deck, false), Plan::Remove);
-        assert_eq!(plan(Some(&plist), &plist, deck, true), Plan::Keep);
+        assert_eq!(
+            plan(Some(AGENT_0_3), &plist, deck, StartAtLogin::On),
+            Plan::Write
+        );
+        assert_eq!(
+            plan(Some(AGENT_0_3), &plist, deck, StartAtLogin::Off),
+            Plan::Remove
+        );
+        assert_eq!(
+            plan(Some(&plist), &plist, deck, StartAtLogin::On),
+            Plan::Keep
+        );
         assert_eq!(
             plan(
                 Some(AGENT_0_3),
                 &plist,
                 Path::new("/Users/me/other.toml"),
-                true
+                StartAtLogin::On
             ),
             Plan::Other
         );

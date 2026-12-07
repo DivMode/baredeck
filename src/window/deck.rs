@@ -8,7 +8,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::config::{Config, KEYS, Key, loopback_origin};
+use crate::{
+    config::{Config, KEYS, Key, loopback_origin},
+    service::StartAtLogin,
+};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use toml_edit::{Decor, DocumentMut, Item, Value};
 
@@ -39,6 +42,13 @@ impl Edits {
 pub enum Switch {
     StartAtLogin,
     ShowMenuBarIcon,
+}
+
+/// The position a switch is set to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    On,
+    Off,
 }
 
 impl Switch {
@@ -136,12 +146,13 @@ impl DeckFile {
 
     /// Writes one switch at once, in place, leaving unsaved edits unsaved;
     /// refuses, like Save, when the file changed since it was loaded.
-    pub fn set(&mut self, switch: Switch, on: bool) -> Result<(), SaveError> {
+    pub fn set(&mut self, switch: Switch, turn: Turn) -> Result<(), SaveError> {
         if !self.unchanged_on_disk()? {
             return Err(SaveError::ChangedOnDisk);
         }
         let mut document = self.document.clone();
         let field = switch.field();
+        let on = turn == Turn::On;
         match document.get_mut(field) {
             Some(item) => replace_value(item, on.into())?,
             None => document[field] = toml_edit::value(on),
@@ -278,7 +289,7 @@ pub const TOKEN_FILE: &str = "token";
 /// Writes a new deck.toml with the example layout, its comments, and the
 /// token file beside it, which the deck's T3 Code connection issues. A new
 /// directory for it is private to its owner, as the token will be there.
-pub fn write_default_config(path: &Path, start_at_login: bool) -> Result<()> {
+pub fn write_default_config(path: &Path, start_at_login: StartAtLogin) -> Result<()> {
     ensure!(!path.exists(), "{} already exists", path.display());
     let directory = path.parent().context("the config path has no directory")?;
     let mut builder = DirBuilder::new();
@@ -295,7 +306,7 @@ pub fn write_default_config(path: &Path, start_at_login: bool) -> Result<()> {
     let decor = token_file.decor().clone();
     *token_file = TOKEN_FILE.into();
     *token_file.decor_mut() = decor;
-    if start_at_login {
+    if start_at_login == StartAtLogin::On {
         document["start_at_login"] = toml_edit::value(true);
     }
     write_atomically(path, &document.to_string())
@@ -331,6 +342,10 @@ pub fn write_atomically(path: &Path, text: &str) -> Result<()> {
         })
         .and_then(|()| fs::rename(&temporary, path));
     if let Err(error) = result {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup: the write's own error is the one returned"
+        )]
         let _ = fs::remove_file(&temporary);
         return Err(error).with_context(|| format!("write {}", path.display()));
     }
@@ -389,7 +404,7 @@ mod tests {
             .position(|key| matches!(key, Key::Plugin { .. }))
             .context("the plugin key loads")?;
         let Key::Plugin { action, settings } = &deck.saved.keys[index] else {
-            unreachable!("found above");
+            bail!("the key found above is not a plugin key");
         };
         assert_eq!(action, "com.example.net.clients");
         assert_eq!(
@@ -468,10 +483,10 @@ mod tests {
         edits.brightness = 20;
 
         // In the example: replaced where it is, comment and all.
-        deck.set(Switch::ShowMenuBarIcon, false)
+        deck.set(Switch::ShowMenuBarIcon, Turn::Off)
             .map_err(|error| anyhow!("{error:?}"))?;
         // Not in the example: one line added.
-        deck.set(Switch::StartAtLogin, true)
+        deck.set(Switch::StartAtLogin, Turn::On)
             .map_err(|error| anyhow!("{error:?}"))?;
         let text = fs::read_to_string(&path)?;
         let added: Vec<&str> = text
@@ -498,7 +513,7 @@ mod tests {
         let by_hand = text.replace("brightness = 60", "brightness = 80");
         fs::write(&path, &by_hand)?;
         assert!(matches!(
-            deck.set(Switch::StartAtLogin, false),
+            deck.set(Switch::StartAtLogin, Turn::Off),
             Err(SaveError::ChangedOnDisk)
         ));
         assert_eq!(fs::read_to_string(&path)?, by_hand);
@@ -627,7 +642,7 @@ mod tests {
         // On a new machine, ~/.config/baredeck does not exist yet.
         let directory = scratch("default")?.join("baredeck");
         let path = directory.join("deck.toml");
-        write_default_config(&path, true)?;
+        write_default_config(&path, StartAtLogin::On)?;
         let text = fs::read_to_string(&path)?;
         assert!(text.contains("# Five keys per row, left to right."));
         let config = Config::load(&path)?;

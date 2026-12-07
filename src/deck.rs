@@ -116,6 +116,10 @@ impl Running {
     /// thread to finish.
     pub fn stop(self, limit: Duration) {
         if self.commands.send(Command::Quit).is_ok() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "only the wait matters: the thread finishing or the limit ends it"
+            )]
             let _ = self.finished.recv_timeout(limit);
         }
     }
@@ -357,9 +361,13 @@ fn connect_again(
 
 fn press(event: ButtonEvent, t3: &t3::Connection, plugins: &plugin::Plugins) {
     match event {
-        ButtonEvent::Plugin { index, down } => plugins.press(index, down),
+        ButtonEvent::Plugin { index, press } => plugins.press(index, press),
         ButtonEvent::Open(target) => {
             open_thread(&target.environment_id, &target.thread_id);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the thread opens either way; selecting it for the controls is extra"
+            )]
             let _ = t3.commands.send(t3::Input::Select(target));
         }
         ButtonEvent::Refresh => {

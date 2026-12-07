@@ -10,7 +10,7 @@ use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
 
 use crate::{
     config::{Count, Provider},
-    state::{Alert, Attention, Face, PluginNote, Shown, Trouble},
+    state::{Alert, Attention, Face, PluginFace, PluginNote, Shown, Trouble},
 };
 
 const SIZE: u32 = 72;
@@ -28,6 +28,31 @@ pub struct Renderer {
     font: Font,
 }
 
+/// Which of a blinking key's two images to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Normal,
+    Alternate,
+}
+
+impl Phase {
+    /// Whether `face` is drawn flashing in this phase.
+    fn flash(self, face: &Face) -> Flash {
+        if self == Self::Alternate && face.blinks() {
+            Flash::Flashing
+        } else {
+            Flash::Steady
+        }
+    }
+}
+
+/// Whether a key's panel is drawn in its brighter, flashing form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flash {
+    Steady,
+    Flashing,
+}
+
 impl Renderer {
     pub fn new() -> Result<Self> {
         let font = Font::from_bytes(
@@ -38,16 +63,16 @@ impl Renderer {
         Ok(Self { font })
     }
 
-    pub fn jpeg(&self, face: &Face, alternate: bool) -> Result<Vec<u8>> {
-        let rgba = ImageBuffer::from_raw(SIZE, SIZE, self.draw(face, alternate, 1).take())
+    pub fn jpeg(&self, face: &Face, phase: Phase) -> Result<Vec<u8>> {
+        let rgba = ImageBuffer::from_raw(SIZE, SIZE, self.draw(face, phase, 1)?.take())
             .ok_or_else(|| anyhow!("invalid tile dimensions"))?;
         Ok(convert_image(Kind::Mk2, DynamicImage::ImageRgba8(rgba))?)
     }
 
-    pub fn png(&self, face: &Face, alternate: bool, path: &Path) -> Result<()> {
+    pub fn png(&self, face: &Face, phase: Phase, path: &Path) -> Result<()> {
         image::save_buffer(
             path,
-            self.draw(face, alternate, 1).data(),
+            self.draw(face, phase, 1)?.data(),
             SIZE,
             SIZE,
             image::ColorType::Rgba8,
@@ -56,8 +81,8 @@ impl Renderer {
     }
 
     /// Draw the key directly at `72 * scale` pixels per side and encode it as PNG.
-    pub fn png_bytes(&self, face: &Face, alternate: bool, scale: u32) -> Result<Vec<u8>> {
-        let tile = self.draw(face, alternate, scale);
+    pub fn png_bytes(&self, face: &Face, phase: Phase, scale: u32) -> Result<Vec<u8>> {
+        let tile = self.draw(face, phase, scale)?;
         let side = tile.width();
         let rgba = tile.take_demultiplied();
         let mut png = Vec::new();
@@ -72,22 +97,22 @@ impl Renderer {
         Ok(png)
     }
 
-    fn draw(&self, face: &Face, alternate: bool, scale: u32) -> Pixmap {
+    fn draw(&self, face: &Face, phase: Phase, scale: u32) -> Result<Pixmap> {
         let side = SIZE * scale;
-        let mut tile = Pixmap::new(side, side).expect("valid tile dimensions");
+        let mut tile = Pixmap::new(side, side).ok_or_else(|| anyhow!("invalid tile dimensions"))?;
         match face {
             Face::Empty => tile.fill(color(BLACK)),
             Face::Offline => {
-                self.panel(&mut tile, RED, false);
+                self.panel(&mut tile, RED, Flash::Steady);
                 self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
                 self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
             }
             Face::Control(control) => self.control(&mut tile, control),
             Face::ControlResult(label) => self.control_result(&mut tile, label),
             Face::ControlReview(review) => self.control_review(&mut tile, review),
-            Face::Plugin(plugin) if plugin.shown.is_some() => {
-                self.plugin(&mut tile, plugin.shown.as_ref().expect("matched above"));
-            }
+            Face::Plugin(PluginFace {
+                shown: Some(shown), ..
+            }) => self.plugin(&mut tile, shown),
             Face::Plugin(plugin) => {
                 let (note, accent) = match plugin.note {
                     PluginNote::Finding | PluginNote::Running => ("PLUGIN", MUTED),
@@ -96,12 +121,12 @@ impl Renderer {
                     PluginNote::CannotRun => ("CAN’T RUN", RED),
                     PluginNote::NotRunning => ("NOT RUNNING", MUTED),
                 };
-                self.panel(&mut tile, accent, false);
+                self.panel(&mut tile, accent, Flash::Steady);
                 self.title(&mut tile, &plugin.name, 28);
                 self.text(&mut tile, note, 9.0, (36, 62), 64.0, accent);
             }
             Face::Working { working, waiting } if *waiting > 0 => {
-                self.panel(&mut tile, BLUE, false);
+                self.panel(&mut tile, BLUE, Flash::Steady);
                 self.text(&mut tile, &working.to_string(), 32.0, (36, 34), 61.0, TEXT);
                 self.text(&mut tile, "WORKING", 10.0, (36, 48), 64.0, BLUE);
                 self.text(
@@ -114,7 +139,7 @@ impl Renderer {
                 );
             }
             Face::Working { working, .. } => {
-                self.panel(&mut tile, BLUE, false);
+                self.panel(&mut tile, BLUE, Flash::Steady);
                 self.text(&mut tile, &working.to_string(), 42.0, (36, 44), 61.0, TEXT);
                 self.text(&mut tile, "WORKING", 11.0, (36, 61), 64.0, BLUE);
             }
@@ -125,7 +150,7 @@ impl Renderer {
                     Count::Plan => ("PLAN", VIOLET),
                     Count::Failed => ("FAILED", RED),
                 };
-                let flash = alternate && face.blinks();
+                let flash = phase.flash(face);
                 self.panel(&mut tile, accent, flash);
                 self.text(
                     &mut tile,
@@ -133,12 +158,16 @@ impl Renderer {
                     42.0,
                     (36, 44),
                     61.0,
-                    if flash { AMBER } else { TEXT },
+                    if flash == Flash::Flashing {
+                        AMBER
+                    } else {
+                        TEXT
+                    },
                 );
                 self.text(&mut tile, label, 11.0, (36, 61), 64.0, accent);
             }
             Face::Unseen(count, title) => {
-                self.panel(&mut tile, MINT, false);
+                self.panel(&mut tile, MINT, Flash::Steady);
                 self.text(&mut tile, "UNSEEN", 9.0, (36, 14), 64.0, MINT);
                 let baseline = if title.is_some() { 39 } else { 54 };
                 self.text(
@@ -161,7 +190,7 @@ impl Renderer {
                     Some(Attention::Done) => ("DONE", MINT),
                     None => ("URGENT", MUTED),
                 };
-                self.panel(&mut tile, accent, alternate && face.blinks());
+                self.panel(&mut tile, accent, phase.flash(face));
                 self.text(&mut tile, label, 10.0, (36, 20), 64.0, accent);
                 if let Some((title, _, _)) = target {
                     self.title(&mut tile, title, 42);
@@ -176,18 +205,18 @@ impl Renderer {
                 failed,
             } => {
                 tile.fill(color([10, 14, 22]));
-                for (index, (label, count, accent)) in [
+                for ((label, count, accent), index) in [
                     ("WORK", working, BLUE),
                     ("NEED", needs, AMBER),
                     ("NEW", done, MINT),
                     ("FAIL", failed, RED),
                 ]
                 .into_iter()
-                .enumerate()
+                .zip(0_i32..)
                 {
-                    let x = 2 + (index % 2) as i32 * 36;
-                    let y = 2 + (index / 2) as i32 * 36;
-                    let flash = alternate && index == 1 && *needs > 0;
+                    let x = 2 + index % 2 * 36;
+                    let y = 2 + index / 2 * 36;
+                    let flash = phase == Phase::Alternate && index == 1 && *needs > 0;
                     rectangle(
                         &mut tile,
                         x as f32,
@@ -214,7 +243,7 @@ impl Renderer {
                     Trouble::Down => ("DOWN", RED),
                     Trouble::NoAccess => ("NO ACCESS", AMBER),
                 };
-                self.panel(&mut tile, accent, false);
+                self.panel(&mut tile, accent, Flash::Steady);
                 self.text(
                     &mut tile,
                     provider_label(*provider),
@@ -238,7 +267,7 @@ impl Renderer {
                     Some(_) => MINT,
                     None => MUTED,
                 };
-                self.panel(&mut tile, accent, false);
+                self.panel(&mut tile, accent, Flash::Steady);
                 self.text(&mut tile, label, 10.0, (36, 15), 64.0, accent);
                 if let Some(weekly) = weekly {
                     self.text(
@@ -264,7 +293,7 @@ impl Renderer {
                 }
             }
         }
-        tile
+        Ok(tile)
     }
 
     /// What a running plugin shows: its image filling the key, its title
@@ -272,12 +301,12 @@ impl Renderer {
     fn plugin(&self, tile: &mut Pixmap, shown: &Shown) {
         match shown.alert {
             Some(Alert::Ok) => {
-                self.panel(tile, MINT, true);
+                self.panel(tile, MINT, Flash::Flashing);
                 self.text(tile, "OK", 30.0, (36, 47), 60.0, MINT);
                 return;
             }
             Some(Alert::Warning) => {
-                self.panel(tile, AMBER, true);
+                self.panel(tile, AMBER, Flash::Flashing);
                 self.text(tile, "!", 44.0, (36, 52), 60.0, AMBER);
                 return;
             }
@@ -300,14 +329,18 @@ impl Renderer {
         };
         // Up to three lines: at the bottom over an image, centred without.
         let lines: Vec<&str> = title.lines().take(3).collect();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "there are at most three lines"
+        )]
         let height = 14 * lines.len() as i32;
         let first = if image {
             66 - height + 14
         } else {
             36 - height / 2 + 11
         };
-        for (row, line) in lines.iter().enumerate() {
-            let baseline = first + 14 * row as i32;
+        for (line, row) in lines.iter().zip(0_i32..) {
+            let baseline = first + 14 * row;
             if image {
                 // A dark edge keeps the title readable on any image.
                 for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
@@ -344,13 +377,17 @@ impl Renderer {
         for (pixel, source) in tile.pixels_mut().iter_mut().zip(rgba.pixels()) {
             let [red, green, blue, alpha] = source.0;
             // Over the key's black background.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a byte scaled by alpha over 255 rounds to at most 255"
+            )]
             let over = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
             *pixel = ColorU8::from_rgba(over(red), over(green), over(blue), 255).premultiply();
         }
         true
     }
 
-    fn panel(&self, tile: &mut Pixmap, accent: Rgb, flash: bool) {
+    fn panel(&self, tile: &mut Pixmap, accent: Rgb, flash: Flash) {
         tile.fill(color([8, 12, 19]));
         rectangle(
             tile,
@@ -358,9 +395,10 @@ impl Renderer {
             2.0,
             68.0,
             68.0,
-            tint(accent, if flash { 0.29 } else { 0.10 }),
+            tint(accent, if flash == Flash::Flashing { 0.29 } else { 0.10 }),
         );
-        rectangle(tile, 2.0, 2.0, 68.0, if flash { 3.0 } else { 2.0 }, accent);
+        let height = if flash == Flash::Flashing { 3.0 } else { 2.0 };
+        rectangle(tile, 2.0, 2.0, 68.0, height, accent);
     }
 
     fn width(&self, text: &str, size: f32) -> f32 {
@@ -385,10 +423,21 @@ impl Renderer {
         let scale = tile_scale(tile);
         let size = size * scale;
         let (x, baseline) = position;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a baseline inside a key tile of at most a few hundred pixels fits in i32"
+        )]
         let baseline = (baseline as f32 * scale) as i32;
         let mut pen = x as f32 * scale - self.width(text, size) / 2.0;
         let width = tile.width() as i32;
         let height = tile.height() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "glyph sizes and pixel coordinates in a key tile fit in i32; only \
+                      coordinates checked to be inside the tile become indices; a blend of \
+                      two bytes rounds to at most 255"
+        )]
         for ch in text.chars() {
             let (glyph, mask) = self.font.rasterize(ch, size);
             let left = pen.round() as i32 + glyph.xmin;
@@ -464,6 +513,11 @@ fn color([r, g, b]: Rgb) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "every strength is between 0 and 1, so a rounded channel stays in 0..=255"
+)]
 fn tint(rgb: Rgb, strength: f32) -> Rgb {
     rgb.map(|component| (f32::from(component) * strength).round() as u8)
 }
@@ -477,6 +531,10 @@ fn tile_transform(tile: &Pixmap) -> Transform {
     Transform::from_scale(scale, scale)
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "every caller passes finite positive sizes that are constants in the rendering code"
+)]
 fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
     let mut paint = Paint::default();
     paint.set_color(color(rgb));

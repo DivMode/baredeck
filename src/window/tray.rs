@@ -48,9 +48,9 @@ impl Tray {
             .with_tooltip("BareDeck");
         // A template image: macOS colours it to suit the menu bar.
         #[cfg(target_os = "macos")]
-        let builder = builder.with_icon_templated(icon(true)?);
+        let builder = builder.with_icon_templated(icon()?);
         #[cfg(not(target_os = "macos"))]
-        let builder = builder.with_icon(icon(false)?);
+        let builder = builder.with_icon(icon()?);
         let tray_icon = builder.build().context("show the BareDeck icon")?;
         #[cfg(target_os = "macos")]
         let _press = press::take_press(
@@ -88,6 +88,10 @@ pub fn forward_events(requests: UnboundedSender<Request>) {
             ..
         } = event
         {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the app reads requests until it quits; a Show after that has no window"
+            )]
             let _ = clicks.send(Request::Show);
         }
     }));
@@ -99,6 +103,10 @@ pub fn forward_events(requests: UnboundedSender<Request>) {
         } else {
             return;
         };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the app reads requests until it quits; a request after that has no app"
+        )]
         let _ = requests.send(request);
     })));
 }
@@ -106,7 +114,10 @@ pub fn forward_events(requests: UnboundedSender<Request>) {
 /// A Stream Deck: a rounded body with 5×3 keys, drawn in an 18-unit square.
 /// As a template the keys are holes; in colour three are lit, as in the app
 /// icon.
-fn icon(template: bool) -> Result<Icon> {
+fn icon() -> Result<Icon> {
+    // macOS colours a template to suit the menu bar; the Linux and Windows
+    // tray show the colour icon.
+    let template = cfg!(target_os = "macos");
     // macOS draws it at 18 points, sharp on Retina; Windows and Linux scale a
     // 32-pixel icon to their tray.
     let (size, scale): (u8, f64) = if template { (36, 2.0) } else { (32, 1.0) };

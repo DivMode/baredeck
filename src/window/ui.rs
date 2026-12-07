@@ -15,8 +15,8 @@ use std::{
 use crate::{
     config::{Config, ConfigFile, FileState, KEYS, Key, Reading, loopback_origin},
     deck::{self, Command},
-    render::Renderer,
-    service::{self, LoginItem},
+    render::{Phase, Renderer},
+    service::{self, LoginItem, StartAtLogin},
     state::Face,
     t3,
 };
@@ -29,7 +29,7 @@ use gpui::{
 };
 
 use super::{
-    deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, same_key, writable},
+    deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, Turn, same_key, writable},
     input::{self, TextInput},
     keys,
     status::{self, Facts, File, Status},
@@ -124,7 +124,7 @@ pub struct Effects {
 }
 
 /// `service::apply`: the program, the deck file and `start_at_login`.
-type ApplyLogin = dyn Fn(&Path, &Path, bool) -> Result<LoginItem> + Send + Sync;
+type ApplyLogin = dyn Fn(&Path, &Path, StartAtLogin) -> Result<LoginItem> + Send + Sync;
 
 impl Effects {
     pub fn real() -> Self {
@@ -207,6 +207,7 @@ impl AppView {
     pub fn new(path: PathBuf, program: PathBuf, effects: Effects, cx: &mut Context<Self>) -> Self {
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
+        #[expect(clippy::expect_used, reason = "the key font is embedded in the binary")]
         let renderer = Renderer::new().expect("load the embedded key font");
         let origin_field = cx.new(|cx| TextInput::new(USUAL_ORIGIN, cx));
         cx.subscribe(&origin_field, |app, field, _: &input::Changed, cx| {
@@ -435,6 +436,10 @@ impl AppView {
                 }
             }
             // Ended without Quit; the log says why.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "this fails only once the view is gone, leaving nothing to update"
+            )]
             let _ = this.update(cx, |app, cx| {
                 app.deck = None;
                 app.state = deck::State::default();
@@ -536,7 +541,11 @@ impl AppView {
         }
         self.login.busy = true;
         self.login.again = false;
-        let wanted = settings.start_at_login;
+        let wanted = if settings.start_at_login {
+            StartAtLogin::On
+        } else {
+            StartAtLogin::Off
+        };
         let program = self.program.clone();
         let path = self.path.clone();
         let apply = Arc::clone(&self.effects.apply_login);
@@ -544,6 +553,10 @@ impl AppView {
             let result = cx
                 .background_spawn(async move { apply(&program, &path, wanted) })
                 .await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "this fails only once the view is gone, leaving nothing to update"
+            )]
             let _ = this.update(cx, |app, cx| {
                 app.login.busy = false;
                 match result {
@@ -593,7 +606,7 @@ impl AppView {
             changed = true;
             let image = self
                 .renderer
-                .png_bytes(&face, false, SCALE)
+                .png_bytes(&face, Phase::Normal, SCALE)
                 .and_then(|png| {
                     Image::from_bytes(ImageFormat::Png, png).to_image_data(cx.svg_renderer())
                 });
@@ -642,11 +655,12 @@ impl AppView {
         if !deck.writable || (other && matches!(switch, Switch::StartAtLogin)) {
             return;
         }
-        let on = !match switch {
+        let is_on = match switch {
             Switch::StartAtLogin => deck.file.config.start_at_login,
             Switch::ShowMenuBarIcon => deck.file.config.show_menu_bar_icon,
         };
-        match deck.file.set(switch, on) {
+        let turn = if is_on { Turn::Off } else { Turn::On };
+        match deck.file.set(switch, turn) {
             Ok(()) => {
                 self.settings = Some(Settings::of(&deck.file.config));
                 // As after Save: the file is what this window wrote.
@@ -683,6 +697,11 @@ impl AppView {
             return;
         }
         let fraction = ((x - bounds.origin.x) / bounds.size.width).clamp(0., 1.);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the fraction is clamped to 0..=1, so this rounds into 0..=100"
+        )]
         let brightness = (fraction * 100.).round() as u8;
         if self
             .deck()
@@ -763,7 +782,13 @@ impl AppView {
     /// Automatic or Custom, for T3 Code's address: an edit like any other,
     /// which Save writes and the deck then connects with. Custom starts
     /// from what the field held, or else the address found.
-    fn choose_address(&mut self, custom: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose_address(
+        &mut self,
+        choice: AddressChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom = choice == AddressChoice::Custom;
         let typed = self.origin_field.read(cx).text().to_owned();
         let found = self
             .state
@@ -817,6 +842,10 @@ impl AppView {
     /// how that goes.
     fn reconnect(&mut self) {
         if let Some(running) = &self.deck {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a deck that stopped already says so in the status line"
+            )]
             let _ = running.commands.send(Command::Reconnect);
         }
     }
@@ -832,8 +861,14 @@ impl AppView {
         let path = self.path.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { deck_file::write_default_config(&path, true) })
+                .background_spawn(async move {
+                    deck_file::write_default_config(&path, StartAtLogin::On)
+                })
                 .await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "this fails only once the view is gone, leaving nothing to update"
+            )]
             let _ = this.update(cx, |app, cx| {
                 app.writing = false;
                 if let Err(error) = result
@@ -876,12 +911,43 @@ fn label(content: impl Into<SharedString>) -> gpui::Div {
         .child(content.into().to_uppercase())
 }
 
+/// T3 Code's address: found automatically, or the one typed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddressChoice {
+    Automatic,
+    Custom,
+}
+
+/// Whether a pill is the current choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    Chosen,
+    Other,
+}
+
+/// Whether a control can be used, as it can't while deck.toml can't be
+/// written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Availability {
+    Enabled,
+    Disabled,
+}
+
+/// Whether a button is the main action, drawn filled, or a plain one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emphasis {
+    Primary,
+    Secondary,
+}
+
 fn pill(
     id: (&'static str, usize),
     name: &str,
-    chosen: bool,
-    enabled: bool,
+    pick: Pick,
+    availability: Availability,
 ) -> gpui::Stateful<gpui::Div> {
+    let chosen = pick == Pick::Chosen;
+    let enabled = availability == Availability::Enabled;
     let base = div()
         .id(id)
         .px(px(10.))
@@ -909,7 +975,8 @@ fn pill(
 }
 
 /// A button, found by its `id` in tests.
-fn button(id: &'static str, name: &str, primary: bool) -> gpui::Stateful<gpui::Div> {
+fn button(id: &'static str, name: &str, emphasis: Emphasis) -> gpui::Stateful<gpui::Div> {
+    let primary = emphasis == Emphasis::Primary;
     div()
         .id(id)
         .debug_selector(|| id.into())
@@ -934,7 +1001,14 @@ fn button(id: &'static str, name: &str, primary: bool) -> gpui::Stateful<gpui::D
         .child(name.to_owned())
 }
 
-fn switch(id: &'static str, name: &str, on: bool, enabled: bool) -> gpui::Stateful<gpui::Div> {
+fn switch(
+    id: &'static str,
+    name: &str,
+    turn: Turn,
+    availability: Availability,
+) -> gpui::Stateful<gpui::Div> {
+    let on = turn == Turn::On;
+    let enabled = availability == Availability::Enabled;
     let track: Hsla = if on {
         rgb(ACCENT).into()
     } else {
@@ -1131,6 +1205,11 @@ impl AppView {
             }
             None => text(13., MUTED).child(format!("{}", self.path.display())),
         };
+        let save = if unsaved {
+            Emphasis::Primary
+        } else {
+            Emphasis::Secondary
+        };
         div()
             .w(px(5. * KEY + 4. * GAP + 52.))
             .flex()
@@ -1138,15 +1217,17 @@ impl AppView {
             .gap(px(12.))
             .when(deck.writable, |this| {
                 this.child(
-                    button("save", "Save", unsaved).on_click(
+                    button("save", "Save", save).on_click(
                         cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx)),
                     ),
                 )
             })
             .when(deck.conflict, |this| {
-                this.child(button("reload", "Reload from file", false).on_click(
-                    cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
-                ))
+                this.child(
+                    button("reload", "Reload from file", Emphasis::Secondary).on_click(
+                        cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
+                    ),
+                )
             })
             .child(div().flex_1().min_w(px(0.)).child(message))
     }
@@ -1256,6 +1337,11 @@ impl AppView {
     /// control edits deck.toml (ADR 0005).
     fn render_settings(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = deck.writable;
+        let availability = if enabled {
+            Availability::Enabled
+        } else {
+            Availability::Disabled
+        };
 
         // T3 Code.
         let Status {
@@ -1268,15 +1354,23 @@ impl AppView {
             device,
             ..
         } = self.status();
-        let custom = deck.edits.origin.is_some();
+        let current = if deck.edits.origin.is_some() {
+            AddressChoice::Custom
+        } else {
+            AddressChoice::Automatic
+        };
         let mut choices = div().flex().gap(px(6.));
-        for (position, (name, choice)) in [("Automatic", false), ("Custom", true)]
-            .into_iter()
-            .enumerate()
+        for (position, (name, choice)) in [
+            ("Automatic", AddressChoice::Automatic),
+            ("Custom", AddressChoice::Custom),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let chosen = custom == choice;
-            let mut pill =
-                pill(("address", position), name, chosen, enabled).debug_selector(|| name.into());
+            let chosen = current == choice;
+            let pick = if chosen { Pick::Chosen } else { Pick::Other };
+            let mut pill = pill(("address", position), name, pick, availability)
+                .debug_selector(|| name.into());
             if enabled && !chosen {
                 pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                     app.choose_address(choice, window, cx)
@@ -1342,7 +1436,7 @@ impl AppView {
                         .items_center()
                         .gap(px(12.))
                         .child(
-                            button("reconnect", "Reconnect", false)
+                            button("reconnect", "Reconnect", Emphasis::Secondary)
                                 .when(!can_reconnect, |this| this.opacity(0.5))
                                 .when(can_reconnect, |this| {
                                     this.on_click(
@@ -1373,6 +1467,21 @@ impl AppView {
             }
             _ => None,
         };
+        let login_availability = if login_enabled {
+            Availability::Enabled
+        } else {
+            Availability::Disabled
+        };
+        let start_at_login = if deck.file.config.start_at_login {
+            Turn::On
+        } else {
+            Turn::Off
+        };
+        let show_icon = if deck.file.config.show_menu_bar_icon {
+            Turn::On
+        } else {
+            Turn::Off
+        };
         let startup = section(
             "Startup",
             div()
@@ -1383,8 +1492,8 @@ impl AppView {
                     switch(
                         "login",
                         "Start when I log in",
-                        deck.file.config.start_at_login,
-                        login_enabled,
+                        start_at_login,
+                        login_availability,
                     )
                     .when(login_enabled, |this| {
                         this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
@@ -1393,13 +1502,7 @@ impl AppView {
                     }),
                 )
                 .child(
-                    switch(
-                        "icon",
-                        SHOW_ICON,
-                        deck.file.config.show_menu_bar_icon,
-                        enabled,
-                    )
-                    .when(enabled, |this| {
+                    switch("icon", SHOW_ICON, show_icon, availability).when(enabled, |this| {
                         this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                             app.flip(Switch::ShowMenuBarIcon, cx)
                         }))
@@ -1539,11 +1642,17 @@ impl AppView {
         let key = deck.edits.keys[index].clone();
         let about = keys::about(&key);
         let enabled = deck.writable;
+        let availability = if enabled {
+            Availability::Enabled
+        } else {
+            Availability::Disabled
+        };
         let kind = keys::kind_of(&key);
         let mut kinds = div().flex().flex_wrap().gap(px(6.));
         for (position, choice) in keys::KINDS.iter().enumerate() {
             let chosen = position == kind;
-            let mut pill = pill(("kind", position), choice.name, chosen, enabled);
+            let pick = if chosen { Pick::Chosen } else { Pick::Other };
+            let mut pill = pill(("kind", position), choice.name, pick, availability);
             if enabled && !chosen {
                 let key = choice.key.clone();
                 pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
@@ -1553,13 +1662,14 @@ impl AppView {
             kinds = kinds.child(pill);
         }
         if kind == keys::KINDS.len() {
-            kinds = kinds.child(pill(("kind", kind), "Plugin", true, enabled));
+            kinds = kinds.child(pill(("kind", kind), "Plugin", Pick::Chosen, availability));
         }
         let parameter = keys::parameter(&key).map(|(name, choices)| {
             let mut row = div().flex().flex_wrap().gap(px(6.));
             for (position, (choice, value)) in choices.into_iter().enumerate() {
                 let chosen = same_key(&value, &key);
-                let mut pill = pill(("parameter", position), choice, chosen, enabled);
+                let pick = if chosen { Pick::Chosen } else { Pick::Other };
+                let mut pill = pill(("parameter", position), choice, pick, availability);
                 if enabled && !chosen {
                     pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                         app.edit(window, cx, |edits| edits.keys[index] = value.clone())
@@ -1685,9 +1795,9 @@ mod tests {
             fs::remove_dir_all(&directory).expect("clear the scratch directory");
         }
         let path = directory.join("deck.toml");
-        deck_file::write_default_config(&path, false).expect("write the scratch deck");
+        deck_file::write_default_config(&path, StartAtLogin::Off).expect("write the scratch deck");
         let mut file = DeckFile::load(&path).expect("load the scratch deck");
-        file.set(Switch::ShowMenuBarIcon, false)
+        file.set(Switch::ShowMenuBarIcon, Turn::Off)
             .expect("turn the icon off");
         if let Some(origin) = origin {
             let mut edits = file.saved.clone();
@@ -1725,10 +1835,14 @@ mod tests {
             }),
             // The login item is only ever asked to match this deck's
             // start_at_login, for this program.
-            apply_login: Arc::new(move |program: &Path, path: &Path, wanted: bool| {
+            apply_login: Arc::new(move |program: &Path, path: &Path, wanted: StartAtLogin| {
                 assert_eq!(
                     (program, path, wanted),
-                    (Path::new("baredeck"), deck_path.as_path(), false)
+                    (
+                        Path::new("baredeck"),
+                        deck_path.as_path(),
+                        StartAtLogin::Off
+                    )
                 );
                 *asked.lock().expect("count the login item") += 1;
                 Ok(LoginItem::Off)

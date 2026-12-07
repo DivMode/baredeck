@@ -217,7 +217,12 @@ fn percent_decode(text: &str) -> Vec<u8> {
         };
         match (bytes[index], hex(index + 1), hex(index + 2)) {
             (b'%', Some(high), Some(low)) => {
-                decoded.push((high * 16 + low) as u8);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "two hex digits make at most 255"
+                )]
+                let byte = (high * 16 + low) as u8;
+                decoded.push(byte);
                 index += 3;
             }
             (byte, ..) => {

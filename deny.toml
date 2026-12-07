@@ -1,0 +1,51 @@
+# cargo-deny: what may enter the dependency tree. CI runs `cargo deny check`.
+
+[graph]
+# The platforms BareDeck ships for; dependencies of other targets are ignored.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+[advisories]
+version = 2
+# Known vulnerabilities fail anywhere in the tree. Unmaintained crates fail
+# only when BareDeck depends on them directly: the ones deeper down (paste,
+# async-std, ttf-parser and others under GPUI) are for those crates to
+# replace, not this one.
+unmaintained = "workspace"
+
+[licenses]
+version = 2
+# Permissive licences, plus MPL-2.0: elgato-streamdeck itself, and dwrote,
+# option-ext and cbindgen (build-time) under GPUI. MPL-2.0 is copyleft per
+# file, which an unmodified dependency from crates.io satisfies.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+# GPUI's tree carries many duplicate versions this crate cannot unify.
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+# crates.io only: no git dependencies, no other registries.
+unknown-registry = "deny"
+unknown-git = "deny"
