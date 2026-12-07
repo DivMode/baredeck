@@ -907,6 +907,10 @@ pub struct Shown {
     pub title: Option<String>,
     pub alert: Option<Alert>,
     pub attention: bool,
+    /// The image the blink alternates with, when the plugin gave one with
+    /// `setAttention`; only while `attention`. Part of the face, so both of
+    /// a blinking key's frames are drawn once and kept.
+    pub flash: Option<crate::plugin::Image>,
 }
 
 /// `showOk` and `showAlert`.
