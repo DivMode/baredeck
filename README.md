@@ -382,7 +382,7 @@ or `setState`; `showOk` and `showAlert` flash a mark. Each key's face changes
 at most 10 times a second and the deck's 30 times a second, the newest face
 winning. A press sends `keyDown` and `keyUp`, and a key with two states
 switches between them as OpenDeck does. `setSettings` and `setGlobalSettings`
-last until BareDeck quits, and settings from `deck.toml` win over them.
+last while the plugin runs, and settings from `deck.toml` win over them.
 `openUrl` opens http and https links.
 
 Not yet supported: SVG images, image file paths in `setImage`, settings that

@@ -65,6 +65,11 @@ const ALERT: Duration = Duration::from_millis(1500);
 const KEY_INTERVAL: Duration = Duration::from_millis(100);
 const DECK_FACES: usize = 30;
 const SECOND: Duration = Duration::from_secs(1);
+/// How long the host waits after the system refuses a connection.
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+/// A plugin's log keeps earlier runs, so the reason it crashed survives its
+/// restart, until it passes this size and starts over.
+const LOG_LIMIT: u64 = 1024 * 1024;
 
 /// A plugin key whose plugin can run.
 #[derive(Clone)]
@@ -151,11 +156,14 @@ async fn run(
                 Some(Order::Press { index, down }) => host.press(index, down),
                 None => break,
             },
-            accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
                     tokio::spawn(connection(stream, host.events.clone()));
                 }
-            }
+                // Out of file descriptors, say: accepting again at once
+                // would fail at once, spinning on the deck's thread.
+                Err(_) => time::sleep(ACCEPT_AGAIN).await,
+            },
             Some(event) = received.recv() => host.handle(event, Instant::now()),
             () = sleep(wake) => host.tick(Instant::now()),
         }
@@ -1003,8 +1011,14 @@ fn log_file(uuid: &str) -> Result<File> {
         .create(&directory)
         .with_context(|| format!("create {}", directory.display()))?;
     let path = directory.join(format!("{uuid}.log"));
+    let full = fs::metadata(&path).is_ok_and(|metadata| metadata.len() > LOG_LIMIT);
     let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.create(true);
+    if full {
+        options.write(true).truncate(true);
+    } else {
+        options.append(true);
+    }
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options
@@ -1030,8 +1044,6 @@ fn executable(program: &std::path::Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use base64::Engine;
     use serde_json::json;
     use tokio::net::TcpStream;
@@ -1060,14 +1072,13 @@ mod tests {
     /// hand their socket to the test.
     fn fakes() -> (Launcher, mpsc::UnboundedReceiver<Fake>) {
         let (send, received) = mpsc::unbounded_channel();
-        let send = Mutex::new(send);
         let launcher: Launcher = Arc::new(move |plugin: &Plugin, port: u16, info: &str| {
             let (exit, exited_by_test) = oneshot::channel::<()>();
             let (stop, stopped) = oneshot::channel::<()>();
             let (exited, exited_here) = oneshot::channel();
             let info: Value = serde_json::from_str(info)?;
             let uuid = plugin.uuid.clone();
-            let send = send.lock().expect("launcher lock").clone();
+            let send = send.clone();
             tokio::spawn(async move {
                 let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}"))
                     .await
