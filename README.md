@@ -217,7 +217,10 @@ The Settings button at the top of the window opens the rest of `deck.toml`;
   Reconnect connects to T3 Code again now, with the token file as it is,
   instead of waiting for the next retry (up to 30 seconds). If T3 Code
   rejects the token, BareDeck issues a new one, unless it issued that token
-  itself since it started.
+  itself since it started. A deck with no T3 Code keys, only plugin or empty
+  ones, doesn't connect to T3 Code or issue a token at all: this section then
+  says so and Reconnect is off, while the address can still be set. Adding a
+  T3 Code key connects; removing the last one disconnects.
 - **Startup.** "Start when I log in" and the icon's switch.
 - **Stream Deck.** Whether one is connected, and the brightness.
 

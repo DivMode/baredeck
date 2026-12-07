@@ -703,6 +703,8 @@ impl AppView {
     /// Follows the deck's state until its thread ends.
     fn follow(&mut self, running: &deck::Running, cx: &mut Context<Self>) {
         let mut state = running.state.clone();
+        // From the start, whether the deck connects to T3 Code at all.
+        self.state.t3 = state.borrow().t3;
         self._following = Some(cx.spawn(async move |this, cx| {
             while state.changed().await.is_ok() {
                 let now = state.borrow_and_update().clone();
@@ -767,6 +769,7 @@ impl AppView {
             deck_running: self.deck.is_some(),
             deck_error: self.deck_error.as_deref(),
             device: self.state.device,
+            t3: self.state.t3,
             connected: self.state.view.is_some(),
             link: &self.state.link,
             token_problem: self.token_problem.as_deref(),
@@ -1708,7 +1711,11 @@ impl AppView {
             }
             Some(origin) => text(14., TEXT).child(origin.clone()).into_any_element(),
         };
-        let can_reconnect = self.deck.is_some();
+        // A deck without T3 Code keys has no connection: the section says
+        // so, with no dot and nothing to reconnect, and the address stays
+        // editable for the T3 Code keys about to be added.
+        let uses_t3 = self.deck.is_none() || self.state.t3;
+        let can_reconnect = self.deck.is_some() && self.state.t3;
         let t3_section = section(
             "T3 Code",
             div()
@@ -1720,13 +1727,15 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(8.))
-                                .rounded(px(4.))
-                                .bg(rgb(if connected { 0x7ee4ca } else { AMBER })),
-                        )
+                        .when(uses_t3, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(if connected { 0x7ee4ca } else { AMBER })),
+                            )
+                        })
                         .child(text(14., TEXT).child(t3)),
                 )
                 .child(
@@ -1752,7 +1761,9 @@ impl AppView {
                                     )
                                 }),
                         )
-                        .child(text(13., MUTED).child("Connects to T3 Code again now.")),
+                        .when(can_reconnect, |this| {
+                            this.child(text(13., MUTED).child("Connects to T3 Code again now."))
+                        }),
                 ),
         );
 
@@ -2340,7 +2351,7 @@ mod tests {
         let deck_path = path.to_owned();
         let effects = Effects {
             start_deck: Box::new(move |config| {
-                let (running, received, state) = deck::Running::for_test();
+                let (running, received, state) = deck::Running::for_test(&config);
                 let mut fake = started.borrow_mut();
                 fake.origins.push(config.origin);
                 fake.plugins = config.plugins;

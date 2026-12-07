@@ -45,6 +45,9 @@ the address it serves on, for example
    the key editor. It has three parts:
    - **T3 Code:** the connection in plain words; the address, Automatic or
      Custom; and Reconnect.
+     Amended: with no T3 Code key on the deck, BareDeck doesn't connect, so
+     the section says so, shows no connection dot and turns Reconnect off;
+     the address stays editable for keys still to come.
    - **Startup:** "Start when I log in" and the icon's switch, moved from the
      deck screen with their behaviour unchanged.
    - **Stream Deck:** whether a Stream Deck MK.2 is connected, and the

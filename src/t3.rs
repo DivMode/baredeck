@@ -1,7 +1,7 @@
 mod control_rpc;
 pub mod protocol;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod token;
 
 use std::{
@@ -253,6 +253,25 @@ pub enum UsageLimits {
     Hidden,
 }
 
+/// Whether any of the deck's keys shows or acts on T3 Code. The deck connects
+/// to T3 Code only then: a deck of plugin and empty keys opens no socket,
+/// starts no thread and never runs `t3` (#59; ADR 0005 decision 3).
+pub fn wanted(config: &Config) -> bool {
+    config.keys.iter().any(|key| match key {
+        Key::Count { .. }
+        | Key::Unseen
+        | Key::MostUrgent
+        | Key::Overview
+        | Key::WeeklyLimit { .. }
+        | Key::New
+        | Key::Model
+        | Key::Effort
+        | Key::Send { .. }
+        | Key::Plan => true,
+        Key::Empty | Key::Plugin { .. } => false,
+    })
+}
+
 /// What the deck's keys need from T3 Code: usage limits, and the controls.
 pub fn subscriptions(config: &Config) -> (bool, bool) {
     let show_limits = config
@@ -451,8 +470,28 @@ fn reconnect(
                 }
             }
         }
-        thread::sleep(delay);
+        if !back_off(queue, delay) {
+            return;
+        }
         delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+/// Waits `delay` before the next attempt to connect. Returns false at once
+/// when the deck drops the connection, which disconnects the command queue,
+/// so a stopped connection's thread ends now rather than after up to 30 s.
+/// A press while offline is dropped, as every connect drops one.
+fn back_off(queue: &CommandQueue, delay: Duration) -> bool {
+    let until = Instant::now() + delay;
+    loop {
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            return true;
+        };
+        match queue.receiver.recv_timeout(left) {
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return true,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
     }
 }
 
