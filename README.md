@@ -70,7 +70,10 @@ steps 2 and 3 for you.
      notarized, so allow its first launch once in System Settings, Privacy &
      Security, "Open Anyway"; `brew upgrade` keeps that approval, quits the
      running BareDeck and opens the new one. Installed with the formula before
-     0.6.1? Switch once: `brew uninstall --formula baredeck`, then the cask.
+     0.6.1? Switch once: quit BareDeck, delete any copy you made in
+     `~/Applications`, run `brew uninstall --formula baredeck`, install the
+     cask and open BareDeck from Applications. To remove it with its login
+     item, use `brew uninstall --zap --cask baredeck`.
    - Linux, with Homebrew: `brew trust --tap divmode/tap`, then
      `brew install divmode/tap/baredeck`.
    - macOS, by hand: the macOS archives on the
