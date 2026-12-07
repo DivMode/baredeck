@@ -9,7 +9,7 @@ use crate::{
     config::{Count, KEYS, Key, Provider},
     controls::{Action, Board, Control, Cue, Icon},
     device::{ButtonTarget, ButtonTargets, Deck},
-    state::{Attention, Controller, Trouble, Weekly},
+    state::{Attention, Controller, PluginFace, PluginNote, Trouble, Weekly},
     t3::protocol::{ConfigItem, OptionValue, ShellItem},
 };
 
@@ -263,7 +263,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let urgent = view.most_urgent.as_ref().unwrap();
     assert_eq!(urgent.id, "failed");
     assert_eq!(urgent.state, Attention::Failed);
-    assert!(!Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(!Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
     assert_eq!(view.needs, 0);
 
     let mut card = raw["snapshot"]["threads"][9].clone();
@@ -274,7 +274,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
 
     // A fork owns its delegated question. Give its source a newer update
     // so the source would win if both inherited the same urgency.
@@ -292,7 +292,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
 
     fork["settledOverride"] = "settled".into();
     let changed = serde_json::json!({
@@ -302,7 +302,7 @@ fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()>
     let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
     Ok(())
 }
 
@@ -355,7 +355,7 @@ fn only_a_running_thread_counts_as_working_not_one_t3_code_shows_waiting() -> Re
         state: Count::Working,
     };
     assert_eq!(
-        Face::for_key(0, key, Some(&view)),
+        Face::for_key(0, &key, Some(&view)),
         Face::Working {
             working: 1,
             waiting: 3
@@ -378,7 +378,7 @@ fn only_a_new_question_wakes_a_snoozed_thread_early() -> Result<()> {
     let (view, wake) = View::derive(&shell.threads, None, now);
     assert_eq!(view.needs, 0);
     assert!(view.most_urgent.is_none());
-    assert!(!Face::for_key(5, Key::Overview, Some(&view)).blinks());
+    assert!(!Face::for_key(5, &Key::Overview, Some(&view)).blinks());
     assert!(wake == Some(deadline));
     assert_eq!(View::derive(&shell.threads, None, deadline).0.needs, 1);
 
@@ -390,7 +390,7 @@ fn only_a_new_question_wakes_a_snoozed_thread_early() -> Result<()> {
     let (view, wake) = View::derive(&shell.threads, None, now);
     assert_eq!(view.needs, 1);
     assert_eq!(view.most_urgent.as_ref().unwrap().id, "answer");
-    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
     assert!(wake.is_none());
     Ok(())
 }
@@ -420,7 +420,7 @@ fn a_subagent_approval_stays_on_its_owner_even_when_settled() -> Result<()> {
         (urgent.id.as_str(), urgent.state),
         ("parent", Attention::Approval)
     );
-    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
 
     // Settling the owner does not stop its subagent, so the approval stays
     // actionable there.
@@ -436,7 +436,7 @@ fn a_subagent_approval_stays_on_its_owner_even_when_settled() -> Result<()> {
         (urgent.id.as_str(), urgent.state),
         ("parent", Attention::Approval)
     );
-    assert!(Face::for_key(6, Key::MostUrgent, Some(&view)).blinks());
+    assert!(Face::for_key(6, &Key::MostUrgent, Some(&view)).blinks());
     Ok(())
 }
 
@@ -529,7 +529,7 @@ fn weekly_keys_say_why_a_provider_is_not_current_in_priority_order() -> Result<(
     let codex = |view: &View| {
         Face::for_key(
             12,
-            Key::WeeklyLimit {
+            &Key::WeeklyLimit {
                 provider: Provider::Codex,
             },
             Some(view),
@@ -935,7 +935,7 @@ fn only_changed_keys_write_to_the_device() -> Result<()> {
     let (mut view, _) = View::derive(&shell.threads, server.as_ref(), Stamp::now());
     let deck = RecordingDeck::default();
     let targets = ButtonTargets::default();
-    let mut controller = Controller::new(deck.clone(), keys, targets.clone())?;
+    let mut controller = Controller::new(deck.clone(), keys.clone(), targets.clone())?;
     let now = Instant::now();
 
     controller.update(Some(&view), now)?;
@@ -1036,7 +1036,7 @@ fn control_feedback_repaints_only_the_key_that_was_refused() -> Result<()> {
 
 #[test]
 fn waiting_arms_the_blink_and_clearing_waiting_disarms_it() -> Result<()> {
-    let mut keys = [Key::Empty; KEYS];
+    let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
     keys[0] = Key::Count {
         state: config::Count::Needs,
     };
@@ -1144,5 +1144,41 @@ fn no_command_opens_the_window_and_config_belongs_to_it() {
             "baredeck", "--config", "a.toml", "run", "--config", "b.toml"
         ])
         .is_err()
+    );
+}
+
+#[test]
+fn a_plugin_key_shows_its_plugin_whether_or_not_t3_code_is_connected() {
+    let key = Key::Plugin {
+        action: "com.example.net.clients".to_owned(),
+        settings: Default::default(),
+    };
+    // T3 Code offline (no view) does not turn a plugin key OFFLINE.
+    let finding = Face::for_key(0, &key, None);
+    assert!(
+        matches!(&finding, Face::Plugin(face) if face.note == PluginNote::Finding && face.name == "clients"),
+        "{finding:?}"
+    );
+    let found = PluginFace {
+        action: "com.example.net.clients".to_owned(),
+        name: "Clients".to_owned(),
+        note: PluginNote::NotRunning,
+    };
+    assert_eq!(
+        Face::for_key(0, &key, None).with_plugin(Some(&found)),
+        Face::Plugin(found.clone())
+    );
+    // A face left from the action that used to be in this slot is not this key's.
+    let other = PluginFace {
+        action: "com.example.other.go".to_owned(),
+        ..found.clone()
+    };
+    assert_eq!(
+        Face::for_key(0, &key, None).with_plugin(Some(&other)),
+        finding
+    );
+    assert_eq!(
+        Face::for_key(0, &Key::Overview, None).with_plugin(Some(&found)),
+        Face::Offline
     );
 }

@@ -12,6 +12,7 @@ mod controls;
 mod deck;
 mod device;
 mod instance;
+mod plugin;
 mod render;
 mod service;
 mod state;
@@ -170,11 +171,22 @@ fn preview(config: &Config, snapshot: &Path, out: &Path) -> Result<()> {
         board.refresh(&shell, server, recorded_at);
         view.controls = Some(board.panel(&shell, server).view([None; config::KEYS]));
     }
+    let actions = plugin::actions(&config.keys);
+    let lookups = if actions.is_empty() {
+        Default::default()
+    } else {
+        plugin::find(&plugin::directory()?, &actions)
+    };
     let renderer = Renderer::new()?;
     fs::create_dir_all(out).context("create preview directory")?;
     for (index, key) in config.keys.iter().enumerate() {
         let number = index + 1;
-        let face = Face::for_key(index, *key, Some(&view));
+        let face = match key {
+            config::Key::Plugin { action, .. } => {
+                Face::Plugin(plugin::face(action, lookups.get(action)))
+            }
+            key => Face::for_key(index, key, Some(&view)),
+        };
         renderer.png(&face, false, &out.join(format!("key-{number:02}.png")))?;
         let alternate = out.join(format!("key-{number:02}-blink.png"));
         if face.blinks() {

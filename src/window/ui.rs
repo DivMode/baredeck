@@ -400,13 +400,16 @@ impl AppView {
         // as :80 on the way to :8080, would otherwise get the token.
         let origin = screen.file.config.origin.clone();
         let config = Config {
-            keys: screen.edits.keys,
+            keys: screen.edits.keys.clone(),
             brightness: screen.edits.brightness,
             origin,
             ..screen.file.config.clone()
         };
         if let Some(running) = &self.deck
-            && running.commands.send(Command::Use(config.clone())).is_ok()
+            && running
+                .commands
+                .send(Command::Use(Box::new(config.clone())))
+                .is_ok()
         {
             return;
         }
@@ -561,7 +564,7 @@ impl AppView {
 
     fn keys(&self) -> Option<[Key; KEYS]> {
         match &self.screen {
-            Screen::Deck(deck) => Some(deck.edits.keys),
+            Screen::Deck(deck) => Some(deck.edits.keys.clone()),
             _ => None,
         }
     }
@@ -579,7 +582,8 @@ impl AppView {
         };
         let mut changed = false;
         for (index, key) in keys.into_iter().enumerate() {
-            let face = Face::for_key(index, key, self.state.view.as_ref());
+            let face = Face::for_key(index, &key, self.state.view.as_ref())
+                .with_plugin(self.state.plugins[index].as_ref());
             if self.images[index]
                 .as_ref()
                 .is_some_and(|(shown, _)| *shown == face)
@@ -1532,30 +1536,33 @@ impl AppView {
                     "These are the keys as the Stream Deck shows them right now. Click a key to see what it does and change it.",
                 ));
         };
-        let key = deck.edits.keys[index];
-        let about = keys::about(key);
+        let key = deck.edits.keys[index].clone();
+        let about = keys::about(&key);
         let enabled = deck.writable;
-        let kind = keys::kind_of(key);
+        let kind = keys::kind_of(&key);
         let mut kinds = div().flex().flex_wrap().gap(px(6.));
         for (position, choice) in keys::KINDS.iter().enumerate() {
             let chosen = position == kind;
             let mut pill = pill(("kind", position), choice.name, chosen, enabled);
             if enabled && !chosen {
-                let key = choice.key;
+                let key = choice.key.clone();
                 pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                    app.edit(window, cx, |edits| edits.keys[index] = key)
+                    app.edit(window, cx, |edits| edits.keys[index] = key.clone())
                 }));
             }
             kinds = kinds.child(pill);
         }
-        let parameter = keys::parameter(key).map(|(name, choices)| {
+        if kind == keys::KINDS.len() {
+            kinds = kinds.child(pill(("kind", kind), "Plugin", true, enabled));
+        }
+        let parameter = keys::parameter(&key).map(|(name, choices)| {
             let mut row = div().flex().flex_wrap().gap(px(6.));
             for (position, (choice, value)) in choices.into_iter().enumerate() {
                 let chosen = same_key(&value, &key);
                 let mut pill = pill(("parameter", position), choice, chosen, enabled);
                 if enabled && !chosen {
                     pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                        app.edit(window, cx, |edits| edits.keys[index] = value)
+                        app.edit(window, cx, |edits| edits.keys[index] = value.clone())
                     }));
                 }
                 row = row.child(pill);

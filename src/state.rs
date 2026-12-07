@@ -254,7 +254,7 @@ impl View {
         (view, wake)
     }
 
-    pub fn target(&self, key: Key) -> Option<&Target> {
+    pub fn target(&self, key: &Key) -> Option<&Target> {
         match key {
             Key::Unseen => self.newest_unread.as_ref(),
             Key::MostUrgent => self.most_urgent.as_ref(),
@@ -866,12 +866,42 @@ pub enum Face {
     Control(ControlFace),
     ControlResult(&'static str),
     ControlReview(ReviewFace),
+    Plugin(PluginFace),
+}
+
+/// What a plugin key shows (ADR 0006).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginFace {
+    /// The action the key names, so a face is never shown on another
+    /// action's key.
+    pub action: String,
+    /// The action's name from its plugin's manifest, or the last part of its
+    /// UUID while there is none.
+    pub name: String,
+    pub note: PluginNote,
+}
+
+/// Why a plugin key shows only its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PluginNote {
+    /// Its plugin is being looked for.
+    Finding,
+    /// No installed plugin has the action.
+    NotInstalled,
+    /// Its plugin can't run on this system, or its manifest can't be used.
+    CannotRun,
+    /// Its plugin is installed but not running.
+    NotRunning,
 }
 
 impl Face {
-    pub fn for_key(index: usize, key: Key, view: Option<&View>) -> Self {
-        if matches!(key, Key::Empty) {
-            return Self::Empty;
+    pub fn for_key(index: usize, key: &Key, view: Option<&View>) -> Self {
+        match key {
+            Key::Empty => return Self::Empty,
+            // A plugin key never depends on T3 Code. Until its plugin is
+            // found, it says it is looking (`with_plugin`).
+            Key::Plugin { action, .. } => return Self::Plugin(crate::plugin::face(action, None)),
+            _ => {}
         }
         let Some(view) = view else {
             return Self::Offline;
@@ -893,7 +923,7 @@ impl Face {
                 Self::ControlResult,
             );
         }
-        match key {
+        match *key {
             Key::Empty => Self::Empty,
             Key::Count {
                 state: Count::Working,
@@ -940,6 +970,18 @@ impl Face {
             Key::New | Key::Model | Key::Effort | Key::Send { .. } | Key::Plan => {
                 unreachable!("handled by control faces")
             }
+            Key::Plugin { .. } => unreachable!("handled above"),
+        }
+    }
+
+    /// This face, or what `plugin` shows when this is a face for that
+    /// plugin face's action.
+    pub fn with_plugin(self, plugin: Option<&PluginFace>) -> Self {
+        match (self, plugin) {
+            (Self::Plugin(own), Some(plugin)) if own.action == plugin.action => {
+                Self::Plugin(plugin.clone())
+            }
+            (face, _) => face,
         }
     }
 
@@ -960,6 +1002,8 @@ pub struct Controller<D> {
     keys: [Key; KEYS],
     button_targets: ButtonTargets,
     renderer: Renderer,
+    /// What each plugin key's plugin shows.
+    plugins: [Option<PluginFace>; KEYS],
     faces: [Face; KEYS],
     frames: HashMap<Face, (Jpeg, Option<Jpeg>)>,
     shown: [Option<Jpeg>; KEYS],
@@ -974,6 +1018,7 @@ impl<D: Deck> Controller<D> {
             keys,
             button_targets,
             renderer: Renderer::new()?,
+            plugins: Default::default(),
             faces: std::array::from_fn(|_| Face::Empty),
             frames: HashMap::new(),
             shown: Default::default(),
@@ -983,7 +1028,9 @@ impl<D: Deck> Controller<D> {
     }
 
     pub fn update(&mut self, view: Option<&View>, now: Instant) -> Result<()> {
-        let faces = std::array::from_fn(|index| Face::for_key(index, self.keys[index], view));
+        let faces = std::array::from_fn(|index| {
+            Face::for_key(index, &self.keys[index], view).with_plugin(self.plugins[index].as_ref())
+        });
         self.frames.retain(|face, _| faces.contains(face));
         for face in &faces {
             if !self.frames.contains_key(face) {
@@ -1011,6 +1058,11 @@ impl<D: Deck> Controller<D> {
         self.update(view, now)
     }
 
+    /// Shows what plugins give their keys from the next `update` on.
+    pub fn set_plugins(&mut self, plugins: [Option<PluginFace>; KEYS]) {
+        self.plugins = plugins;
+    }
+
     pub fn set_brightness(&mut self, brightness: u8) -> Result<()> {
         self.deck.set_brightness(brightness)
     }
@@ -1019,7 +1071,7 @@ impl<D: Deck> Controller<D> {
     /// until BareDeck runs again.
     pub fn turn_off(&mut self, now: Instant) -> Result<()> {
         self.deck.set_brightness(0)?;
-        self.set_keys([Key::Empty; KEYS], None, now)
+        self.set_keys(std::array::from_fn(|_| Key::Empty), None, now)
     }
 
     pub fn blink_deadline(&self) -> Option<Instant> {
@@ -1055,7 +1107,7 @@ impl<D: Deck> Controller<D> {
             if blink_only {
                 continue;
             }
-            let key = self.keys[index];
+            let key = &self.keys[index];
             let target = if matches!(key, Key::Unseen | Key::MostUrgent) {
                 view.and_then(|view| {
                     view.target(key).map(|target| {

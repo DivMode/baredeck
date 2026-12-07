@@ -281,7 +281,7 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
         .await?;
         let Face::ControlReview(card) = Face::for_key(
             10,
-            Key::Send {
+            &Key::Send {
                 template: SendTemplate::Continue,
             },
             Some(&view),
@@ -391,17 +391,17 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
     })
     .await?;
     assert_eq!(
-        Face::for_key(11, Key::Plan, Some(&view)),
+        Face::for_key(11, &Key::Plan, Some(&view)),
         Face::ControlResult("Read-only")
     );
     assert!(matches!(
-        Face::for_key(8, Key::Model, Some(&view)),
+        Face::for_key(8, &Key::Model, Some(&view)),
         Face::Control(_)
     ));
     let preview = crate::render::Renderer::new()?;
     assert_ne!(
-        preview.jpeg(&Face::for_key(11, Key::Plan, Some(&view)), false)?,
-        preview.jpeg(&Face::for_key(8, Key::Model, Some(&view)), false)?
+        preview.jpeg(&Face::for_key(11, &Key::Plan, Some(&view)), false)?,
+        preview.jpeg(&Face::for_key(8, &Key::Model, Some(&view)), false)?
     );
 
     commands.send(Input::Select(ThreadLink {

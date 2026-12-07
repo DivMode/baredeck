@@ -40,20 +40,33 @@ fn shown() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Key {
-    Count { state: Count },
+    Count {
+        state: Count,
+    },
     Unseen,
     MostUrgent,
     Overview,
-    WeeklyLimit { provider: Provider },
+    WeeklyLimit {
+        provider: Provider,
+    },
     New,
     Model,
     Effort,
-    Send { template: SendTemplate },
+    Send {
+        template: SendTemplate,
+    },
     Plan,
     Empty,
+    /// An action of an installed plugin (ADR 0006), with the settings it is
+    /// given.
+    Plugin {
+        action: String,
+        #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+        settings: serde_json::Map<String, serde_json::Value>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

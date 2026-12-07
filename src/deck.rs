@@ -19,9 +19,10 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, ConfigFile},
+    config::{Config, ConfigFile, KEYS, Key},
     device::{self, ButtonEvent, ButtonEvents, ButtonTargets, Deck},
-    state::{Controller, View},
+    plugin,
+    state::{Controller, PluginFace, View},
     t3,
 };
 
@@ -34,7 +35,7 @@ const DEVICE_RETRY: Duration = Duration::from_secs(3);
 pub enum Command {
     /// Show this config from now on: the window's edits as they are made, or
     /// deck.toml after it changed.
-    Use(Config),
+    Use(Box<Config>),
     /// Connect to T3 Code again now, with the token file as it is, rather
     /// than when the next retry is due.
     Reconnect,
@@ -51,6 +52,8 @@ pub struct State {
     pub link: t3::Link,
     /// Whether a Stream Deck MK.2 is open.
     pub device: bool,
+    /// What each plugin key's plugin shows; `None` for other keys.
+    pub plugins: [Option<PluginFace>; KEYS],
 }
 
 /// The app's deck, on its own thread.
@@ -133,6 +136,9 @@ pub async fn run(
     // One for the whole run: reconnects share what was issued.
     let tokens = Arc::new(Mutex::new(t3::Tokens::new(t3::token::t3_command())));
     let mut t3 = t3::watch(config.clone(), Arc::clone(&tokens))?;
+    // Reads the plugins folder only for a deck with plugin keys.
+    let mut plugins = plugin::Finder::new(plugin::directory());
+    plugins.want(&config.keys);
     let mut reload = time::interval(RELOAD_INTERVAL);
     reload.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut retry = time::interval(DEVICE_RETRY);
@@ -167,6 +173,10 @@ pub async fn run(
                 Some(Err(error)) => Err(error),
                 None => Err(anyhow!("MK.2 button reader stopped")),
             },
+            () = plugins.found() => {
+                let shown = t3.views.borrow().clone();
+                show_plugins(&plugins, &config.keys, &mut device, &state, shown.as_ref())
+            }
             target = t3.opens.recv() => {
                 let target = target.context("T3 Code socket reader stopped")?;
                 open_thread(&target.environment_id, &target.thread_id);
@@ -174,7 +184,7 @@ pub async fn run(
             }
             _ = reload.tick(), if file.is_some() => match file.as_mut().and_then(ConfigFile::poll) {
                 Some(Ok(next)) => {
-                    let used = reconfigure(next, &mut config, &mut t3, &tokens, &mut device, &state)?;
+                    let used = reconfigure(next, &mut config, &mut t3, &tokens, &mut plugins, &mut device, &state)?;
                     eprintln!("Loaded the changed deck.toml.");
                     used
                 }
@@ -186,7 +196,7 @@ pub async fn run(
                 None => Ok(()),
             },
             command = commands.recv() => match command {
-                Some(Command::Use(next)) => reconfigure(next, &mut config, &mut t3, &tokens, &mut device, &state)?,
+                Some(Command::Use(next)) => reconfigure(*next, &mut config, &mut t3, &tokens, &mut plugins, &mut device, &state)?,
                 Some(Command::Reconnect) => {
                     connect_again(&config, &mut t3, &tokens, &state)?;
                     match device.as_mut() {
@@ -208,7 +218,7 @@ pub async fn run(
                 None => Ok(()),
             },
             _ = retry.tick(), if device.is_none() => {
-                match open(&config, &targets, t3.views.borrow().as_ref()) {
+                match open(&config, &targets, t3.views.borrow().as_ref(), plugins.faces(&config.keys)) {
                     Ok(opened) => {
                         device = Some(opened);
                         if !device_trouble.is_empty() {
@@ -244,9 +254,11 @@ fn open(
     config: &Config,
     targets: &ButtonTargets,
     view: Option<&View>,
+    plugins: [Option<PluginFace>; KEYS],
 ) -> Result<(Controller<impl Deck + use<>>, ButtonEvents)> {
     let (deck, buttons) = device::connect(config.brightness, targets.clone())?;
-    let mut controller = Controller::new(deck, config.keys, targets.clone())?;
+    let mut controller = Controller::new(deck, config.keys.clone(), targets.clone())?;
+    controller.set_plugins(plugins);
     controller.update(view, Instant::now())?;
     Ok((controller, buttons))
 }
@@ -258,6 +270,7 @@ fn reconfigure<D: Deck>(
     config: &mut Config,
     t3: &mut t3::Connection,
     tokens: &Arc<Mutex<t3::Tokens>>,
+    plugins: &mut plugin::Finder,
     device: &mut Option<(Controller<D>, ButtonEvents)>,
     state: &watch::Sender<State>,
 ) -> Result<Result<()>> {
@@ -268,8 +281,12 @@ fn reconfigure<D: Deck>(
     if reconnect {
         connect_again(&next, t3, tokens, state)?;
     }
+    plugins.want(&next.keys);
+    let faces = plugins.faces(&next.keys);
+    publish_plugins(state, &faces);
     let used = match device.as_mut() {
         Some((controller, _)) => {
+            controller.set_plugins(faces);
             let brightness = if next.brightness == config.brightness {
                 Ok(())
             } else {
@@ -278,7 +295,7 @@ fn reconfigure<D: Deck>(
             brightness.and_then(|()| {
                 if reconnect || next.keys != config.keys {
                     let shown = t3.views.borrow_and_update().clone();
-                    controller.set_keys(next.keys, shown.as_ref(), Instant::now())
+                    controller.set_keys(next.keys.clone(), shown.as_ref(), Instant::now())
                 } else {
                     Ok(())
                 }
@@ -288,6 +305,37 @@ fn reconfigure<D: Deck>(
     };
     *config = next;
     Ok(used)
+}
+
+/// Shows what the plugins give `keys`.
+fn show_plugins<D: Deck>(
+    plugins: &plugin::Finder,
+    keys: &[Key; KEYS],
+    device: &mut Option<(Controller<D>, ButtonEvents)>,
+    state: &watch::Sender<State>,
+    view: Option<&View>,
+) -> Result<()> {
+    let faces = plugins.faces(keys);
+    publish_plugins(state, &faces);
+    match device.as_mut() {
+        Some((controller, _)) => {
+            controller.set_plugins(faces);
+            controller.update(view, Instant::now())
+        }
+        None => Ok(()),
+    }
+}
+
+/// Tells the window what plugin keys show, only when that changed, so a deck
+/// without plugin keys never wakes it for this.
+fn publish_plugins(state: &watch::Sender<State>, faces: &[Option<PluginFace>; KEYS]) {
+    state.send_if_modified(|state| {
+        let changed = state.plugins != *faces;
+        if changed {
+            state.plugins = faces.clone();
+        }
+        changed
+    });
 }
 
 /// Replaces the T3 Code connection with a new one for `config`, which shows
