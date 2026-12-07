@@ -598,6 +598,37 @@ impl State {
                 self.send(&uuid, protocol::global_settings(&self.globals(&uuid)));
             }
         }
+        let uuids: Vec<String> = self.plugins.keys().cloned().collect();
+        for uuid in uuids {
+            self.tell_overridden(&uuid);
+        }
+    }
+
+    /// Says, once, each field plugin `uuid` saved that deck.toml sets.
+    fn tell_overridden(&mut self, uuid: &str) {
+        let mut told = Vec::new();
+        for (index, instance) in self.keys.iter().enumerate() {
+            if let Some(instance) = instance
+                && instance.slot.plugin.uuid == uuid
+                && let Some(field) = overridden(&instance.written, &instance.slot.settings)
+            {
+                told.push(format!(
+                    "The plugin {uuid} saved `{field}` for key {index}, but deck.toml sets it for \
+                     that key, so deck.toml's value is the one used."
+                ));
+            }
+        }
+        if let (Some(running), Some(chosen)) = (self.plugins.get(uuid), self.globals.get(uuid))
+            && let Some(field) = overridden(&running.saved.global, chosen)
+        {
+            told.push(format!(
+                "The plugin {uuid} saved the global setting `{field}`, but deck.toml sets it in \
+                 [plugins.\"{uuid}\"], so deck.toml's value is the one used."
+            ));
+        }
+        for message in told {
+            self.log_once(message);
+        }
     }
 
     fn launch(&mut self, uuid: &str, now: Instant) {
@@ -741,6 +772,7 @@ impl State {
                     }
                 }
                 running.saved = saved;
+                self.tell_overridden(&uuid);
             }
             Event::Launched { uuid, run, result } => {
                 let Some(running) = self
@@ -841,12 +873,11 @@ impl State {
                 }
             }
             Command::SetSettings { context, payload } => {
-                let Some((index, instance)) = own_key(&mut self.keys, uuid, &context) else {
+                let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) else {
                     return;
                 };
                 let written = object(payload);
                 instance.written = written.clone();
-                let hidden = overridden(&written, &instance.slot.settings);
                 let deck = self.deck.clone();
                 if let Some(running) = self.plugins.get_mut(uuid) {
                     running
@@ -857,12 +888,7 @@ impl State {
                         .insert(context, written);
                     self.store.save(uuid, running.saved.clone());
                 }
-                if let Some(field) = hidden {
-                    self.log_once(format!(
-                        "The plugin {uuid} saved `{field}` for key {index}, but deck.toml sets it \
-                         for that key, so deck.toml's value is the one used."
-                    ));
-                }
+                self.tell_overridden(uuid);
             }
             Command::GetSettings { context } => {
                 if let Some((index, instance)) = own_key(&mut self.keys, uuid, &context) {
@@ -876,13 +902,7 @@ impl State {
                 };
                 running.saved.global = object(payload);
                 self.store.save(uuid, running.saved.clone());
-                let chosen = self.globals.get(uuid).cloned().unwrap_or_default();
-                if let Some(field) = overridden(&running.saved.global, &chosen) {
-                    self.log_once(format!(
-                        "The plugin {uuid} saved the global setting `{field}`, but deck.toml sets \
-                         it in [plugins.\"{uuid}\"], so deck.toml's value is the one used."
-                    ));
-                }
+                self.tell_overridden(uuid);
             }
             Command::GetGlobalSettings {} => {
                 self.send(uuid, protocol::global_settings(&self.globals(uuid)));

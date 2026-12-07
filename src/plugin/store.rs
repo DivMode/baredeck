@@ -15,6 +15,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -53,7 +54,23 @@ struct Kept {
     writing: bool,
     /// Whether the last write failed, so a failure is told once in a row.
     failed: bool,
+    /// Whether the file is there but could not be read. It holds settings
+    /// BareDeck has not seen, so it is not written over until it is read.
+    unread: bool,
 }
+
+/// Why a plugin's file gave no settings.
+enum Unread {
+    /// It is not valid JSON; the next save replaces it.
+    Broken(anyhow::Error),
+    /// It could not be read; it is left alone.
+    Unreadable(anyhow::Error),
+}
+
+/// How long a failed write waits before trying again: the first wait,
+/// doubling up to the last.
+const RETRY: Duration = Duration::from_secs(1);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
 
 impl Store {
     pub fn new(directory: Result<PathBuf>) -> Self {
@@ -75,23 +92,44 @@ impl Store {
     /// Plugin `uuid`'s settings. Reads its file the first time, so it blocks:
     /// call it off the deck's loop.
     pub fn load(&self, uuid: &str) -> Saved {
-        if let Some(saved) = self.kept(uuid, |kept| kept.saved.clone()) {
+        let known = self.kept(uuid, |kept| kept.saved.clone().filter(|_| !kept.unread));
+        if let Some(saved) = known {
             return saved;
         }
         // Read without the lock, so `save` never waits on the disk.
         let read = match &self.0.directory {
             Ok(directory) => read(&file(directory, uuid)),
-            Err(reason) => Err(anyhow::anyhow!("{reason}")),
+            Err(reason) => Err(Unread::Unreadable(anyhow::anyhow!("{reason}"))),
         };
-        let read = read.unwrap_or_else(|error| {
-            eprintln!(
-                "BareDeck could not read the settings the plugin {uuid} saved, so it starts \
-                 without them: {error:#}"
-            );
-            Saved::default()
-        });
-        // A save while reading is newer than the file.
-        self.kept(uuid, |kept| kept.saved.get_or_insert(read).clone())
+        match read {
+            Ok(read) => self.kept(uuid, |kept| {
+                if std::mem::take(&mut kept.unread) {
+                    // What was saved while the file could not be read began
+                    // from nothing; the file holds the rest.
+                    kept.due = false;
+                    kept.saved = None;
+                }
+                // A save while reading is newer than the file.
+                kept.saved.get_or_insert(read).clone()
+            }),
+            Err(Unread::Broken(error)) => {
+                eprintln!(
+                    "The settings the plugin {uuid} saved are damaged, so it starts without them \
+                     and its next save replaces them: {error:#}"
+                );
+                self.kept(uuid, |kept| kept.saved.get_or_insert_default().clone())
+            }
+            Err(Unread::Unreadable(error)) => {
+                eprintln!(
+                    "BareDeck could not read the settings the plugin {uuid} saved, so it starts \
+                     without them and leaves the file alone until it can: {error:#}"
+                );
+                self.kept(uuid, |kept| {
+                    kept.unread = true;
+                    kept.saved.get_or_insert_default().clone()
+                })
+            }
+        }
     }
 
     /// Makes `saved` plugin `uuid`'s settings and has them written. Never
@@ -109,11 +147,15 @@ impl Store {
         }
     }
 
-    /// Writes plugin `uuid`'s newest settings until none are due.
+    /// Writes plugin `uuid`'s newest settings until none are due. A write
+    /// the disk refuses is tried again, waiting longer each time, so a full
+    /// disk or a file another program holds loses nothing once it frees up.
     fn write(&self, uuid: &str) {
+        let mut retry = RETRY;
         loop {
             let next = self.kept(uuid, |kept| {
-                if !kept.due {
+                if !kept.due || kept.unread {
+                    kept.due = false;
                     kept.writing = false;
                     return None;
                 }
@@ -130,10 +172,23 @@ impl Store {
             let tell = self.kept(uuid, |kept| {
                 let tell = written.is_err() && !kept.failed;
                 kept.failed = written.is_err();
+                if written.is_err() {
+                    kept.due = true;
+                }
                 tell
             });
-            if let (true, Err(error)) = (tell, written) {
-                eprintln!("BareDeck could not save the plugin {uuid}'s settings: {error:#}");
+            match written {
+                Ok(()) => retry = RETRY,
+                Err(error) => {
+                    if tell {
+                        eprintln!(
+                            "BareDeck could not save the plugin {uuid}'s settings, and tries \
+                             again: {error:#}"
+                        );
+                    }
+                    std::thread::sleep(retry);
+                    retry = (retry * 2).min(LONGEST_RETRY);
+                }
             }
         }
     }
@@ -143,13 +198,16 @@ fn file(directory: &Path, uuid: &str) -> PathBuf {
     directory.join(format!("{uuid}.json"))
 }
 
-fn read(path: &Path) -> Result<Saved> {
+fn read(path: &Path) -> Result<Saved, Unread> {
+    let context = || format!("read {}", path.display());
     match fs::read(path) {
-        Ok(bytes) => {
-            serde_json::from_slice(&bytes).with_context(|| format!("read {}", path.display()))
-        }
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .with_context(context)
+            .map_err(Unread::Broken),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(Saved::default()),
-        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        Err(error) => Err(Unread::Unreadable(
+            anyhow::Error::new(error).context(context()),
+        )),
     }
 }
 
@@ -245,8 +303,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_file_starts_the_plugin_without_settings() -> Result<()> {
-        let directory = scratch("unreadable")?;
+    async fn a_damaged_file_starts_the_plugin_without_settings() -> Result<()> {
+        let directory = scratch("damaged")?;
         fs::create_dir_all(&directory)?;
         fs::write(file(&directory, "com.example.net"), b"{ not json")?;
         let store = Store::new(Ok(directory.clone()));
@@ -255,5 +313,55 @@ mod tests {
         let fixed = saved(json!({ "site": "default" }));
         store.save("com.example.net", fixed.clone());
         written(&directory, "com.example.net", &fixed).await
+    }
+
+    /// Waits until no write is under way.
+    async fn settled(store: &Store, uuid: &str) -> Result<()> {
+        for _ in 0..500 {
+            if !store.kept(uuid, |kept| kept.writing) {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        anyhow::bail!("the write never finished")
+    }
+
+    /// A file BareDeck may not read holds settings it has not seen.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_baredeck_cannot_read_is_not_written_over() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch("unreadable")?;
+        fs::create_dir_all(&directory)?;
+        let path = file(&directory, "com.example.net");
+        let kept = br#"{ "global": { "token": "abc" } }"#;
+        fs::write(&path, kept)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        let store = Store::new(Ok(directory.clone()));
+        assert_eq!(store.load("com.example.net"), Saved::default());
+        store.save("com.example.net", saved(json!({ "polls": 2 })));
+        settled(&store, "com.example.net").await?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        assert_eq!(fs::read(&path)?, kept);
+        // Readable again: the plugin's next start gets the file.
+        assert_eq!(
+            store.load("com.example.net"),
+            saved(json!({ "token": "abc" }))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_save_the_disk_refuses_is_made_once_it_accepts() -> Result<()> {
+        let directory = scratch("refused")?;
+        // Something that is not a folder stands where the folder goes.
+        fs::create_dir_all(directory.parent().context("a parent")?)?;
+        fs::write(&directory, b"")?;
+        let store = Store::new(Ok(directory.clone()));
+        let newest = saved(json!({ "polls": 2 }));
+        store.save("com.example.net", newest.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        fs::remove_file(&directory)?;
+        written(&directory, "com.example.net", &newest).await
     }
 }
