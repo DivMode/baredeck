@@ -392,8 +392,8 @@ to another slot by hand starts with `deck.toml`'s settings alone. Where
 says so once.
 
 Not yet supported: SVG images, image file paths in `setImage`, property
-inspectors, and installing plugins from GitHub. The design is ADR 0006
-([pull request #36](https://github.com/DivMode/baredeck/pull/36)).
+inspectors, and installing plugins from GitHub. The design is
+[ADR 0006](docs/adr/0006-plugins.md).
 
 #### UniFi plugin
 
