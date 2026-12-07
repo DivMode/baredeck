@@ -879,6 +879,25 @@ pub struct PluginFace {
     /// UUID while there is none.
     pub name: String,
     pub note: PluginNote,
+    /// What the plugin shows on the key, while it runs.
+    pub shown: Option<Shown>,
+}
+
+/// What a running plugin's key shows: the image and title of its state, as
+/// the manifest gives them or the plugin set them, and an alert while one is
+/// shown.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Shown {
+    pub image: Option<crate::plugin::Image>,
+    pub title: Option<String>,
+    pub alert: Option<Alert>,
+}
+
+/// `showOk` and `showAlert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Alert {
+    Ok,
+    Warning,
 }
 
 /// Why a plugin key shows only its name.
@@ -890,8 +909,13 @@ pub enum PluginNote {
     NotInstalled,
     /// Its plugin can't run on this system, or its manifest can't be used.
     CannotRun,
-    /// Its plugin is installed but not running.
+    /// Its plugin is installed but not running: it has not been started, or
+    /// it stopped and is started again after a pause.
     NotRunning,
+    /// Its plugin has been started and has not connected yet.
+    Starting,
+    /// Its plugin runs; the face is what it shows.
+    Running,
 }
 
 impl Face {
@@ -1122,6 +1146,8 @@ impl<D: Deck> Controller<D> {
                     .map(|controls| ButtonTarget::Control(control, controls.thread_id.clone()))
             } else if matches!(key, Key::WeeklyLimit { .. }) {
                 view.map(|_| ButtonTarget::Refresh)
+            } else if matches!(key, Key::Plugin { .. }) {
+                Some(ButtonTarget::Plugin)
             } else {
                 None
             };

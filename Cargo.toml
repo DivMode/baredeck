@@ -12,9 +12,14 @@ exclude = [".github/"]
 
 [dependencies]
 anyhow = "1"
+# setImage data URLs from plugins.
+base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 elgato-streamdeck = "0.14"
 fontdue = "0.9"
+# The plugin host's async WebSocket reads and writes; tokio-tungstenite already
+# depends on it.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # Random command IDs from the system: getentropy, BCryptGenRandom or getrandom.
 getrandom = "0.4"
 # The window. Metal shaders compile when the app starts, so building needs
@@ -27,7 +32,8 @@ polling = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+# Plugins (ADR 0006): their loopback WebSocket and their processes.
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 toml = "1"
 # The window edits deck.toml in place, keeping its comments and layout.
@@ -78,6 +84,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Tests act as plugins, connecting to the plugin host.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 # GPUI's test platform: windows, keys and text input with no display, for the
 # window's tests.
 gpui = { version = "0.2.2", features = ["test-support"] }

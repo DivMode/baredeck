@@ -39,11 +39,17 @@ pub enum ButtonTarget {
     Open(ThreadLink),
     Control(Control, Option<String>),
     Refresh,
+    /// A plugin key: its plugin hears both the press and the release.
+    Plugin,
 }
 
 pub enum ButtonEvent {
     Open(ThreadLink),
     Refresh,
+    Plugin {
+        index: usize,
+        down: bool,
+    },
     Control {
         index: usize,
         control: Control,
@@ -68,6 +74,7 @@ impl ButtonState {
                 self.0[index] = Some(now);
                 match targets.capture(index)? {
                     ButtonTarget::Open(link) => Some(ButtonEvent::Open(link)),
+                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin { index, down: true }),
                     ButtonTarget::Control(..) | ButtonTarget::Refresh => None,
                 }
             }
@@ -81,6 +88,7 @@ impl ButtonState {
                         held: now - start,
                     }),
                     ButtonTarget::Refresh => Some(ButtonEvent::Refresh),
+                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin { index, down: false }),
                     ButtonTarget::Open(_) => None,
                 }
             }

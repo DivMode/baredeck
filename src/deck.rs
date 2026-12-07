@@ -136,9 +136,10 @@ pub async fn run(
     // One for the whole run: reconnects share what was issued.
     let tokens = Arc::new(Mutex::new(t3::Tokens::new(t3::token::t3_command())));
     let mut t3 = t3::watch(config.clone(), Arc::clone(&tokens))?;
-    // Reads the plugins folder only for a deck with plugin keys.
-    let mut plugins = plugin::Finder::new(plugin::directory());
-    plugins.want(&config.keys);
+    // Reads the plugins folder, and runs plugins, only for a deck with
+    // plugin keys.
+    let mut plugins = plugin::Plugins::new();
+    plugins.want(&config);
     let mut reload = time::interval(RELOAD_INTERVAL);
     reload.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut retry = time::interval(DEVICE_RETRY);
@@ -167,13 +168,13 @@ pub async fn run(
             }
             button = next_button(&mut device) => match button {
                 Some(Ok(event)) => {
-                    press(event, &t3);
+                    press(event, &t3, &plugins);
                     Ok(())
                 }
                 Some(Err(error)) => Err(error),
                 None => Err(anyhow!("MK.2 button reader stopped")),
             },
-            () = plugins.found() => {
+            () = plugins.changed(&config) => {
                 let shown = t3.views.borrow().clone();
                 show_plugins(&plugins, &config.keys, &mut device, &state, shown.as_ref())
             }
@@ -270,7 +271,7 @@ fn reconfigure<D: Deck>(
     config: &mut Config,
     t3: &mut t3::Connection,
     tokens: &Arc<Mutex<t3::Tokens>>,
-    plugins: &mut plugin::Finder,
+    plugins: &mut plugin::Plugins,
     device: &mut Option<(Controller<D>, ButtonEvents)>,
     state: &watch::Sender<State>,
 ) -> Result<Result<()>> {
@@ -281,7 +282,7 @@ fn reconfigure<D: Deck>(
     if reconnect {
         connect_again(&next, t3, tokens, state)?;
     }
-    plugins.want(&next.keys);
+    plugins.want(&next);
     let faces = plugins.faces(&next.keys);
     publish_plugins(state, &faces);
     let used = match device.as_mut() {
@@ -309,7 +310,7 @@ fn reconfigure<D: Deck>(
 
 /// Shows what the plugins give `keys`.
 fn show_plugins<D: Deck>(
-    plugins: &plugin::Finder,
+    plugins: &plugin::Plugins,
     keys: &[Key; KEYS],
     device: &mut Option<(Controller<D>, ButtonEvents)>,
     state: &watch::Sender<State>,
@@ -354,8 +355,9 @@ fn connect_again(
     Ok(())
 }
 
-fn press(event: ButtonEvent, t3: &t3::Connection) {
+fn press(event: ButtonEvent, t3: &t3::Connection, plugins: &plugin::Plugins) {
     match event {
+        ButtonEvent::Plugin { index, down } => plugins.press(index, down),
         ButtonEvent::Open(target) => {
             open_thread(&target.environment_id, &target.thread_id);
             let _ = t3.commands.send(t3::Input::Select(target));
@@ -401,11 +403,15 @@ async fn blink_wait(deadline: Option<Instant>) {
 
 fn open_thread(environment: &str, thread: &str) {
     // Turnkey (MIT), src/core/commands.ts. The desktop handles this link.
-    let url = format!(
+    open_link(format!(
         "t3code://threads/{}/{}",
         t3::url_component(environment),
         t3::url_component(thread)
-    );
+    ));
+}
+
+/// Opens `url` with the system's handler for it, off the deck's loop.
+pub(crate) fn open_link(url: String) {
     tokio::task::spawn_blocking(move || {
         let result = open_command(&url)
             .stdin(Stdio::null())
@@ -413,7 +419,7 @@ fn open_thread(environment: &str, thread: &str) {
             .stderr(Stdio::null())
             .status();
         if !result.is_ok_and(|status| status.success()) {
-            eprintln!("Could not open the T3 Code thread in the desktop app.");
+            eprintln!("Could not open {url}.");
         }
     });
 }

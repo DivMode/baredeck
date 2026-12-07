@@ -1163,6 +1163,7 @@ fn a_plugin_key_shows_its_plugin_whether_or_not_t3_code_is_connected() {
         action: "com.example.net.clients".to_owned(),
         name: "Clients".to_owned(),
         note: PluginNote::NotRunning,
+        shown: None,
     };
     assert_eq!(
         Face::for_key(0, &key, None).with_plugin(Some(&found)),

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsStr,
     fs, io,
@@ -34,6 +35,9 @@ pub struct Config {
     #[serde(default = "shown")]
     pub show_menu_bar_icon: bool,
     pub keys: [Key; KEYS],
+    /// Each plugin's global settings, by plugin UUID: `[plugins."<uuid>"]`.
+    #[serde(default)]
+    pub plugins: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 fn shown() -> bool {

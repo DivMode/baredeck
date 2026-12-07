@@ -211,9 +211,7 @@ pub fn about(key: &Key) -> About {
                 shows: format!(
                     "What the plugin action {action} shows. Plugins are programs installed in the plugins folder beside the default deck.toml. This key's settings are edited in deck.toml."
                 ),
-                press:
-                    "Pressing it does nothing yet: this version of BareDeck does not run plugins."
-                        .to_owned(),
+                press: "Pressing it tells the plugin, which decides what happens.".to_owned(),
             };
         }
     };
