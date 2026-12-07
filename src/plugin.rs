@@ -2,10 +2,12 @@
 //! `~/.config/baredeck/plugins`, each a native program. This part finds the
 //! plugin behind each plugin key and reads its manifest. It reads only the
 //! manifests of plugins whose actions the deck names, on a blocking thread,
-//! and only while the deck has plugin keys, so a deck without them never
-//! touches the folder. The window reads every manifest (`installed`) only
-//! while it lists the plugins. `host` runs the plugins.
+//! and only while the deck has plugin keys. Apart from installing the
+//! plugins that come with BareDeck once when it opens (`bundled`), a deck
+//! without them never touches the folder. The window reads every manifest
+//! (`installed`) only while it lists the plugins. `host` runs the plugins.
 
+pub mod bundled;
 pub mod cost;
 pub mod fields;
 mod host;
@@ -857,6 +859,8 @@ impl Finder {
         let directory = self.directory.clone();
         let send = self.send.clone();
         tokio::task::spawn_blocking(move || {
+            // So the host never starts a plugin's copy about to be replaced.
+            bundled::ready();
             let found = match &directory {
                 Ok(directory) => find(directory, &wanted),
                 Err(reason) => wanted

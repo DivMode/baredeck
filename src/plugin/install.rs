@@ -694,33 +694,53 @@ impl Source {
 
 /// Whether this installs a new plugin or replaces an installed one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
     Install,
     Update,
 }
 
 /// Installs `checked` into the plugins folder `directory` and returns its
-/// folder. It unpacks into a new temporary folder there, writes the source
-/// record, then renames the plugin's folder into place: for an update, the
-/// installed folder is first renamed aside, and put back if the new one
-/// can't be renamed in. Whatever happens, the temporary folder, with the
-/// old plugin in it after an update, is removed, and nothing else is.
+/// folder: `put_with`, unpacking the archive and writing the source record.
 fn put(directory: &Path, checked: &mut Checked, source: &Source, kind: Kind) -> Result<PathBuf> {
+    let (uuid, program) = (checked.uuid.clone(), checked.program.clone());
+    put_with(directory, &uuid, &program, kind, |temporary| {
+        unpack(checked, temporary)?;
+        let folder = temporary.join(checked.folder());
+        let record = serde_json::to_vec_pretty(source).context("write the source record")?;
+        fs::write(folder.join(SOURCE), record)
+            .with_context(|| format!("write {}", folder.join(SOURCE).display()))
+    })
+}
+
+/// Installs the plugin `uuid` into the plugins folder `directory` and
+/// returns its folder. `write` makes `<uuid>.sdPlugin` inside a new
+/// temporary folder there, which it is given; then `program`, the path
+/// inside the plugin's folder with `/` between its parts, is made
+/// executable, and the plugin's folder is renamed into place: for an update,
+/// the installed folder is first renamed aside, and put back if the new one
+/// can't be renamed in. Whatever happens, the temporary folder, with the
+/// old plugin in it after an update, is removed, and nothing else is. An
+/// archive (`baredeck plugin install` and `update`) and a plugin bundled
+/// with BareDeck are both put in place this way.
+pub(super) fn put_with(
+    directory: &Path,
+    uuid: &str,
+    program: &str,
+    kind: Kind,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     fs::create_dir_all(directory)
         .with_context(|| format!("create the plugins folder {}", directory.display()))?;
-    let target = directory.join(checked.folder());
+    let target = directory.join(format!("{uuid}.sdPlugin"));
     match kind {
         Kind::Install => ensure!(
             !exists(&target)?,
-            "{} is already installed, in {}. Update it with `baredeck plugin update {}`.",
-            checked.uuid,
+            "{uuid} is already installed, in {}. Update it with `baredeck plugin update {uuid}`.",
             target.display(),
-            checked.uuid
         ),
         Kind::Update => ensure!(
             exists(&target)?,
-            "{} is not installed: there is no {}.",
-            checked.uuid,
+            "{uuid} is not installed: there is no {}.",
             target.display()
         ),
     }
@@ -728,7 +748,8 @@ fn put(directory: &Path, checked: &mut Checked, source: &Source, kind: Kind) -> 
     fs::create_dir(&temporary)
         .with_context(|| format!("create the temporary folder {}", temporary.display()))?;
     let mut keep = false;
-    let result = place(&temporary, &target, checked, source, kind, &mut keep);
+    let result =
+        write(&temporary).and_then(|()| place(&temporary, &target, uuid, program, kind, &mut keep));
     if keep {
         // The old plugin is still in it and could not be put back.
         return result.with_context(|| {
@@ -752,37 +773,34 @@ fn put(directory: &Path, checked: &mut Checked, source: &Source, kind: Kind) -> 
 /// replaces.
 const PREVIOUS: &str = "previous";
 
-/// `put`'s steps inside `temporary`. Sets `keep` when the old plugin is left
-/// in `temporary`, so the caller must not remove it.
+/// `put_with`'s steps once the plugin's folder is written in `temporary`.
+/// Sets `keep` when the old plugin is left in `temporary`, so the caller
+/// must not remove it.
 fn place(
     temporary: &Path,
     target: &Path,
-    checked: &mut Checked,
-    source: &Source,
+    uuid: &str,
+    program: &str,
     kind: Kind,
     keep: &mut bool,
 ) -> Result<PathBuf> {
-    unpack(checked, temporary)?;
-    let folder = temporary.join(checked.folder());
+    let folder = temporary.join(format!("{uuid}.sdPlugin"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let program = checked
-            .program
+        let program = program
             .split('/')
             .fold(folder.clone(), |path, part| path.join(part));
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
             .with_context(|| format!("make {} executable", program.display()))?;
     }
-    let record = serde_json::to_vec_pretty(source).context("write the source record")?;
-    fs::write(folder.join(SOURCE), record)
-        .with_context(|| format!("write {}", folder.join(SOURCE).display()))?;
+    #[cfg(not(unix))]
+    let _ = program;
     match kind {
         Kind::Install => {
             ensure!(
                 !exists(target)?,
-                "{} was installed meanwhile, in {}.",
-                checked.uuid,
+                "{uuid} was installed meanwhile, in {}.",
                 target.display()
             );
             fs::rename(&folder, target)

@@ -368,6 +368,7 @@ impl AppView {
         self.listing = Some(cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
+                    plugin::bundled::ready();
                     plugin::installed(&directory?)
                         .map_err(|error| format!("{:#}", error.context("read the plugins folder")))
                 })

@@ -272,6 +272,41 @@ There were four ways to add integrations without growing the core:
      On macOS they ship in `BareDeck.app/Contents/Resources/plugins`.
    - `cargo install baredeck` installs the host alone. Its users take the
      plugin folders from the releases page.
+   - Amended: built. The release workflow builds the whole workspace for
+     each target and lays out every `plugins/*` with a `manifest.json` as
+     `<uuid>.sdPlugin`: the manifest, `baredeck.json` and `imgs/` when there
+     are any, and the program cargo built, at the manifest's code path for
+     the system, whose file name is the plugin's binary name. Linux archives
+     carry them in `plugins/` beside the binary; on macOS they are only in
+     `BareDeck.app/Contents/Resources/plugins` (`macos/bundle.sh`'s optional
+     third argument), with each program signed with the app's identity
+     before the app is, since a second, loose copy would be one the app
+     never reads. A step after packaging fails unless the archive holds each
+     plugin's program, executable and built for the target, and, on macOS,
+     signed inside an app whose signature verifies. The Homebrew formula
+     installs them as `share/baredeck/plugins`. The app (the window and
+     icon, or `baredeck run`), once it holds the instance lock, looks for
+     them from its canonical executable path, in `../Resources/plugins` on
+     macOS and otherwise in `plugins` beside it, then
+     `../share/baredeck/plugins`, and none means nothing happens. Each one is
+     installed when its UUID isn't, or the installed `Version` is older;
+     versions are dotted numbers compared number by number, a missing one
+     counting as 0, and an installed copy whose version is not dotted
+     numbers, or whose manifest can't be read, is left alone, the latter
+     said on standard error. It goes in place by the same code as
+     `baredeck plugin install` and `update` (decision 9's amendment), copied
+     rather than unpacked, without a `baredeck-source.json`, since it updates
+     with the app. It runs once per process, on a thread that ends when it
+     is done, and every plugin lookup, the deck's and the window's list,
+     waits for it first on its own blocking thread, so the host never starts
+     a copy about to be replaced and nothing stays running afterwards. An
+     installed copy that is a symbolic link is left alone too: it is one
+     kept by hand, such as a plugin's developer pointing at their own
+     build. Since only a newer `Version` replaces an installed copy, a
+     release that changes a first-party plugin bumps its manifest's
+     `Version`. The packaging step reads only `CodePathMac`, `CodePathLin`
+     and `CodePath`, and fails on a first-party plugin that uses `CodePaths`
+     or a `manifest.<os>.json` overlay.
 
 8. **T3 Code becomes a plugin last.**
    - It moves once UniFi and Grafana have shown that the protocol carries
@@ -433,11 +468,10 @@ There were four ways to add integrations without growing the core:
   making plugin keys in the window, from a list of every installed plugin's
   actions, with a key's settings shown read-only (decisions 1 and 6),
   `baredeck.json` fields, without the `secret` type (decisions 4 and 6), and
-  installing and updating from GitHub on the command line (decision 9).
+  installing and updating from GitHub on the command line (decision 9), and
+  shipping the first-party plugins in the release archives and
+  `BareDeck.app`, which the app installs when they are newer (decision 7).
   Still to come within it:
   - the window's install button (decision 9);
-  - shipping first-party plugins in release archives, the Homebrew formula
-    and `BareDeck.app`, and the app installing the bundled ones
-    (decision 7).
 
   Step 3, UniFi, is built (#47).

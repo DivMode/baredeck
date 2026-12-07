@@ -19,7 +19,7 @@ use gpui::{
 };
 use tokio::sync::mpsc;
 
-use crate::{instance, service};
+use crate::{instance, plugin, service};
 
 actions!(baredeck, [Quit]);
 
@@ -72,6 +72,9 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
             instance::ask_to_show()
         };
     };
+    // Only the copy that holds the lock, so a second launch never replaces
+    // a plugin the running one uses.
+    plugin::bundled::start();
     let (requests, mut received) = mpsc::unbounded_channel();
     let shows = requests.clone();
     if let Err(error) = lock.listen(move || {

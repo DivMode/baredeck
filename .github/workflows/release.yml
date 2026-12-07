@@ -6,13 +6,14 @@ name: release
 # stored anywhere. crates.io accepts only this workflow file, in this repository,
 # running in the `release` environment, which only `v*` tags may use.
 #
-# A pull request that changes this file or the macOS app builds the binaries
-# without releasing.
+# A pull request that changes this file, the macOS app or a plugin's manifest
+# builds the binaries without releasing.
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [".github/workflows/release.yml", "macos/**", "assets/icon.svg"]
+    paths:
+      [".github/workflows/release.yml", "macos/**", "assets/icon.svg", "plugins/*/manifest.json"]
 
 permissions:
   contents: read
@@ -43,12 +44,27 @@ jobs:
     name: ${{ matrix.target }}
     strategy:
       fail-fast: false
+      # code_path: the manifest field naming a plugin's program on this
+      # system (CodePath when it is missing). executable: what `file` says
+      # of a program built for the target.
       matrix:
         include:
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            code_path: CodePathMac
+            executable: "Mach-O 64-bit executable arm64"
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            code_path: CodePathMac
+            executable: "Mach-O 64-bit executable x86_64"
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            code_path: CodePathLin
+            executable: "ELF 64-bit LSB .*, x86-64"
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            code_path: CodePathLin
+            executable: "ELF 64-bit LSB .*, ARM aarch64"
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -69,8 +85,35 @@ jobs:
       - name: macOS tools
         if: runner.os == 'macOS'
         run: brew install librsvg
+      # BareDeck and the first-party plugins in plugins/ (ADR 0006 decision 7).
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
+      # Each plugin's folder as it is installed: its manifest, baredeck.json
+      # and imgs/ when it has them, and its program at the manifest's code
+      # path, which names the program cargo built for it.
+      - name: Plugin folders
+        run: |
+          plugins="$RUNNER_TEMP/plugins"
+          mkdir "$plugins"
+          for manifest in plugins/*/manifest.json; do
+            source=$(dirname "$manifest")
+            # This step reads only the code path for the system; a plugin
+            # that chooses its program another way would ship a folder
+            # BareDeck can't run, which the check below couldn't see.
+            if jq -e 'has("CodePaths")' "$manifest" > /dev/null || compgen -G "$source/manifest.*.json" > /dev/null; then
+              echo "$source uses CodePaths or a manifest.<os>.json overlay, which this step can't package yet"
+              exit 1
+            fi
+            uuid=$(jq -er .UUID "$manifest")
+            code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$manifest")
+            folder="$plugins/$uuid.sdPlugin"
+            mkdir -p "$folder/$(dirname "$code")"
+            cp "$manifest" "$folder/"
+            if [[ -f "$source/baredeck.json" ]]; then cp "$source/baredeck.json" "$folder/"; fi
+            if [[ -d "$source/imgs" ]]; then cp -R "$source/imgs" "$folder/"; fi
+            cp "target/${{ matrix.target }}/release/$(basename "$code")" "$folder/$code"
+          done
+          echo "PLUGINS=$plugins" >> "$GITHUB_ENV"
       # On macOS the program ships as BareDeck.app; the command is its
       # Contents/MacOS/baredeck. It is signed with the project's own
       # self-signed identity ("BareDeck code signing", in the MACOS_SIGNING_*
@@ -79,7 +122,11 @@ jobs:
       # requirement: an ad-hoc signature's is the build's hash, so every
       # upgrade asked again (#29), while this identity's stays the same. It is
       # named by its SHA-1: codesign finds a self-signed identity by name only
-      # where the certificate is trusted, which it is not on the runner.
+      # where the certificate is trusted, which it is not on the runner. The
+      # plugins' programs, inside the app, are signed with it first, so the
+      # app's signature seals them signed. On Linux the plugins are beside
+      # the binary; on macOS they are only inside the app, which installs
+      # them from there.
       - name: Package
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
@@ -90,7 +137,7 @@ jobs:
           binary="target/${{ matrix.target }}/release/baredeck"
           mkdir "$name"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            macos/bundle.sh "$binary" "$name"
+            macos/bundle.sh "$binary" "$name" "$PLUGINS"
             keychain="$RUNNER_TEMP/signing.keychain-db"
             keychain_password=$(openssl rand -hex 16)
             security create-keychain -p "$keychain_password" "$keychain"
@@ -102,17 +149,51 @@ jobs:
             # codesign finds identities only in keychains on the search list.
             security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
             security find-identity -p codesigning "$keychain"
+            find "$name/BareDeck.app/Contents/Resources/plugins" -type f -perm -u+x \
+              -exec codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C {} +
             codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C "$name/BareDeck.app"
             security delete-keychain "$keychain"
             codesign --verify --strict "$name/BareDeck.app"
             codesign -d -r- "$name/BareDeck.app" 2>&1 | grep -F 'designated => identifier "io.github.divmode.baredeck" and certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
           else
             cp "$binary" "$name/"
+            cp -R "$PLUGINS" "$name/plugins"
           fi
           cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
           cp -R LICENSES "$name/"
           tar -czf "$name.tar.gz" "$name"
+          echo "NAME=$name" >> "$GITHUB_ENV"
           echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+      # Proves the layout from the archive itself: every first-party plugin's
+      # folder, with its manifest and its program, executable and built for
+      # this target, and on macOS signed with the app's identity inside an
+      # app whose signature still verifies.
+      - name: Check the plugins in the archive
+        run: |
+          check="$RUNNER_TEMP/check"
+          mkdir "$check"
+          tar -xzf "$ARCHIVE" -C "$check"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            app="$check/$NAME/BareDeck.app"
+            installed="$app/Contents/Resources/plugins"
+            codesign --verify --strict "$app"
+          else
+            installed="$check/$NAME/plugins"
+          fi
+          for manifest in plugins/*/manifest.json; do
+            uuid=$(jq -er .UUID "$manifest")
+            folder="$installed/$uuid.sdPlugin"
+            code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
+            program="$folder/$code"
+            test -x "$program" || { echo "$program is missing or not executable"; exit 1; }
+            description=$(file -b "$program")
+            echo "$program: $description"
+            grep -Eq "^${{ matrix.executable }}" <<< "$description" || { echo "$program is not built for ${{ matrix.target }}"; exit 1; }
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              codesign --verify --strict "$program"
+              codesign -d -r- "$program" 2>&1 | grep -F 'certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
+            fi
+          done
       - name: Upload to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
         run: gh release upload "$TAG" "$ARCHIVE"
