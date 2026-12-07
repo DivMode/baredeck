@@ -326,6 +326,7 @@ mod tests {
     }
 
     /// Waits until no write is under way.
+    #[cfg(unix)]
     async fn settled(store: &Store, uuid: &str) -> Result<()> {
         for _ in 0..500 {
             if !store.kept(uuid, |kept| kept.writing) {
