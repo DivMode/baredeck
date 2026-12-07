@@ -374,7 +374,10 @@ system (`CodePathMac`, `CodePathWin` or `CodePathLin`, or `CodePaths` by
 target) and lets it connect only from this computer, only once, and only
 under the UUID it was started with. A plugin that exits is started again after
 1 second, doubling to at most 30. Its output goes to
-`plugin-state/<uuid>.log` beside the plugins folder.
+`plugin-state/<uuid>.log` beside the plugins folder. The Settings screen's
+Plugins section lists the plugins the deck uses, whether each is running, and
+each running one's memory and CPU, read every 2 seconds only while the window
+is open.
 
 The key shows the action's manifest image and title until the plugin sets its
 own with `setTitle`, `setImage` or `setState`; `showOk` and `showAlert` flash

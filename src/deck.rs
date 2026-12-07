@@ -54,6 +54,9 @@ pub struct State {
     pub device: bool,
     /// What each plugin key's plugin shows; `None` for other keys.
     pub plugins: [Option<PluginFace>; KEYS],
+    /// The plugins the deck's keys use and what each is doing, by UUID, for
+    /// the window's plugin list.
+    pub in_use: Vec<plugin::InUse>,
 }
 
 /// The app's deck, on its own thread.
@@ -288,7 +291,7 @@ fn reconfigure<D: Deck>(
     }
     plugins.want(&next);
     let faces = plugins.faces(&next.keys);
-    publish_plugins(state, &faces);
+    publish_plugins(state, &faces, plugins.in_use(&next.keys));
     let used = match device.as_mut() {
         Some((controller, _)) => {
             controller.set_plugins(faces);
@@ -321,7 +324,7 @@ fn show_plugins<D: Deck>(
     view: Option<&View>,
 ) -> Result<()> {
     let faces = plugins.faces(keys);
-    publish_plugins(state, &faces);
+    publish_plugins(state, &faces, plugins.in_use(keys));
     match device.as_mut() {
         Some((controller, _)) => {
             controller.set_plugins(faces);
@@ -331,13 +334,18 @@ fn show_plugins<D: Deck>(
     }
 }
 
-/// Tells the window what plugin keys show, only when that changed, so a deck
-/// without plugin keys never wakes it for this.
-fn publish_plugins(state: &watch::Sender<State>, faces: &[Option<PluginFace>; KEYS]) {
+/// Tells the window what plugin keys show and which plugins they use, only
+/// when that changed, so a deck without plugin keys never wakes it for this.
+fn publish_plugins(
+    state: &watch::Sender<State>,
+    faces: &[Option<PluginFace>; KEYS],
+    in_use: Vec<plugin::InUse>,
+) {
     state.send_if_modified(|state| {
-        let changed = state.plugins != *faces;
+        let changed = state.plugins != *faces || state.in_use != in_use;
         if changed {
             state.plugins = faces.clone();
+            state.in_use = in_use;
         }
         changed
     });

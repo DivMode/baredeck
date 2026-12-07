@@ -46,6 +46,9 @@ tray-icon = { version = "0.28", default-features = false }
 ureq = { version = "3", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# A running plugin's footprint and CPU time for the window
+# (`proc_pid_rusage`, ADR 0006 decision 11), pinned as on Linux.
+libc = ">=0.2.189, <0.2.190"
 # Hides the Dock icon while no window is open, and sends the Accessibility
 # press on the menu bar icon to the app.
 objc2 = "0.6"
@@ -65,21 +68,23 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 # The tray icon as a StatusNotifierItem over D-Bus, with no GTK or
 # AppIndicator libraries.
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
-# Not used directly: libc 0.2.190 removed Linux ENOATTR, which xattr 0.2.3
-# (gpui_http_client → zed-async-tar) needs, so an install that resolves afresh
-# (`cargo install baredeck` without --locked) would not build. Drop this once
-# gpui no longer depends on xattr 0.2.
+# A running plugin's clock tick for the window (`sysconf`, ADR 0006
+# decision 11). Pinned below 0.2.190, which removed Linux ENOATTR, which
+# xattr 0.2.3 (gpui_http_client → zed-async-tar) needs, so an install that
+# resolves afresh (`cargo install baredeck` without --locked) would not
+# build. Lift the pin once gpui no longer depends on xattr 0.2.
 libc = ">=0.2.189, <0.2.190"
 
 [target.'cfg(windows)'.dependencies]
 # The login item (the Run registry key, a named stop event, no console window),
-# a second launch bringing the running window forward, and the local calendar
-# day of a weekly-limit reset.
+# a second launch bringing the running window forward, the local calendar
+# day of a weekly-limit reset, and a running plugin's memory and CPU time.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Time",
