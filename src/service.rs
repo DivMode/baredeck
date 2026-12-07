@@ -47,12 +47,27 @@ pub enum LoginItem {
     Other(String),
 }
 
+/// Whether BareDeck should start at login: the deck file's `start_at_login`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartAtLogin {
+    On,
+    Off,
+}
+
+/// What the login item there now starts: the app, or 0.3's `baredeck run`,
+/// whose deck is stopped before its login item is rewritten or removed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Previous {
+    App,
+    Headless,
+}
+
 /// Installs, rewrites or removes BareDeck's login item so it matches
 /// `wanted`, the deck file's `start_at_login`, for `program`. A login item
 /// BareDeck wrote for this deck file in another form, such as 0.3's
 /// `baredeck run`, is rewritten; 0.3's deck is stopped first, since it would
 /// fight the app over the Stream Deck.
-pub fn apply(program: &Path, config: &Path, wanted: bool) -> Result<LoginItem> {
+pub fn apply(program: &Path, config: &Path, wanted: StartAtLogin) -> Result<LoginItem> {
     // Absolute, not canonical: a relative token_file resolves beside
     // the config path as given, which may be a symlink.
     let config = std::path::absolute(config)
@@ -65,18 +80,22 @@ pub fn apply(program: &Path, config: &Path, wanted: bool) -> Result<LoginItem> {
         return Ok(LoginItem::Other(other));
     }
     let desired = platform::definition(&program, &config)?;
-    let headless = installed.as_deref().is_some_and(platform::runs_headless);
+    let previous = if installed.as_deref().is_some_and(platform::runs_headless) {
+        Previous::Headless
+    } else {
+        Previous::App
+    };
     let item = match plan(installed.as_deref(), &desired, &config, wanted) {
         Plan::Other => LoginItem::Other("its login item for another deck file".into()),
         Plan::Remove => {
-            platform::uninstall(headless)?;
+            platform::uninstall(previous)?;
             LoginItem::Off
         }
         Plan::Write => {
-            platform::install(&desired, headless)?;
+            platform::install(&desired, previous)?;
             LoginItem::On
         }
-        Plan::Keep if wanted => LoginItem::On,
+        Plan::Keep if wanted == StartAtLogin::On => LoginItem::On,
         Plan::Keep => LoginItem::Off,
     };
     Ok(item)
@@ -108,7 +127,7 @@ pub fn replace_headless(
             config.display()
         );
     }
-    apply(program, config, true).map(drop)
+    apply(program, config, StartAtLogin::On).map(drop)
 }
 
 /// The path the login item names for `program`. Homebrew installs each
@@ -148,13 +167,13 @@ enum Plan {
 
 /// `installed` is BareDeck's login item, if there is one; `desired` is the
 /// one it would write for `config`.
-fn plan(installed: Option<&str>, desired: &str, config: &Path, wanted: bool) -> Plan {
+fn plan(installed: Option<&str>, desired: &str, config: &Path, wanted: StartAtLogin) -> Plan {
     match installed {
         Some(definition) if !platform::runs_config(definition, config) => Plan::Other,
-        Some(_) if !wanted => Plan::Remove,
+        Some(_) if wanted == StartAtLogin::Off => Plan::Remove,
         Some(definition) if definition != desired => Plan::Write,
         Some(_) => Plan::Keep,
-        None if wanted => Plan::Write,
+        None if wanted == StartAtLogin::On => Plan::Write,
         None => Plan::Keep,
     }
 }

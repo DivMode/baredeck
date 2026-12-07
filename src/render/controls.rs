@@ -188,6 +188,10 @@ impl Renderer {
     }
 
     fn control_line(&self, tile: &mut Pixmap, label: &str, baseline: i32, rgb: Rgb) {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "half a width capped at 56 pixels rounds to at most 28"
+        )]
         let center = 8 + (self.width(label, 10.0).min(56.0) / 2.0).round() as i32;
         self.text(tile, label, 10.0, (center, baseline), 56.0, rgb);
     }
@@ -255,6 +259,10 @@ fn stroke_icon(tile: &mut Pixmap, icon: &Icon, transform: Transform, ink: Rgb) {
                 );
             }
         }
+        #[expect(
+            clippy::unreachable,
+            reason = "control() draws initials as text and never passes them here"
+        )]
         Icon::Initials(_) => unreachable!("initials use text"),
         Icon::Effort => {
             // Mirror the two hemispheres of the Lucide brain glyph.
@@ -289,6 +297,7 @@ fn stroke_icon(tile: &mut Pixmap, icon: &Icon, transform: Transform, ink: Rgb) {
             path.push_circle(4.0, 20.0, 2.0);
         }
         Icon::Build => {
+            #[expect(clippy::expect_used, reason = "a fixed rectangle with positive size")]
             path.push_rect(Rect::from_xywh(4.0, 8.0, 16.0, 12.0).expect("robot body"));
             line(&mut path, &[(8.0, 4.0), (12.0, 4.0), (12.0, 8.0)]);
             for x in [9.0, 15.0] {
@@ -393,6 +402,10 @@ fn paint_pill(tile: &mut Pixmap, x: f32, y: f32, width: f32, height: f32, paint:
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "both callers span a positive width: their cues exist only for more than one choice"
+)]
 fn gradient(x_start: f32, x_end: f32, stops: &[(f32, Rgb)]) -> Paint<'static> {
     let stops = stops
         .iter()

@@ -10,6 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::Previous;
+
 const UNIT: &str = "baredeck.service";
 
 fn unit_path() -> Result<PathBuf> {
@@ -26,11 +28,11 @@ pub fn definition(program: &Path, config: &Path) -> Result<String> {
 }
 
 /// Writes and enables the unit; systemd starts it at the next login.
-/// `headless` says the unit there now runs 0.3's `baredeck run`, whose
-/// running deck is stopped first.
-pub fn install(unit: &str, headless: bool) -> Result<()> {
+/// `Previous::Headless` says the unit there now runs 0.3's `baredeck run`,
+/// whose running deck is stopped first.
+pub fn install(unit: &str, previous: Previous) -> Result<()> {
     let path = unit_path()?;
-    if headless {
+    if previous == Previous::Headless {
         systemctl(&["stop", UNIT])?;
     }
     fs::create_dir_all(path.parent().context("systemd user unit path")?)
@@ -42,6 +44,10 @@ pub fn install(unit: &str, headless: bool) -> Result<()> {
     // A unit systemd did not take would read back as installed and starting
     // at login.
     if enabled.is_err() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort cleanup: the systemctl error is the one returned"
+        )]
         let _ = fs::remove_file(&path);
     }
     enabled
@@ -49,10 +55,10 @@ pub fn install(unit: &str, headless: bool) -> Result<()> {
 
 /// Disables and removes the unit. A running unit is stopped only when it is
 /// 0.3's `baredeck run`: the app's own is this process.
-pub fn uninstall(headless: bool) -> Result<()> {
+pub fn uninstall(previous: Previous) -> Result<()> {
     let path = unit_path()?;
     // Keep the unit while 0.3's deck still runs, so this can be retried.
-    if headless {
+    if previous == Previous::Headless {
         systemctl(&["disable", "--now", UNIT])?;
     } else {
         systemctl(&["disable", UNIT])?;
@@ -167,7 +173,7 @@ fn systemctl(args: &[&str]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::service::{Plan, plan};
+    use crate::service::{Plan, StartAtLogin, plan};
 
     #[test]
     fn the_unit_runs_only_the_deck_it_was_installed_with() -> Result<()> {
@@ -207,9 +213,12 @@ WantedBy=default.target
         let unit = unit(Path::new("/home/me/.cargo/bin/baredeck"), deck)?;
         assert!(runs_headless(old));
         assert!(!runs_headless(&unit));
-        assert_eq!(plan(Some(old), &unit, deck, true), Plan::Write);
-        assert_eq!(plan(Some(old), &unit, deck, false), Plan::Remove);
-        assert_eq!(plan(Some(&unit), &unit, deck, true), Plan::Keep);
+        assert_eq!(plan(Some(old), &unit, deck, StartAtLogin::On), Plan::Write);
+        assert_eq!(
+            plan(Some(old), &unit, deck, StartAtLogin::Off),
+            Plan::Remove
+        );
+        assert_eq!(plan(Some(&unit), &unit, deck, StartAtLogin::On), Plan::Keep);
         Ok(())
     }
 }

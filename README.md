@@ -390,6 +390,18 @@ Not yet supported: SVG images, image file paths in `setImage`, settings that
 outlast BareDeck, property inspectors, and installing plugins from GitHub. The design is ADR 0006
 ([pull request #36](https://github.com/DivMode/baredeck/pull/36)).
 
+## Development
+
+`just check` runs what CI runs: formatting, Clippy with warnings as errors,
+the tests, [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) and
+[`cargo-machete`](https://github.com/bnjbvr/cargo-machete); `just` lists each
+step on its own. The lints in `Cargo.toml` and `clippy.toml` keep production
+code free of `unwrap`, `expect`, `panic!` and bool parameters, ask for a
+reason on every suppression and a `// SAFETY:` comment on every `unsafe`
+block, and refuse silent lossy casts and dropped results. `deny.toml` allows
+crates.io dependencies under permissive licences (and MPL-2.0) with no known
+vulnerability.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

@@ -20,7 +20,7 @@ mod t3;
 mod window;
 
 use config::{Config, ConfigFile};
-use render::Renderer;
+use render::{Phase, Renderer};
 use serde::Deserialize;
 use state::{Face, View};
 use t3::protocol::{ServerConfig, Shell, Snapshot, Stamp};
@@ -85,7 +85,12 @@ fn main() -> Result<()> {
         {
             return service::supervise(config);
         }
-        return open_app(cli.config, cli.hidden);
+        let start = if cli.hidden {
+            window::Start::Hidden
+        } else {
+            window::Start::WithWindow
+        };
+        return open_app(cli.config, start);
     };
     match command {
         #[cfg(windows)]
@@ -103,14 +108,14 @@ fn main() -> Result<()> {
 }
 
 /// GPUI runs on the main thread; the deck runs on its own.
-fn open_app(config: Option<PathBuf>, hidden: bool) -> Result<()> {
+fn open_app(config: Option<PathBuf>, start: window::Start) -> Result<()> {
     let path = match config {
         Some(path) => path,
         None => window::default_config()?,
     };
     #[cfg(windows)]
     service::leave_own_console();
-    window::open(path, hidden)
+    window::open(path, start)
 }
 
 /// The deck alone, reading deck.toml every 500 ms.
@@ -187,10 +192,14 @@ fn preview(config: &Config, snapshot: &Path, out: &Path) -> Result<()> {
             }
             key => Face::for_key(index, key, Some(&view)),
         };
-        renderer.png(&face, false, &out.join(format!("key-{number:02}.png")))?;
+        renderer.png(
+            &face,
+            Phase::Normal,
+            &out.join(format!("key-{number:02}.png")),
+        )?;
         let alternate = out.join(format!("key-{number:02}-blink.png"));
         if face.blinks() {
-            renderer.png(&face, true, &alternate)?;
+            renderer.png(&face, Phase::Alternate, &alternate)?;
         } else if let Err(error) = fs::remove_file(alternate)
             && error.kind() != std::io::ErrorKind::NotFound
         {

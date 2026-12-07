@@ -89,3 +89,33 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 # GPUI's test platform: windows, keys and text input with no display, for the
 # window's tests.
 gpui = { version = "0.2.2", features = ["test-support"] }
+
+# The lint floor (see clippy.toml for the test exemptions). CI runs clippy
+# with -D warnings, so "warn" fails CI as well; it only keeps local
+# iteration going.
+[lints.rust]
+unsafe_code = "warn"
+
+[lints.clippy]
+# Every unsafe block says why it is sound; every suppression says why.
+undocumented_unsafe_blocks = "deny"
+allow_attributes_without_reason = "deny"
+# No panics in production paths.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "warn"
+unimplemented = "warn"
+todo = "warn"
+dbg_macro = "deny"
+# No silent lossy numeric casts.
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+# No bool parameters (clippy.toml sets the limit to 0): name the choice.
+fn_params_excessive_bools = "deny"
+# No silently dropped Result or other #[must_use] value.
+let_underscore_must_use = "warn"
+# Async hygiene.
+await_holding_lock = "deny"
+large_futures = "warn"

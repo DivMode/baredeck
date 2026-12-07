@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -26,11 +26,11 @@ pub struct ButtonTargets(Arc<Mutex<[Option<ButtonTarget>; KEYS]>>);
 
 impl ButtonTargets {
     pub fn show(&self, index: usize, target: Option<ButtonTarget>) {
-        self.0.lock().expect("button target lock")[index] = target;
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)[index] = target;
     }
 
     pub fn capture(&self, index: usize) -> Option<ButtonTarget> {
-        self.0.lock().expect("button target lock")[index].clone()
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)[index].clone()
     }
 }
 
@@ -48,7 +48,7 @@ pub enum ButtonEvent {
     Refresh,
     Plugin {
         index: usize,
-        down: bool,
+        press: Press,
     },
     Control {
         index: usize,
@@ -61,24 +61,34 @@ pub enum ButtonEvent {
 #[derive(Default)]
 pub(crate) struct ButtonState([Option<Instant>; KEYS]);
 
+/// Whether a key went down or came up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Press {
+    Down,
+    Up,
+}
+
 impl ButtonState {
     pub(crate) fn transition(
         &mut self,
         index: usize,
-        down: bool,
+        press: Press,
         now: Instant,
         targets: &ButtonTargets,
     ) -> Option<ButtonEvent> {
-        match (down, self.0[index]) {
-            (true, None) => {
+        match (press, self.0[index]) {
+            (Press::Down, None) => {
                 self.0[index] = Some(now);
                 match targets.capture(index)? {
                     ButtonTarget::Open(link) => Some(ButtonEvent::Open(link)),
-                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin { index, down: true }),
+                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin {
+                        index,
+                        press: Press::Down,
+                    }),
                     ButtonTarget::Control(..) | ButtonTarget::Refresh => None,
                 }
             }
-            (false, Some(start)) => {
+            (Press::Up, Some(start)) => {
                 self.0[index] = None;
                 match targets.capture(index)? {
                     ButtonTarget::Control(control, thread) => Some(ButtonEvent::Control {
@@ -88,7 +98,10 @@ impl ButtonState {
                         held: now - start,
                     }),
                     ButtonTarget::Refresh => Some(ButtonEvent::Refresh),
-                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin { index, down: false }),
+                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin {
+                        index,
+                        press: Press::Up,
+                    }),
                     ButtonTarget::Open(_) => None,
                 }
             }
@@ -127,7 +140,8 @@ pub fn connect(brightness: u8, targets: ButtonTargets) -> Result<(impl Deck, But
                     Ok(StreamDeckInput::ButtonStateChange(buttons)) => {
                         let now = Instant::now();
                         for (index, down) in buttons.into_iter().take(KEYS).enumerate() {
-                            if let Some(event) = previous.transition(index, down, now, &targets)
+                            let press = if down { Press::Down } else { Press::Up };
+                            if let Some(event) = previous.transition(index, press, now, &targets)
                                 && send.blocking_send(Ok(event)).is_err()
                             {
                                 return;
@@ -136,6 +150,10 @@ pub fn connect(brightness: u8, targets: ButtonTargets) -> Result<(impl Deck, But
                     }
                     Ok(_) => {}
                     Err(error) => {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the reader stops either way; a deck already gone needs no error"
+                        )]
                         let _ = send.blocking_send(Err(error).context("read MK.2 buttons"));
                         return;
                     }

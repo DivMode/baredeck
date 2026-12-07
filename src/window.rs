@@ -35,10 +35,18 @@ pub fn default_config() -> Result<PathBuf> {
     Ok(home.join(".config").join("baredeck").join("deck.toml"))
 }
 
+/// How BareDeck opens: with its window, or with only the deck and the icon,
+/// as the login item starts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    WithWindow,
+    Hidden,
+}
+
 /// Runs BareDeck on `path` until it quits: with its window, or with only the
-/// deck and the icon when `hidden`. When BareDeck is already running, asks
-/// that copy to show its window instead, unless `hidden`, and returns.
-pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
+/// deck and the icon when `Start::Hidden`. When BareDeck is already running,
+/// asks that copy to show its window instead, unless hidden, and returns.
+pub fn open(path: PathBuf, start: Start) -> Result<()> {
     // Found now: once the binary is replaced, a running process may no
     // longer be able to name it.
     let program = env::current_exe().context("find the BareDeck executable")?;
@@ -47,7 +55,7 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
         if file.config.start_at_login {
             return Ok(());
         }
-        file.set(deck::Switch::StartAtLogin, true)
+        file.set(deck::Switch::StartAtLogin, deck::Turn::On)
             .map_err(|error| match error {
                 deck::SaveError::ChangedOnDisk => anyhow::anyhow!("it changed while being read"),
                 deck::SaveError::Failed(error) => error,
@@ -58,7 +66,7 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
     }
     // Held until the process exits.
     let Some(lock) = instance::lock()? else {
-        return if hidden {
+        return if start == Start::Hidden {
             Ok(())
         } else {
             instance::ask_to_show()
@@ -67,6 +75,10 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
     let (requests, mut received) = mpsc::unbounded_channel();
     let shows = requests.clone();
     if let Err(error) = lock.listen(move || {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the app reads requests until it quits; a Show after that has no window"
+        )]
         let _ = shows.send(Request::Show);
     }) {
         eprintln!("Opening BareDeck again can't show this window: {error:#}");
@@ -75,12 +87,16 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
     let application = Application::new();
     // macOS: BareDeck opened again from Finder or the Dock.
     application.on_reopen(move |_| {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the app reads requests until it quits; a Show after that has no window"
+        )]
         let _ = reopen.send(Request::Show);
     });
     application.run(move |cx: &mut App| {
         #[cfg(target_os = "macos")]
-        if hidden {
-            show_in_dock(false);
+        if start == Start::Hidden {
+            show_in_dock(Dock::Hidden);
         }
         // GPUI on Windows ends its message loop when the last window closes,
         // so one window that is never shown stays open for the app's life.
@@ -117,7 +133,7 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
             if gone {
                 closed.update(cx, |app, cx| app.detach(cx));
                 #[cfg(target_os = "macos")]
-                show_in_dock(false);
+                show_in_dock(Dock::Hidden);
             }
         })
         .detach();
@@ -140,7 +156,7 @@ pub fn open(path: PathBuf, hidden: bool) -> Result<()> {
             }
         })
         .detach();
-        if !hidden {
+        if start == Start::WithWindow {
             show(&view, cx);
         }
     });
@@ -177,7 +193,7 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
         return;
     }
     #[cfg(target_os = "macos")]
-    show_in_dock(true);
+    show_in_dock(Dock::Shown);
     let bounds = Bounds::centered(None, size(px(1080.), px(760.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -204,12 +220,16 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
         eprintln!("Could not open the BareDeck window: {error:#}");
         #[cfg(target_os = "macos")]
         if cx.windows().is_empty() {
-            show_in_dock(false);
+            show_in_dock(Dock::Hidden);
         }
         return;
     }
     #[cfg(target_os = "linux")]
     if let Some(old) = replaced {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "an error means the old window is gone already, as this wants"
+        )]
         let _ = old.update(cx, |_, window, _| window.remove_window());
     }
     cx.activate(true);
@@ -218,16 +238,23 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
 /// macOS: a Dock icon and app menu only while the window is open; the menu bar
 /// icon stays.
 #[cfg(target_os = "macos")]
-fn show_in_dock(shown: bool) {
+fn show_in_dock(dock: Dock) {
     use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
     let Some(main_thread) = objc2::MainThreadMarker::new() else {
         return;
     };
-    NSApplication::sharedApplication(main_thread).setActivationPolicy(if shown {
-        NSApplicationActivationPolicy::Regular
-    } else {
-        NSApplicationActivationPolicy::Accessory
+    NSApplication::sharedApplication(main_thread).setActivationPolicy(match dock {
+        Dock::Shown => NSApplicationActivationPolicy::Regular,
+        Dock::Hidden => NSApplicationActivationPolicy::Accessory,
     });
+}
+
+/// Whether the Dock icon and app menu are shown.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dock {
+    Shown,
+    Hidden,
 }
 
 /// The root of the window Windows keeps open and never shows.

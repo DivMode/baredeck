@@ -12,7 +12,7 @@ use crate::{
     config::{Count, KEYS, Key, Provider},
     controls::{Control, ControlFace, ControlView, ReviewFace},
     device::{ButtonTarget, ButtonTargets, Deck, ThreadLink},
-    render::Renderer,
+    render::{Phase, Renderer},
     t3::protocol::{
         AccountIdentity, Capabilities, Limits, ProviderStatus, ServerConfig, Stamp, Status, Thread,
         Window,
@@ -111,14 +111,8 @@ impl View {
             let status_waiting = child_request.is_some();
             let runtime = runtime_status(thread);
             let settled = thread.settled_override.as_deref() == Some("settled");
-            let status_snoozed =
-                snoozed(thread, now, status_waiting, runtime == Some(Status::Failed));
-            let activity_snoozed = snoozed(
-                thread,
-                now,
-                child_request.is_some(),
-                thread.status == Status::Failed,
-            );
+            let status_snoozed = snoozed(thread, now, child_request, runtime);
+            let activity_snoozed = snoozed(thread, now, child_request, Some(thread.status));
             if status_snoozed || activity_snoozed {
                 wake = wake.into_iter().chain(thread.snoozed_until).min();
             }
@@ -188,7 +182,7 @@ impl View {
             let blocker = [own, child_request]
                 .into_iter()
                 .flatten()
-                .min_by_key(|state| attention_rank(*state, false));
+                .min_by_key(|state| attention_rank(*state, Completion::Seen));
             let active = runtime.is_some_and(Status::active);
             let failed = runtime == Some(Status::Failed);
             let done = thread.status == Status::Completed;
@@ -233,7 +227,14 @@ impl View {
                     thread.updated_at.stamp
                 };
                 let order = (
-                    attention_rank(state, unseen),
+                    attention_rank(
+                        state,
+                        if unseen {
+                            Completion::Unseen
+                        } else {
+                            Completion::Seen
+                        },
+                    ),
                     Reverse(recency),
                     thread.id.as_str(),
                 );
@@ -263,12 +264,19 @@ impl View {
     }
 }
 
-fn attention_rank(state: Attention, unseen: bool) -> u8 {
+/// Whether the user has seen how a thread ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Completion {
+    Unseen,
+    Seen,
+}
+
+fn attention_rank(state: Attention, completion: Completion) -> u8 {
     match state {
         Attention::Approval => 0,
         Attention::Question => 1,
         Attention::Failed | Attention::Done => {
-            if unseen {
+            if completion == Completion::Unseen {
                 4
             } else {
                 5
@@ -313,7 +321,7 @@ pub fn control_candidates<'a>(
         if capabilities.thread_snooze
             && child.is_none()
             && thread.pending_runtime_request.is_none()
-            && snoozed(thread, now, false, thread.status == Status::Failed)
+            && snoozed(thread, now, child, Some(thread.status))
         {
             wake = wake.into_iter().chain(thread.snoozed_until).min();
             continue;
@@ -334,7 +342,7 @@ pub fn control_candidates<'a>(
         let visit = completion(thread).zip(thread.last_visited_at);
         let unseen = visit.is_some_and(|(end, visit)| end > visit);
         let rank = blocker
-            .map(|state| attention_rank(state, false))
+            .map(|state| attention_rank(state, Completion::Seen))
             .min()
             .unwrap_or_else(|| match runtime {
                 Some(Status::Preparing | Status::Starting | Status::Running | Status::Waiting) => 2,
@@ -501,9 +509,11 @@ fn lifted_requests(threads: &BTreeMap<String, Thread>) -> HashMap<&str, Attentio
     lifted
 }
 
-fn snoozed(thread: &Thread, now: Stamp, lifted: bool, failed: bool) -> bool {
+/// `lifted` is a request lifted from a subagent; `status` is the status that
+/// says whether the thread failed.
+fn snoozed(thread: &Thread, now: Stamp, lifted: Option<Attention>, status: Option<Status>) -> bool {
     thread.snoozed_until.is_some_and(|until| until > now)
-        && !lifted
+        && lifted.is_none()
         // T3 Code (MIT), threadSettled.ts. An existing question stays snoozed.
         && !thread.pending_runtime_request.as_ref().is_some_and(|request| {
             request.kind != "user_input"
@@ -515,7 +525,7 @@ fn snoozed(thread: &Thread, now: Stamp, lifted: bool, failed: bool) -> bool {
                     .is_none_or(|(asked, snoozed)| asked > snoozed)
         })
         && thread.pending_guest_message_count == 0
-        && (!failed
+        && (status != Some(Status::Failed)
             || thread.snoozed_at.is_some_and(|start| {
                 let failure = if thread.status == Status::Failed {
                     completion(thread).unwrap_or(thread.updated_at.stamp)
@@ -738,6 +748,11 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
         .collect();
     let weights = capacities.unwrap_or_else(|| vec![1.0; members.len()]);
     let total: f64 = weights.iter().sum();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the percentage is rounded and clamped to 0..=100 first"
+    )]
     let left = (100.0
         - members
             .iter()
@@ -991,9 +1006,17 @@ impl Face {
                     |trouble| Self::WeeklyTrouble(provider, trouble),
                 )
             }
+            #[expect(
+                clippy::unreachable,
+                reason = "Control::for_key returns a control for each of these keys, handled above"
+            )]
             Key::New | Key::Model | Key::Effort | Key::Send { .. } | Key::Plan => {
                 unreachable!("handled by control faces")
             }
+            #[expect(
+                clippy::unreachable,
+                reason = "the first match in for_key returns for a plugin key"
+            )]
             Key::Plugin { .. } => unreachable!("handled above"),
         }
     }
@@ -1016,6 +1039,14 @@ impl Face {
             _ => false,
         }
     }
+}
+
+/// Which keys a write redraws: all of them, after a change, or only the
+/// blinking ones, on each blink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Redraw {
+    All,
+    Blinking,
 }
 
 const BLINK: Duration = Duration::from_millis(500);
@@ -1058,10 +1089,10 @@ impl<D: Deck> Controller<D> {
         self.frames.retain(|face, _| faces.contains(face));
         for face in &faces {
             if !self.frames.contains_key(face) {
-                let primary = self.renderer.jpeg(face, false)?.into();
+                let primary = self.renderer.jpeg(face, Phase::Normal)?.into();
                 let alternate = face
                     .blinks()
-                    .then(|| self.renderer.jpeg(face, true))
+                    .then(|| self.renderer.jpeg(face, Phase::Alternate))
                     .transpose()?
                     .map(Arc::from);
                 self.frames.insert(face.clone(), (primary, alternate));
@@ -1074,7 +1105,7 @@ impl<D: Deck> Controller<D> {
             self.deadline = None;
             self.alternate = false;
         }
-        self.write(false, view)
+        self.write(Redraw::All, view)
     }
 
     pub fn set_keys(&mut self, keys: [Key; KEYS], view: Option<&View>, now: Instant) -> Result<()> {
@@ -1106,12 +1137,13 @@ impl<D: Deck> Controller<D> {
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             self.alternate = !self.alternate;
             self.deadline = Some(now + BLINK);
-            self.write(true, None)?;
+            self.write(Redraw::Blinking, None)?;
         }
         Ok(())
     }
 
-    fn write(&mut self, blink_only: bool, view: Option<&View>) -> Result<()> {
+    fn write(&mut self, redraw: Redraw, view: Option<&View>) -> Result<()> {
+        let blink_only = redraw == Redraw::Blinking;
         for (index, face) in self.faces.iter().enumerate() {
             let (primary, alternate) = &self.frames[face];
             if blink_only && alternate.is_none() {
@@ -1123,7 +1155,7 @@ impl<D: Deck> Controller<D> {
                 primary
             };
             if self.shown[index].as_deref() != Some(next.as_ref()) {
-                self.deck.set_key_image(index as u8, next)?;
+                self.deck.set_key_image(u8::try_from(index)?, next)?;
                 self.shown[index] = Some(next.clone());
             }
             // Publish the new destination after the corresponding image has

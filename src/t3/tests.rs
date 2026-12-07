@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, TcpListener};
 use super::*;
 use crate::{
     config::{KEYS, SendTemplate},
-    device::{ButtonEvent, ButtonState, ButtonTarget, ButtonTargets},
+    device::{ButtonEvent, ButtonState, ButtonTarget, ButtonTargets, Press},
     state::Face,
 };
 
@@ -74,7 +74,14 @@ struct Harness {
     client: thread::JoinHandle<Result<()>>,
 }
 
-fn connect(show_limits: bool, with_controls: bool) -> Result<Harness> {
+/// Whether the client under test runs the deck's controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Controls {
+    Shown,
+    Hidden,
+}
+
+fn connect(limits: UsageLimits, controls: Controls) -> Result<Harness> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let address = listener.local_addr()?;
     let stream = TcpStream::connect(address)?;
@@ -87,8 +94,9 @@ fn connect(show_limits: bool, with_controls: bool) -> Result<Harness> {
         let (mut socket, _) = ws::client::client(format!("ws://{address}/"), stream)
             .map_err(|_| anyhow!("upgrade fixture socket"))?;
         let mut board = Board::default();
-        let controls = with_controls.then(|| ControlSession::new(&mut board, &opens));
-        subscribe(&mut socket, &views, show_limits, &queue, controls)
+        let controls =
+            (controls == Controls::Shown).then(|| ControlSession::new(&mut board, &opens));
+        subscribe(&mut socket, &views, limits, &queue, controls)
     });
     let (stream, _) = listener.accept()?;
     stream.set_nodelay(true)?;
@@ -115,7 +123,7 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
         mut opened,
         mut peer,
         client,
-    } = connect(false, true)?;
+    } = connect(UsageLimits::Hidden, Controls::Shown)?;
 
     let fixture: Value = serde_json::from_str(FIXTURE)?;
     assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
@@ -178,7 +186,8 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
     );
     // Complete the interrupted frame with an ignored diagnostic message.
     let remainder = br#"{"_tag":"Pong"}"#;
-    peer.get_mut().write_all(&[remainder.len() as u8])?;
+    peer.get_mut()
+        .write_all(&[u8::try_from(remainder.len())?])?;
     peer.get_mut().write_all(remainder)?;
     write_json(&mut peer, success("control-1", json!({"sequence":11})))?;
     // Round-trip a frame so the reply is handled before the next press.
@@ -258,7 +267,11 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
     let mut buttons = ButtonState::default();
     for (held_ms, intent, id) in [(499, "auto", "control-3"), (500, "restart", "control-4")] {
         let down_at = Instant::now();
-        assert!(buttons.transition(10, true, down_at, &targets).is_none());
+        assert!(
+            buttons
+                .transition(10, Press::Down, down_at, &targets)
+                .is_none()
+        );
         let up_at = down_at + Duration::from_millis(held_ms);
         let ButtonEvent::Control {
             index,
@@ -266,12 +279,12 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
             thread,
             held,
         } = buttons
-            .transition(10, false, up_at, &targets)
+            .transition(10, Press::Up, up_at, &targets)
             .context("send on key up")?
         else {
             panic!("send key should produce a control press");
         };
-        assert!(buttons.transition(10, false, up_at, &targets).is_none());
+        assert!(buttons.transition(10, Press::Up, up_at, &targets).is_none());
         press(index, control, thread.as_deref(), held)?;
         let view = current_view(&mut updates, |view| {
             view.controls
@@ -400,8 +413,14 @@ async fn control_frames_use_one_idle_socket_and_report_a_correlated_refusal() ->
     ));
     let preview = crate::render::Renderer::new()?;
     assert_ne!(
-        preview.jpeg(&Face::for_key(11, &Key::Plan, Some(&view)), false)?,
-        preview.jpeg(&Face::for_key(8, &Key::Model, Some(&view)), false)?
+        preview.jpeg(
+            &Face::for_key(11, &Key::Plan, Some(&view)),
+            crate::render::Phase::Normal
+        )?,
+        preview.jpeg(
+            &Face::for_key(8, &Key::Model, Some(&view)),
+            crate::render::Phase::Normal
+        )?
     );
 
     commands.send(Input::Select(ThreadLink {
@@ -552,7 +571,7 @@ async fn a_weekly_key_press_sends_one_full_refresh_while_the_last_is_in_flight()
         mut peer,
         client,
         ..
-    } = connect(true, false)?;
+    } = connect(UsageLimits::Shown, Controls::Hidden)?;
     let fixture: Value = serde_json::from_str(FIXTURE)?;
     assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
     let config = read_json(&mut peer)?;
@@ -681,6 +700,10 @@ fn ticket_server(status: fn(&str) -> u16) -> Result<(String, Arc<std::sync::Mute
                 ),
             };
             log.lock().expect("ticket log").push(token);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a client that hung up early fails its own assertions"
+            )]
             let _ = stream.write_all(reply.as_bytes());
         }
     });

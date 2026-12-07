@@ -232,10 +232,24 @@ mod tests {
     const UNPLUGGED_TEXT: &str =
         "No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds.";
 
-    fn address(automatic: bool, version: Option<&str>) -> Option<Address> {
+    /// How the deck came by T3 Code's address.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Found {
+        Automatically,
+        Custom,
+    }
+
+    /// Whether all a line speaks of is well.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Health {
+        Ok,
+        Problem,
+    }
+
+    fn address(found: Found, version: Option<&str>) -> Option<Address> {
         Some(Address {
             origin: ORIGIN.into(),
-            automatic,
+            automatic: found == Found::Automatically,
             version: version.map(Into::into),
         })
     }
@@ -263,10 +277,10 @@ mod tests {
         }
     }
 
-    fn line(text: &str, ok: bool) -> Line {
+    fn line(text: &str, health: Health) -> Line {
         Line {
             text: text.into(),
-            ok,
+            ok: health == Health::Ok,
         }
     }
 
@@ -295,7 +309,7 @@ mod tests {
             waiting.line,
             line(
                 "Waiting to read deck.toml (/Users/someone/.config/baredeck/deck.toml).",
-                false
+                Health::Problem
             )
         );
         assert_eq!(waiting.short, "Waiting to read deck.toml");
@@ -318,7 +332,7 @@ mod tests {
 
         // A broken edit leaves the deck showing the last version that
         // worked, so the icon goes on speaking of the deck.
-        let unreachable = link(address(false, None), Some("connection refused"));
+        let unreachable = link(address(Found::Custom, None), Some("connection refused"));
         let broken_running = describe(&Facts {
             file: File::Broken,
             ..facts(&unreachable)
@@ -338,14 +352,14 @@ mod tests {
             ..facts(&none)
         });
         let sentence = "The deck is not running: the deck stopped; BareDeck's log says why.";
-        assert_eq!(stopped.line, line(sentence, false));
+        assert_eq!(stopped.line, line(sentence, Health::Problem));
         assert_eq!(stopped.device, sentence);
         assert_eq!(stopped.short, "Deck stopped");
     }
 
     #[test]
     fn stream_deck_unplugged() {
-        let automatic = link(address(true, Some("0.0.21")), None);
+        let automatic = link(address(Found::Automatically, Some("0.0.21")), None);
         let unplugged = describe(&Facts {
             device: false,
             connected: true,
@@ -356,7 +370,7 @@ mod tests {
             line(
                 "Connected to T3 Code 0.0.21 at http://127.0.0.1:3773 (found automatically). \
                  No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds.",
-                false
+                Health::Problem
             )
         );
         // T3 Code itself is still connected.
@@ -367,14 +381,14 @@ mod tests {
 
     #[test]
     fn connected_automatically_or_at_a_custom_address() {
-        let automatic = link(address(true, Some("0.0.21")), None);
+        let automatic = link(address(Found::Automatically, Some("0.0.21")), None);
         let status = describe(&Facts {
             connected: true,
             ..facts(&automatic)
         });
         let expected = line(
             "Connected to T3 Code 0.0.21 at http://127.0.0.1:3773 (found automatically).",
-            true,
+            Health::Ok,
         );
         assert_eq!(status.line, expected);
         assert_eq!(status.t3, expected);
@@ -385,7 +399,7 @@ mod tests {
         );
         assert_eq!(status.short, "Deck connected to 127.0.0.1:3773 (automatic)");
 
-        let custom = link(address(false, Some("0.0.21")), None);
+        let custom = link(address(Found::Custom, Some("0.0.21")), None);
         let status = describe(&Facts {
             file: File::Loaded { custom: true },
             connected: true,
@@ -395,12 +409,12 @@ mod tests {
             status.line,
             line(
                 "Connected to T3 Code 0.0.21 at http://127.0.0.1:3773 (custom address).",
-                true
+                Health::Ok
             )
         );
         assert_eq!(status.short, "Deck connected to 127.0.0.1:3773 (custom)");
 
-        let unversioned = link(address(false, None), None);
+        let unversioned = link(address(Found::Custom, None), None);
         let status = describe(&Facts {
             file: File::Loaded { custom: true },
             connected: true,
@@ -410,7 +424,7 @@ mod tests {
             status.line,
             line(
                 "Connected to T3 Code at http://127.0.0.1:3773 (custom address).",
-                true
+                Health::Ok
             )
         );
     }
@@ -424,7 +438,7 @@ mod tests {
             status.line,
             line(
                 "T3 Code isn't running. BareDeck connects when it starts.",
-                false
+                Health::Problem
             )
         );
         assert_eq!(status.found, "Not found: T3 Code isn't running.");
@@ -435,7 +449,10 @@ mod tests {
         let status = describe(&facts(&no_t3));
         assert_eq!(
             status.t3,
-            line("Open T3 Code once so BareDeck can connect.", false)
+            line(
+                "Open T3 Code once so BareDeck can connect.",
+                Health::Problem
+            )
         );
         assert_eq!(
             status.found,
@@ -444,7 +461,10 @@ mod tests {
         assert_eq!(status.short, "T3 Code offline");
 
         // A token problem outranks what the link says.
-        let unreachable = link(address(true, None), Some("connection refused"));
+        let unreachable = link(
+            address(Found::Automatically, None),
+            Some("connection refused"),
+        );
         let status = describe(&Facts {
             token_problem: Some("permission denied (os error 13)"),
             ..facts(&unreachable)
@@ -453,7 +473,7 @@ mod tests {
             status.line,
             line(
                 "The T3 Code token can't be used: permission denied (os error 13).",
-                false
+                Health::Problem
             )
         );
 
@@ -463,7 +483,7 @@ mod tests {
             status.line,
             line(
                 "Can't reach T3 Code at http://127.0.0.1:3773 (found automatically): connection refused.",
-                false
+                Health::Problem
             )
         );
         assert_eq!(status.found, "Found T3 Code at http://127.0.0.1:3773.");
@@ -471,32 +491,32 @@ mod tests {
             status.short,
             "T3 Code offline at 127.0.0.1:3773 (automatic)"
         );
-        let refused = link(address(false, None), Some("HTTP 403."));
+        let refused = link(address(Found::Custom, None), Some("HTTP 403."));
         assert_eq!(
             describe(&facts(&refused)).t3.text,
             "Can't reach T3 Code at http://127.0.0.1:3773 (custom address): HTTP 403."
         );
 
         // Connecting.
-        let connecting = link(address(false, None), None);
+        let connecting = link(address(Found::Custom, None), None);
         let status = describe(&facts(&connecting));
         assert_eq!(
             status.line,
             line(
                 "Connecting to T3 Code at http://127.0.0.1:3773 (custom address)…",
-                false
+                Health::Problem
             )
         );
         let none = link(None, None);
         let status = describe(&facts(&none));
-        assert_eq!(status.line, line("Connecting to T3 Code…", false));
+        assert_eq!(status.line, line("Connecting to T3 Code…", Health::Problem));
         assert_eq!(status.found, "Looking for T3 Code…");
     }
 
     #[test]
     fn automatic_chosen_but_not_saved() {
         // The deck stays on the saved custom address until Save.
-        let custom = link(address(false, Some("0.0.21")), None);
+        let custom = link(address(Found::Custom, Some("0.0.21")), None);
         let status = describe(&Facts {
             file: File::Loaded { custom: true },
             connected: true,

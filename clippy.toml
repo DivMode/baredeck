@@ -1,0 +1,7 @@
+# No bool parameters: a call like open(path, true) says nothing at the call site.
+max-fn-params-bools = 0
+# Tests may unwrap, expect, panic and print.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true

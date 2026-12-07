@@ -27,6 +27,10 @@ use super::Request;
 static REQUESTS: OnceLock<UnboundedSender<Request>> = OnceLock::new();
 
 pub fn forward(requests: UnboundedSender<Request>) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "set once, as the app starts; it fails only on a second call"
+    )]
     let _ = REQUESTS.set(requests);
 }
 
@@ -42,6 +46,10 @@ define_class!(
         #[unsafe(method(press:))]
         fn press(&self, _sender: Option<&AnyObject>) {
             if let Some(requests) = REQUESTS.get() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the app reads requests until it quits; a Show after that has no window"
+                )]
                 let _ = requests.send(Request::Show);
             }
         }
@@ -50,12 +58,18 @@ define_class!(
 
 /// Sends the press on `item`'s button to a new `Press`. The button holds its
 /// target weakly: keep the returned object for as long as the icon.
+#[expect(
+    unsafe_code,
+    reason = "objc2 marks init and AppKit's setTarget and setAction unsafe"
+)]
 pub fn take_press(item: &Retained<NSStatusItem>) -> Result<Retained<Press>> {
     let mtm = MainThreadMarker::new().context("reach the BareDeck icon off the main thread")?;
     let button = item
         .button(mtm)
         .context("find the BareDeck icon's button")?;
     let press = Press::alloc(mtm).set_ivars(());
+    // SAFETY: `init` is NSObject's initializer, sent once to the freshly
+    // allocated `Press`, which has no fields of its own to set up.
     let press: Retained<Press> = unsafe { msg_send![super(press), init] };
     // SAFETY: `press:` is a method of `Press` taking one object argument, as
     // an action must. The button holds its target weakly, and the `Tray`

@@ -23,6 +23,9 @@ jobs:
           toolchain: stable
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: just
       # hidapi reads the Stream Deck through hidraw and libudev; GPUI draws
       # the window through X11 or Wayland and Vulkan.
       - name: Linux libraries
@@ -33,10 +36,27 @@ jobs:
           libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libvulkan-dev
       - name: Format
         if: runner.os == 'Linux'
-        run: cargo fmt --all --check
+        run: just fmt-check
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: just clippy
       - name: Test
-        run: cargo test --locked
+        run: just test
       - name: Build
         run: cargo build --release --locked
+
+  # Compiles nothing, and deny.toml already covers every target platform, so
+  # one runner is enough.
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        with:
+          tool: just,cargo-deny,cargo-machete
+      - name: cargo-deny
+        run: just deny
+      - name: cargo-machete
+        run: just machete

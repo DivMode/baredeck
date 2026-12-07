@@ -10,7 +10,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
     config::KEYS,
-    controls::{Action, Board, Control, ControlView, Panel, SendDraft},
+    controls::{Action, Board, Control, ControlView, LaunchIn, Panel, SendDraft, Ultrathink},
     device::ThreadLink,
 };
 
@@ -171,7 +171,7 @@ impl<'a> ControlSession<'a> {
         let panel = self.board.panel(shell, config);
         match panel.press(control, slot.thread.as_deref(), held) {
             Ok(Some(Action::Launch(Some(project)))) => {
-                self.launch(socket, slot, &project, &panel, true)?
+                self.launch(socket, slot, &project, &panel, LaunchIn::ThreadProject)?
             }
             Ok(Some(Action::Launch(None))) => {
                 self.submit(socket, slot, Step::Scratch, SCRATCH, json!({}))?
@@ -198,8 +198,9 @@ impl<'a> ControlSession<'a> {
             && review.same_content(&draft)
             && now < review.at + REVIEW_MAX
         {
-            if now >= review.at + REVIEW_MIN {
-                let draft = self.review.take().expect("review was just matched").draft;
+            if now >= review.at + REVIEW_MIN
+                && let Some(Review { draft, .. }) = self.review.take()
+            {
                 let payload = json!({
                     "type": "message.dispatch", "commandId": uuid()?, "messageId": uuid()?,
                     "createdBy": "user", "creationSource": "mobile", "threadId": draft.thread_id,
@@ -230,10 +231,10 @@ impl<'a> ControlSession<'a> {
         slot: Slot,
         project: &str,
         panel: &Panel<'_>,
-        near_thread: bool,
+        launch_in: LaunchIn,
     ) -> Result<()> {
         let thread = uuid()?;
-        match panel.launch_payload(project, &thread, &uuid()?, near_thread) {
+        match panel.launch_payload(project, &thread, &uuid()?, launch_in) {
             Ok(payload) => self.submit(socket, slot, Step::Launch(thread), LAUNCH, payload),
             Err(reason) => {
                 self.refuse(slot.key, reason);
@@ -299,13 +300,17 @@ impl<'a> ControlSession<'a> {
                         .filter(|id| !id.is_empty())
                     {
                         let panel = self.board.panel(shell, config);
-                        self.launch(socket, slot, project_id, &panel, false)?;
+                        self.launch(socket, slot, project_id, &panel, LaunchIn::Scratch)?;
                     } else {
                         self.refuse(key, "No scratch project");
                     }
                 }
                 Step::Launch(thread_id) => {
                     self.board.select(thread_id.clone());
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the deck loop that opens links is gone only while it stops"
+                    )]
                     let _ = self.opens.send(ThreadLink {
                         environment_id: config.environment.environment_id.clone(),
                         thread_id: thread_id.clone(),
@@ -332,7 +337,7 @@ impl<'a> ControlSession<'a> {
                 }
                 Step::Dispatch { disarm } => {
                     if let Some(thread) = disarm {
-                        self.board.select_effort(thread, false);
+                        self.board.select_effort(thread, Ultrathink::Disarm);
                     }
                     // The reply carries the commit sequence; the shell
                     // stream reports the new selection at that sequence.
@@ -446,9 +451,9 @@ fn uuid() -> Result<String> {
     Ok(format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
         value >> 96,
-        (value >> 80) as u16,
-        (value >> 64) as u16,
-        (value >> 48) as u16,
+        u16::from_be_bytes([bytes[4], bytes[5]]),
+        u16::from_be_bytes([bytes[6], bytes[7]]),
+        u16::from_be_bytes([bytes[8], bytes[9]]),
         value & 0xffff_ffff_ffff
     ))
 }
