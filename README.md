@@ -372,9 +372,53 @@ The window makes a plugin key too: select a key, pick Plugin as its type,
 and choose one of the installed plugins' actions, then Save. The list shows
 every plugin in the plugins folder, read when it is shown, including the ones
 BareDeck can't run, with why. Actions a plugin hides from its list, or makes
-only for dials, are not offered. A key's settings show read-only in the window
-and are edited in `deck.toml` for now. Choosing another action drops the
-key's settings, since they belong to the action they were written for.
+only for dials, are not offered. Choosing another action drops the key's
+settings, since they belong to the action they were written for.
+
+A plugin describes its settings for the window in a `baredeck.json` beside
+its `manifest.json`. The window then draws them as fields when one of its
+keys is selected: under "This key" the action's own settings, and under the
+plugin's name the ones every key of the plugin shares. Save writes them to
+`deck.toml`. A key's own settings reach the plugin at once, like any other
+edit; the shared ones only once saved, as they usually name a server and a
+key, and a server address half typed is another server:
+
+```json
+{
+  "plugin": [
+    { "name": "console", "label": "Console", "type": "text",
+      "placeholder": "https://192.168.1.1", "help": "The console's address." }
+  ],
+  "actions": {
+    "com.example.net.clients": [
+      { "name": "kind", "label": "Which clients", "type": "choice", "default": "all",
+        "options": [{ "value": "all", "label": "All" }, { "value": "wired", "label": "Wired" }] }
+    ]
+  }
+}
+```
+
+`plugin` fields go in `[plugins."<plugin uuid>"]`, and each action's fields
+in its keys' `settings`. Both lists are optional. Each field has a `name`
+(the setting in `deck.toml`), a `label` and a `type`, and may have `help`,
+`placeholder` and `default`, which is what the plugin uses while the setting
+is not set:
+
+| Type | Edited as |
+| --- | --- |
+| `text` | Text. Emptied, the setting is removed. |
+| `number` | A number, with optional `min` and `max`; written as an integer when whole. Text that isn't a number, or is out of range, is refused under the field. Emptied, the setting is removed. |
+| `switch` | On or off, `true` or `false`. |
+| `choice` | One of its `options`, each `{ "value": …, "label": … }`; while unset, the `default` shows as chosen. |
+| `file` | A path, typed or picked with Choose…. |
+
+A `secret` field is not supported yet: it shows read-only, as does a field
+of a type BareDeck doesn't know. Settings in `deck.toml` that no field
+describes show read-only beneath the fields. A `baredeck.json` that can't be
+used, such as a choice with no options or two fields of one name, shows the
+key's settings read-only with the reason, as does a plugin with no
+`baredeck.json`; those are edited in `deck.toml`. Other hosts ignore the
+file.
 
 BareDeck starts a plugin when a key of the deck uses it and stops it when
 none does. It runs the program named by the manifest's `CodePath` for the
@@ -421,8 +465,9 @@ a UniFi Network console's status through its local Network Integration API. It
 asks only while one of its keys is on the deck, and only for what those keys
 show: the clients every 15 seconds, the WAN rate every 5, the gateway and
 devices every 30. A press fetches that key's figure at once. It speaks the
-protocol OpenDeck uses, but it has no property inspector yet, so its settings
-come only from BareDeck's `deck.toml`.
+protocol OpenDeck uses, but it has no property inspector, so its settings
+come only from BareDeck's `deck.toml`: edited there, or in the window through
+its `baredeck.json`.
 
 | Action | Shows |
 | --- | --- |
@@ -431,13 +476,13 @@ come only from BareDeck's `deck.toml`.
 | `com.divmode.unifi.gateway` | The gateway's state, CPU and memory use |
 | `com.divmode.unifi.devices` | Adopted devices online out of the total, led by how many the console cannot reach |
 
-Build it and install the program beside its manifest (on Windows the program
-is `bin\baredeck-unifi.exe`):
+Build it and install the program beside its manifest and `baredeck.json`
+(on Windows the program is `bin\baredeck-unifi.exe`):
 
 ```sh
 cargo build --release -p baredeck-unifi
 mkdir -p ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/bin
-cp plugins/unifi/manifest.json ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/
+cp plugins/unifi/manifest.json plugins/unifi/baredeck.json ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/
 cp target/release/baredeck-unifi ~/.config/baredeck/plugins/com.divmode.unifi.sdPlugin/bin/
 ```
 

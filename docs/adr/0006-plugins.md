@@ -196,6 +196,11 @@ There were four ways to add integrations without growing the core:
    - Secrets the user types in go through a `secret` field in
      `baredeck.json` (decision 6). The window writes such a field to the
      state file and never to deck.toml.
+   - Amended: the `secret` type is not built yet, because no plugin needs
+     it. First-party plugins take a key file (below), and `baredeck.json` is
+     BareDeck's own extension, so only a plugin written for BareDeck would
+     declare one. Until then the window shows a `secret` field read-only. It
+     will be built when such a plugin needs it.
    - A third-party plugin without `baredeck.json` has no such field, so the
      user can only put its key into deck.toml by hand, and the window warns
      about this.
@@ -223,15 +228,33 @@ There were four ways to add integrations without growing the core:
      images it draws once, as T3 Code's waiting keys blink today. A plugin
      sends it only when `-info` says the host is BareDeck. The `openaction`
      crate sends it through `send_arbitrary_json`.
-   - **`baredeck.json`** describes each action's settings as typed fields:
-     text, number, switch, choice, file and secret. It lives in the `.sdPlugin`
-     folder, not in `manifest.json`, which Elgato's schema and
-     `streamdeck pack` would reject. The window draws these fields with GPUI,
-     so no HTML property inspector is needed. The user's choices are saved to
-     deck.toml like any other edit, except secrets, which go to the state file
-     (decision 4).
+   - **`baredeck.json`** describes a plugin's settings as typed fields: text,
+     number, switch, choice, file and secret. Its `plugin` list holds the
+     fields every key of the plugin shares, written to
+     `[plugins."<plugin uuid>"]`, and its `actions` object holds each
+     action's fields by action UUID, written to a key's `settings`. It lives
+     in the `.sdPlugin` folder, not in `manifest.json`, which Elgato's schema
+     and `streamdeck pack` would reject. The window draws these fields with
+     GPUI, so no HTML property inspector is needed. The user's choices are
+     saved to deck.toml like any other edit, except secrets, which go to the
+     state file (decision 4).
    - An action without `baredeck.json` shows its settings read-only in the
      window, with a note to edit them in deck.toml.
+   - Amended: built without the `secret` type (decision 4's amendment); a
+     `secret` field, or one of a type BareDeck doesn't know, shows
+     read-only. The window reads `baredeck.json`, up to 1 MB, with the
+     plugin list, off its thread; the deck never reads it. A file that can't
+     be used (broken JSON, a choice with no options, a field without a name
+     or two of one name) shows the key's settings read-only with the reason.
+     Settings in deck.toml that no field describes show read-only beneath
+     the fields. A change to a key's settings is an edit the deck uses at
+     once, as the window's other edits are. A change to the plugin-wide
+     settings reaches the plugin only once saved, as T3 Code's address
+     does: they name a server and a key, and a server address half typed
+     is another server, which the plugin would send its key to. Save
+     writes each change in place, keeping
+     deck.toml's comments; a `[plugins."<uuid>"]` table whose last value is
+     removed stays, empty, which the host treats as no table.
 
 7. **First-party plugins live in this repository, as a Cargo workspace.**
    - The first are UniFi Network (`plugins/unifi`) and Grafana alerts
@@ -370,11 +393,11 @@ There were four ways to add integrations without growing the core:
   plugins, the protocol's events and commands, saved settings, the face
   caps and the logs (#43, #45, #46); since then, SVG images, image files in
   `setImage` and `setAttention`, the Settings screen's list of the
-  plugins the deck uses, with each running plugin's cost (decision 11), and
+  plugins the deck uses, with each running plugin's cost (decision 11),
   making plugin keys in the window, from a list of every installed plugin's
-  actions, with a key's settings shown read-only (decisions 1 and 6).
+  actions, with a key's settings shown read-only (decisions 1 and 6), and
+  `baredeck.json` fields, without the `secret` type (decisions 4 and 6).
   Still to come within it:
-  - `baredeck.json` fields (decision 6);
   - installing from GitHub (decision 9);
   - shipping first-party plugins in release archives, the Homebrew formula
     and `BareDeck.app`, and the app installing the bundled ones

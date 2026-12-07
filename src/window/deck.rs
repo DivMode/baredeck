@@ -3,6 +3,7 @@
 //! formatting written by hand survive a save.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -13,7 +14,9 @@ use crate::{
     service::StartAtLogin,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use toml_edit::{Decor, DocumentMut, Item, Value};
+use serde::Serialize;
+use serde_json::Map;
+use toml_edit::{Decor, DocumentMut, Item, Table, Value};
 
 /// The fields of deck.toml that the window edits and Save writes.
 #[derive(Clone, Debug)]
@@ -23,6 +26,9 @@ pub struct Edits {
     /// `origin` as written or typed, which may not be valid yet; `None`
     /// finds T3 Code automatically.
     pub origin: Option<String>,
+    /// Each plugin's settings for all its keys, by plugin UUID:
+    /// `[plugins."<uuid>"]`.
+    pub plugins: BTreeMap<String, Map<String, serde_json::Value>>,
 }
 
 impl Edits {
@@ -34,6 +40,19 @@ impl Edits {
                 .iter()
                 .zip(&other.keys)
                 .all(|(a, b)| same_key(a, b))
+            && self
+                .plugins
+                .keys()
+                .chain(other.plugins.keys())
+                .all(|uuid| self.plugin(uuid) == other.plugin(uuid))
+    }
+
+    /// Plugin `uuid`'s settings for all its keys, when it has any. No table
+    /// and an empty one mean the same: none.
+    pub fn plugin(&self, uuid: &str) -> Option<&Map<String, serde_json::Value>> {
+        self.plugins
+            .get(uuid)
+            .filter(|settings| !settings.is_empty())
     }
 }
 
@@ -109,6 +128,7 @@ impl DeckFile {
                     .get("origin")
                     .and_then(Item::as_str)
                     .map(str::to_owned),
+                plugins: config.plugins.clone(),
             },
             document,
             config,
@@ -140,6 +160,23 @@ impl DeckFile {
         }
         if edits.origin != self.saved.origin {
             set_origin(&mut document, edits.origin.as_deref())?;
+        }
+        let none = Map::new();
+        let uuids: std::collections::BTreeSet<&String> = edits
+            .plugins
+            .keys()
+            .chain(self.saved.plugins.keys())
+            .collect();
+        for uuid in uuids {
+            let (before, after) = (self.saved.plugin(uuid), edits.plugin(uuid));
+            if before != after {
+                set_plugin(
+                    &mut document,
+                    uuid,
+                    before.unwrap_or(&none),
+                    after.unwrap_or(&none),
+                )?;
+            }
         }
         self.write(&document)
     }
@@ -198,9 +235,63 @@ fn set_origin(document: &mut DocumentMut, origin: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Removes a top-level value. The comment lines above it, which toml_edit
-/// keeps with the key and would drop with it, move to whatever follows.
-fn remove_keeping_comments(document: &mut DocumentMut, name: &str) {
+/// Writes plugin `uuid`'s settings for all its keys, `[plugins."<uuid>"]`,
+/// changing only the values that differ from `before`, in place, so the
+/// comments and spacing around them survive. A table whose last value goes
+/// stays, empty: its header may carry comments, and to the host an empty
+/// table and none are the same.
+fn set_plugin(
+    document: &mut DocumentMut,
+    uuid: &str,
+    before: &Map<String, serde_json::Value>,
+    after: &Map<String, serde_json::Value>,
+) -> Result<()> {
+    let plugins = document.entry("plugins").or_insert_with(|| {
+        // Only the plugin's own table gets a header.
+        let mut plugins = Table::new();
+        plugins.set_implicit(true);
+        Item::Table(plugins)
+    });
+    let item = plugins
+        .as_table_like_mut()
+        .context("deck config's plugins is not a table")?
+        .entry(uuid)
+        .or_insert(Item::Table(Table::new()));
+    for name in before.keys().filter(|name| !after.contains_key(*name)) {
+        match &mut *item {
+            Item::Table(table) => remove_keeping_comments(table, name),
+            other => {
+                other
+                    .as_table_like_mut()
+                    .with_context(|| format!("deck config's plugin {uuid} is not a table"))?
+                    .remove(name);
+            }
+        }
+    }
+    let table = item
+        .as_table_like_mut()
+        .with_context(|| format!("deck config's plugin {uuid} is not a table"))?;
+    for (name, value) in after {
+        if before.get(name) == Some(value) {
+            continue;
+        }
+        let new = value
+            .serialize(toml_edit::ser::ValueSerializer::new())
+            .map_err(|error| anyhow!("write {name} for plugin {uuid}: {error}"))?;
+        match table.get_mut(name) {
+            Some(item) if item.is_value() => replace_value(item, new)?,
+            _ => {
+                table.insert(name, Item::Value(new));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Removes a value from `table`, such as the document's top level. The
+/// comment lines above it, which toml_edit keeps with the key and would drop
+/// with it, move to whatever follows.
+fn remove_keeping_comments(document: &mut Table, name: &str) {
     let comments = document
         .key(name)
         .and_then(|key| key.leaf_decor().prefix())
@@ -423,6 +514,92 @@ mod tests {
             format!("{:?}", Config::load(&path)?.keys),
             format!("{:?}", edits.keys)
         );
+        Ok(())
+    }
+
+    fn settings(value: serde_json::Value) -> Map<String, serde_json::Value> {
+        match value {
+            serde_json::Value::Object(map) => map,
+            _ => Map::new(),
+        }
+    }
+
+    #[test]
+    fn plugin_wide_settings_are_written_in_place_keeping_comments() -> Result<()> {
+        let directory = scratch("plugin-wide")?;
+        let path = directory.join("deck.toml");
+        let unifi = "\n# UniFi, for every key.\n[plugins.\"com.divmode.unifi\"]\nconsole = \"https://192.168.1.1\" # the gateway\n# Where the API key is.\napi_key_file = \"~/key\"\nsite = 'default'\n";
+        let original = format!("{EXAMPLE}{unifi}");
+        fs::write(&path, &original)?;
+
+        let mut deck = DeckFile::load(&path)?;
+        let mut edits = deck.saved.clone();
+        // Changed, removed and added, and a plugin with no table yet.
+        let unifi = edits
+            .plugins
+            .get_mut("com.divmode.unifi")
+            .context("the table loads")?;
+        unifi.insert("console".into(), "https://10.0.0.1".into());
+        unifi.remove("api_key_file");
+        unifi.insert("certificate".into(), "AB:CD".into());
+        edits.plugins.insert(
+            "com.example.net".into(),
+            settings(serde_json::json!({ "limit": 5, "ratio": 0.5, "compact": true })),
+        );
+        // An unsaved change, as any other edit is.
+        assert!(!deck.saved.same(&edits));
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let text = fs::read_to_string(&path)?;
+        assert_eq!(
+            text,
+            format!(
+                "{EXAMPLE}\n# UniFi, for every key.\n[plugins.\"com.divmode.unifi\"]\nconsole = \"https://10.0.0.1\" # the gateway\n# Where the API key is.\nsite = 'default'\ncertificate = \"AB:CD\"\n\n[plugins.\"com.example.net\"]\nlimit = 5\nratio = 0.5\ncompact = true\n"
+            )
+        );
+        assert_eq!(Config::load(&path)?.plugins, edits.plugins);
+        assert!(deck.saved.same(&edits));
+
+        // Its last value gone, the table stays, empty, and means none.
+        let mut cleared = deck.saved.clone();
+        cleared.plugins.insert("com.example.net".into(), Map::new());
+        deck.save(&cleared).map_err(|error| anyhow!("{error:?}"))?;
+        let text = fs::read_to_string(&path)?;
+        assert!(text.ends_with("[plugins.\"com.example.net\"]\n"), "{text}");
+        let mut without = cleared.clone();
+        without.plugins.remove("com.example.net");
+        assert!(deck.saved.same(&without));
+        Ok(())
+    }
+
+    #[test]
+    fn a_plugin_keys_typed_settings_load_back_as_saved() -> Result<()> {
+        let directory = scratch("typed-settings")?;
+        let path = directory.join("deck.toml");
+        fs::write(&path, EXAMPLE)?;
+        let mut deck = DeckFile::load(&path)?;
+        let mut edits = deck.saved.clone();
+        // One value of each field type: text, a whole number, a fraction,
+        // a switch, a choice and a file.
+        let typed = settings(serde_json::json!({
+            "site": "default",
+            "every": 15,
+            "ratio": 0.25,
+            "compact": false,
+            "kind": "wireless",
+            "api_key_file": "~/.config/baredeck/unifi-key",
+        }));
+        edits.keys[4] = Key::Plugin {
+            action: "com.divmode.unifi.clients".into(),
+            settings: typed.clone(),
+        };
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let Key::Plugin { settings, .. } = &DeckFile::load(&path)?.saved.keys[4] else {
+            bail!("key 5 is not a plugin key");
+        };
+        assert_eq!(*settings, typed);
+        assert!(settings["every"].is_i64() && settings["ratio"].is_f64());
         Ok(())
     }
 

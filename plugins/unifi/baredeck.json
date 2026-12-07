@@ -1,0 +1,47 @@
+{
+  "plugin": [
+    {
+      "name": "console",
+      "label": "Console",
+      "type": "text",
+      "placeholder": "https://192.168.1.1",
+      "help": "The UniFi console's address. It must start with https://."
+    },
+    {
+      "name": "api_key_file",
+      "label": "API key file",
+      "type": "file",
+      "placeholder": "~/.config/baredeck/unifi-key",
+      "help": "A file holding only the API key, made in UniFi Network under Settings, Control Plane, Integrations. The key itself stays out of deck.toml."
+    },
+    {
+      "name": "site",
+      "label": "Site",
+      "type": "text",
+      "placeholder": "default",
+      "help": "A site id or internal reference. Leave it empty for the default site."
+    },
+    {
+      "name": "certificate",
+      "label": "Certificate",
+      "type": "text",
+      "placeholder": "AB:CD:…",
+      "help": "Pins the console's certificate: its SHA-256 fingerprint. Leave it empty to trust the certificate the plugin meets first."
+    }
+  ],
+  "actions": {
+    "com.divmode.unifi.clients": [
+      {
+        "name": "kind",
+        "label": "Which clients",
+        "type": "choice",
+        "default": "all",
+        "options": [
+          { "value": "all", "label": "All" },
+          { "value": "wired", "label": "Wired" },
+          { "value": "wireless", "label": "Wireless" }
+        ]
+      }
+    ]
+  }
+}

@@ -27,10 +27,10 @@ use crate::{
 };
 use anyhow::Result;
 use gpui::{
-    AnyElement, AppContext, Bounds, ClickEvent, Context, Entity, Focusable, FontWeight, Hsla,
-    Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div,
-    img, prelude::*, px, relative, rgb, rgba,
+    AnyElement, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight,
+    Hsla, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ParentElement, Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle,
+    canvas, div, img, prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{
@@ -40,6 +40,10 @@ use super::{
     status::{self, Facts, File, Status},
     tray,
 };
+
+// A plugin key's settings as its plugin's `baredeck.json` describes them. A
+// child of this module, so it shares the panel's state and drawing.
+mod fields;
 
 const KEY: f32 = 108.;
 const GAP: f32 = 14.;
@@ -108,6 +112,10 @@ pub struct AppView {
     /// Plugin was picked for the selected key, which is not a plugin key
     /// yet: the panel lists the plugins' actions to choose from.
     picking_plugin: bool,
+    /// The text fields of the selected plugin key's settings, as its
+    /// plugin's `baredeck.json` describes them; made afresh from the edits
+    /// each time the panel shows another key or the edits are replaced.
+    field_inputs: Vec<fields::FieldInput>,
     /// Why there is no deck, when it stopped or could not start.
     deck_error: Option<String>,
     /// The error that stops this deck's token reaching T3 Code, if any; the
@@ -268,6 +276,7 @@ impl AppView {
             installed: None,
             listing: None,
             picking_plugin: false,
+            field_inputs: Vec::new(),
             deck_error: None,
             token_problem: None,
             settings: None,
@@ -332,6 +341,7 @@ impl AppView {
         self.measure(cx);
         self.installed = None;
         self.listing = None;
+        self.show_fields(cx);
     }
 
     /// Whether the key panel shows the plugin list: the selected key is a
@@ -368,6 +378,7 @@ impl AppView {
             )]
             let _ = this.update(cx, |app, cx| {
                 app.installed = Some(read);
+                app.show_fields(cx);
                 cx.notify();
             });
         }));
@@ -589,6 +600,7 @@ impl AppView {
             }
         };
         self.show_origin(cx);
+        self.show_fields(cx);
         self.use_edits(cx);
         // The selected key may have become a plugin key in the file.
         if self.installed.is_none() && self.listing.is_none() {
@@ -635,7 +647,10 @@ impl AppView {
             return None;
         };
         // The address takes effect once saved: an address being typed, such
-        // as :80 on the way to :8080, would otherwise get the token.
+        // as :80 on the way to :8080, would otherwise get the token. So do a
+        // plugin's settings for all its keys, which name its server and its
+        // key: https://192.168.1 on the way to https://192.168.1.1 is another
+        // server, which the plugin would send its key to.
         let origin = screen.file.config.origin.clone();
         Some(Config {
             keys: screen.edits.keys.clone(),
@@ -870,6 +885,8 @@ impl AppView {
         };
         change(&mut deck.edits);
         deck.notice = None;
+        // The key may have become another action's, with other fields.
+        self.show_fields(cx);
         self.use_edits(cx);
         self.refresh_images(Some(window), cx);
         cx.notify();
@@ -917,6 +934,7 @@ impl AppView {
         if let Some(deck) = self.deck() {
             deck.selected = (deck.selected != Some(index)).then_some(index);
             self.picking_plugin = false;
+            self.show_fields(cx);
             self.list_plugins(cx);
             cx.notify();
         }
@@ -977,6 +995,7 @@ impl AppView {
             }
         }
         if applied {
+            self.show_fields(cx);
             // A saved address takes effect now, not only when the deck.toml
             // thread next reads the file.
             self.use_edits(cx);
@@ -994,6 +1013,7 @@ impl AppView {
         deck.edits = deck.file.saved.clone();
         deck.notice = None;
         self.show_origin(cx);
+        self.show_fields(cx);
         self.use_edits(cx);
         self.show_pending(cx);
         self.refresh_images(Some(window), cx);
@@ -1187,7 +1207,7 @@ enum Emphasis {
 }
 
 fn pill(
-    id: (&'static str, usize),
+    id: impl Into<ElementId>,
     name: &str,
     pick: Pick,
     availability: Availability,
@@ -1248,7 +1268,7 @@ fn button(id: &'static str, name: &str, emphasis: Emphasis) -> gpui::Stateful<gp
 }
 
 fn switch(
-    id: &'static str,
+    id: impl Into<ElementId>,
     name: &str,
     turn: Turn,
     availability: Availability,
@@ -1939,7 +1959,7 @@ impl AppView {
                 "No plugins are installed. A plugin is a .sdPlugin folder; put it in {folder}."
             )));
         }
-        let mut position = 0;
+        let mut position: usize = 0;
         for plugin in installed {
             let runs = plugin.cannot_run.is_none();
             let availability = if editing == Availability::Enabled && runs {
@@ -2066,31 +2086,9 @@ impl AppView {
                 plugin_pill.on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.pick_plugin(cx)));
         }
         kinds = kinds.child(plugin_pill);
-        // A plugin key's settings, read-only until its plugin describes
-        // them (ADR 0006 decision 6).
-        let settings = match &key {
-            Key::Plugin { settings, .. } => {
-                let mut lines = div().flex().flex_col().gap(px(2.));
-                for (name, value) in settings {
-                    lines = lines.child(text(13., TEXT).child(format!("{name}: {value}")));
-                }
-                let note = if settings.is_empty() {
-                    "None in deck.toml. A plugin key's settings are edited in deck.toml for now."
-                } else {
-                    "Edited in deck.toml for now."
-                };
-                Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(label("Settings"))
-                        .child(lines)
-                        .child(text(13., MUTED).child(note)),
-                )
-            }
-            _ => None,
-        };
+        // A plugin key's settings: fields where its plugin describes them,
+        // and otherwise read-only (ADR 0006 decision 6).
+        let settings = self.render_key_settings(deck, index, cx);
         let plugins = self
             .shows_plugins()
             .then(|| self.render_plugin_list(index, action, availability, cx));
@@ -2187,10 +2185,16 @@ mod tests {
     #[derive(Default)]
     struct FakeDeck {
         origins: Vec<Option<String>>,
+        /// The plugins' settings for all their keys, in the config the deck
+        /// was last started with or told to use.
+        plugins: PluginSettings,
         reconnects: usize,
         received: Option<mpsc::UnboundedReceiver<Command>>,
         _state: Option<watch::Sender<deck::State>>,
     }
+
+    type PluginSettings =
+        std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
     impl FakeDeck {
         /// Takes in the commands sent since last time.
@@ -2200,11 +2204,20 @@ mod tests {
             };
             while let Ok(command) = received.try_recv() {
                 match command {
-                    Command::Use(config) => self.origins.push(config.origin),
+                    Command::Use(config) => {
+                        self.origins.push(config.origin);
+                        self.plugins = config.plugins;
+                    }
                     Command::Reconnect => self.reconnects += 1,
                     Command::Quit => {}
                 }
             }
+        }
+
+        /// The plugins' settings for all their keys that the deck uses now.
+        fn plugins(&mut self) -> PluginSettings {
+            self.receive();
+            self.plugins.clone()
         }
 
         /// The origin of every config the deck was started with or told to
@@ -2265,6 +2278,7 @@ mod tests {
                 let (running, received, state) = deck::Running::for_test();
                 let mut fake = started.borrow_mut();
                 fake.origins.push(config.origin);
+                fake.plugins = config.plugins;
                 fake.received = Some(received);
                 fake._state = Some(state);
                 Ok(running)
@@ -2529,6 +2543,128 @@ mod tests {
             same_key(&saved.saved.keys[0], &wanted),
             "{:?}",
             saved.saved.keys[0]
+        );
+    }
+
+    /// The edits' settings of key 1, and of plugin com.example.net for all
+    /// its keys.
+    fn edited_settings(
+        app: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+    ) -> (
+        serde_json::Map<String, serde_json::Value>,
+        serde_json::Map<String, serde_json::Value>,
+    ) {
+        app.read_with(cx, |app, _| {
+            let Screen::Deck(deck) = &app.screen else {
+                panic!("no deck on the screen");
+            };
+            let Key::Plugin { settings, .. } = &deck.edits.keys[0] else {
+                panic!("key 1 is not a plugin key");
+            };
+            let shared = deck
+                .edits
+                .plugins
+                .get("com.example.net")
+                .cloned()
+                .unwrap_or_default();
+            (settings.clone(), shared)
+        })
+    }
+
+    #[gpui::test]
+    fn a_plugin_keys_fields_are_edited_in_the_window_and_saved(cx: &mut TestAppContext) {
+        let path = scratch_deck("plugin-fields", None);
+        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
+        fs::write(folder.join("bin/net"), "").expect("write the plugin's program");
+        let manifest = serde_json::json!({
+            "Name": "Network",
+            "Version": "1.0.0",
+            "OS": [{ "Platform": crate::plugin::PLATFORM }],
+            "CodePath": "bin/net",
+            "Actions": [{ "UUID": "com.example.net.clients", "Name": "Clients" }],
+        });
+        fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
+        let fields = serde_json::json!({
+            "plugin": [
+                { "name": "console", "label": "Console", "type": "text" },
+                { "name": "every", "label": "Every", "type": "number", "min": 5, "max": 60 },
+            ],
+            "actions": { "com.example.net.clients": [
+                { "name": "kind", "label": "Which clients", "type": "choice", "default": "all",
+                  "options": [
+                      { "value": "all", "label": "All" },
+                      { "value": "wired", "label": "Wired" },
+                  ] },
+            ] },
+        });
+        fs::write(folder.join("baredeck.json"), fields.to_string()).expect("write baredeck.json");
+        let (app, cx, fake) = open(cx, &path);
+        click("back", cx);
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        click("key 1", cx);
+        click("Plugin", cx);
+        click("com.example.net.clients", cx);
+
+        // Unset, the default shows as chosen, so clicking it writes
+        // nothing; choosing another writes that.
+        click("field key.kind=All", cx);
+        assert_eq!(edited_settings(&app, cx).0.get("kind"), None);
+        click("field key.kind=Wired", cx);
+        click("field plugin.console", cx);
+        cx.simulate_input("https://10.0.0.1");
+        let (own, shared) = edited_settings(&app, cx);
+        assert_eq!(own.get("kind"), Some(&serde_json::json!("wired")));
+        assert_eq!(
+            shared.get("console"),
+            Some(&serde_json::json!("https://10.0.0.1"))
+        );
+        // A plugin-wide edit reaches the deck only once saved: a console
+        // address being typed is another server on the way.
+        assert_eq!(
+            fake.borrow_mut()
+                .plugins()
+                .get("com.example.net")
+                .and_then(|settings| settings.get("console")),
+            None
+        );
+
+        // A number that can't be used says why and changes nothing.
+        click("field plugin.every", cx);
+        cx.simulate_input("abc");
+        assert!(cx.debug_bounds("error plugin.every").is_some());
+        assert_eq!(edited_settings(&app, cx).1.get("every"), None);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("15");
+        assert_eq!(
+            edited_settings(&app, cx).1.get("every"),
+            Some(&serde_json::json!(15))
+        );
+
+        click("save", cx);
+        let text = fs::read_to_string(&path).expect("read the deck");
+        assert!(
+            text.contains(
+                r#"{ type = "plugin", action = "com.example.net.clients", settings = { kind = "wired" } }"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[plugins.\"com.example.net\"]\nconsole = \"https://10.0.0.1\"\nevery = 15\n"
+            ),
+            "{text}"
+        );
+        let saved = DeckFile::load(&path).expect("load the saved deck");
+        assert_eq!(
+            saved.saved.plugins["com.example.net"],
+            edited_settings(&app, cx).1
+        );
+        assert_eq!(
+            fake.borrow_mut().plugins()["com.example.net"].get("console"),
+            Some(&serde_json::json!("https://10.0.0.1"))
         );
     }
 }
