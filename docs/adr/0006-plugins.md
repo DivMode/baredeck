@@ -439,8 +439,9 @@ There were four ways to add integrations without growing the core:
         failed request again after 5 s, doubling to 60 s. The Grafana
         plugin reads alerting's request-and-answer HTTP API, so it polls
         too, by default once every 30 s and never more often than every
-        10 s: one request for each set of label matchers its firing-count
-        keys use, and one for all its rule keys, with the same backoff.
+        10 s, except at once on a press or for a new rule key: one request
+        for each set of label matchers its firing-count keys use, and one
+        for all its rule keys, with the same backoff.
     - **BareDeck protects the deck from any plugin.**
       - A face identical to the one shown is dropped before it is drawn.
       - A key is redrawn at most 10 times a second, and the whole deck at
@@ -481,7 +482,12 @@ There were four ways to add integrations without growing the core:
     thread; the plugin itself used 0.00 s of CPU and 3.2 MB;
   - the UniFi plugin polling a console (a fake one, over real TLS) used at
     most 10 ms of CPU a minute and a 2.6 MB footprint, whether the console
-    answered or not.
+    answered or not;
+  - the Grafana plugin with one firing-count key, answered every 30 s by a
+    local server, used under 10 ms of CPU a minute and a 3.3 MB footprint,
+    after 60 ms to start, most of it reading the system's trust store,
+    which it does again only when its plugin-wide settings change;
+    BareDeck's own cost was unchanged.
 - Anyone can publish a plugin from their own GitHub repository, and anyone
   can install it by its URL. BareDeck hosts no one else's code.
 - Native OpenAction plugins written for OpenDeck run without their HTML

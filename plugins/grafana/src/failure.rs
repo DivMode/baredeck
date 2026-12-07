@@ -39,13 +39,14 @@ pub enum Failure {
 
 impl Failure {
     /// Whether every other request would fail the same way, so the rest of
-    /// a round is skipped. A 403 is not: a token may read alert rules but
-    /// not alert instances, or the other way round, so it belongs to its
-    /// own request.
+    /// a round is skipped: Grafana away, its certificate refused, or the
+    /// token refused or missing. A 403 is not: a token may read alert
+    /// rules but not alert instances, or the other way round, so it
+    /// belongs to its own request.
     pub fn is_grafana_wide(&self) -> bool {
         matches!(
             self,
-            Self::Offline(_) | Self::Refused(401) | Self::NoToken(_)
+            Self::Offline(_) | Self::BadCert(_) | Self::Refused(401) | Self::NoToken(_)
         )
     }
 

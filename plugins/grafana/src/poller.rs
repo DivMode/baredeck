@@ -1,7 +1,7 @@
 //! The plugin's one poller. It holds every key on the deck and runs at most
 //! one round of requests at a time, on its own task, for the feeds that are
-//! due. With no keys there is no round, no client and no timer: it waits
-//! for the next event. It also times presses: a short one fetches the key's
+//! due. With no keys there is no round and no timer: it waits for the
+//! next event. It also times presses: a short one fetches the key's
 //! figure now, a long one opens the key's page in Grafana.
 
 use std::{
@@ -95,8 +95,10 @@ struct Poller<H> {
     keys: BTreeMap<String, Key>,
     /// `None` until the global settings arrive.
     config: Option<Result<Config, Failure>>,
-    /// The HTTP client, kept only while keys are on the deck, so its
-    /// connection pool's timer goes with them.
+    /// The HTTP client, built at the first round and dropped only when the
+    /// plugin-wide settings change: building one reads the system's trust
+    /// store. With no keys it sends nothing, and its idle connections close
+    /// by themselves.
     grafana: Option<Grafana>,
     token: Option<HeaderValue>,
     /// Reads the token file, across rounds.
@@ -214,20 +216,22 @@ impl<H: Host> Poller<H> {
         }
     }
 
-    /// No keys: the round in flight and the client go. The round's number
-    /// moves on, so an outcome it sent before it was stopped is dropped
-    /// rather than taken for the next round's.
+    /// No keys: the round in flight goes. The round's number moves on, so
+    /// an outcome it sent before it was stopped is dropped rather than
+    /// taken for the next round's. The client stays for the keys' return:
+    /// building one reads the system's trust store, tens of milliseconds
+    /// on this thread, and its idle connections close by themselves.
     fn stop(&mut self) {
         if let Some(round) = self.round.take() {
             round.abort();
         }
         self.rounds += 1;
-        self.grafana = None;
     }
 
     /// New settings: everything learned from the old ones is dropped.
     fn reconfigure(&mut self, config: Option<Result<Config, Failure>>) {
         self.stop();
+        self.grafana = None;
         self.token = None;
         self.schedule = Schedule::new(match &config {
             Some(Ok(config)) => config.interval,
@@ -265,6 +269,12 @@ impl<H: Host> Poller<H> {
         let due = self.schedule.plan(self.keys.values(), now).due;
         if due.is_empty() {
             return;
+        }
+        // A press is answered by this round; one during it, by the next.
+        for feed in &due {
+            if let Some(record) = self.schedule.records.get_mut(feed) {
+                record.forced = false;
+            }
         }
         let grafana = match &self.grafana {
             Some(grafana) => grafana.clone(),
@@ -341,7 +351,7 @@ impl<H: Host> Poller<H> {
                 } else {
                     record.failures + 1
                 },
-                forced: false,
+                forced: record.forced,
             };
             if matches!(result, Err(Failure::Refused(_) | Failure::NoToken(_))) {
                 // Read the token file again next time: it may have been
