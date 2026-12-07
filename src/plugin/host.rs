@@ -7,6 +7,8 @@
 //! web page) is refused, and only a plugin BareDeck has just started can
 //! register, once. A plugin that stops is started again after 1 s, 2 s, and
 //! so on up to 30 s; one whose keys have all gone is told so and stopped.
+//! One whose program a lookup finds replaced, as an update replaces it, is
+//! stopped, and the new program started at once.
 //!
 //! What plugins show reaches the deck through `faces`, at most 10 times a
 //! second for a key and 30 key faces a second for the deck. Faster updates
@@ -719,7 +721,13 @@ impl State {
         });
         for (uuid, plugin) in wanted {
             match self.plugins.get_mut(&uuid) {
-                Some(running) => running.plugin = plugin,
+                Some(running) => {
+                    let replaced = replaced(&running.plugin, &plugin);
+                    running.plugin = plugin;
+                    if replaced {
+                        self.restart(&uuid, now);
+                    }
+                }
                 None => {
                     self.plugins.insert(
                         uuid.clone(),
@@ -845,6 +853,39 @@ impl State {
             running.plugin.name,
             pause.as_secs()
         );
+        self.forget_run(uuid);
+    }
+
+    /// Plugin `uuid`'s program was replaced on disk, as an update replaces
+    /// it: the copy running is stopped, and the new one started at once.
+    fn restart(&mut self, uuid: &str, now: Instant) {
+        let run = self.number();
+        let Some(running) = self.plugins.get_mut(uuid) else {
+            return;
+        };
+        if let Some(stop) = running.stop.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only when the program has already exited"
+            )]
+            let _ = stop.send(());
+        }
+        running.pid = None;
+        running.failures = 0;
+        // Events of the old copy's run are stale from now on. A start still
+        // under way is stopped once it returns, and this one launched then.
+        running.run = run;
+        running.phase = Phase::Paused { until: now };
+        eprintln!(
+            "The plugin {} was replaced on disk; BareDeck starts version {}.",
+            running.plugin.name, running.plugin.version
+        );
+        self.forget_run(uuid);
+        self.launch(uuid, now);
+    }
+
+    /// What plugin `uuid`'s keys had from the run that stopped.
+    fn forget_run(&mut self, uuid: &str) {
         for instance in self.keys.iter_mut().flatten() {
             if instance.slot.plugin.uuid == uuid {
                 instance.pressed = false;
@@ -1294,6 +1335,14 @@ impl State {
     }
 }
 
+/// Whether `new`, the plugin as looked up again, is no longer the program
+/// `old` runs: another version, another program, or the program's file
+/// written since, as an update does. A lookup that finds the plugin as it
+/// was changes none of these.
+fn replaced(old: &Plugin, new: &Plugin) -> bool {
+    old.version != new.version || old.program != new.program || old.written != new.written
+}
+
 /// The key with `context`, when it belongs to plugin `uuid`: a plugin can only
 /// change its own keys.
 fn own_key<'a>(
@@ -1590,6 +1639,7 @@ mod tests {
             name: "Example".to_owned(),
             version: "1.2.0".to_owned(),
             program: Ok(PathBuf::from("unused")),
+            written: None,
             actions: BTreeMap::new(),
         })
     }
@@ -2074,6 +2124,56 @@ mod tests {
             "the socket stayed open"
         );
         drop(exit);
+        Ok(())
+    }
+
+    /// An update replaces a plugin's folder while the host runs the old
+    /// copy, whose files are then gone. Once a lookup finds the new one,
+    /// even of the same version, the old copy is stopped and the new one
+    /// started; a lookup that finds the plugin as it was leaves it running.
+    #[tokio::test]
+    async fn a_plugin_replaced_on_disk_is_stopped_and_the_new_one_started() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher, store()?);
+        let with = |plugin: Arc<Plugin>| {
+            let mut slot = slot("com.example.net.clients", json!({}));
+            slot.plugin = plugin;
+            keys(&[(3, slot)])
+        };
+        host.show(with(plugin()), BTreeMap::new(), Path::new(DECK));
+        let Fake {
+            mut socket,
+            stopped,
+            exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        assert_eq!(next(&mut socket).await?["event"], "willAppear");
+
+        // Found as it was: still connected, so a press reaches it.
+        host.show(with(plugin()), BTreeMap::new(), Path::new(DECK));
+        host.press(3, Press::Down);
+        assert_eq!(next(&mut socket).await?["event"], "keyDown");
+
+        // Its program written anew, by an update of the same version.
+        let updated = Plugin {
+            written: Some(std::time::SystemTime::UNIX_EPOCH),
+            ..Arc::into_inner(plugin()).context("a plugin of its own")?
+        };
+        host.show(with(Arc::new(updated)), BTreeMap::new(), Path::new(DECK));
+        time::timeout(WAIT, stopped)
+            .await
+            .context("the old copy was not stopped")?
+            .ok();
+        let Fake {
+            socket: mut new,
+            exit: new_exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut new).await?["event"], "deviceDidConnect");
+        assert_eq!(next(&mut new).await?["event"], "willAppear");
+        face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
+        drop((exit, new_exit));
         Ok(())
     }
 

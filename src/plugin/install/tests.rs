@@ -43,7 +43,7 @@ impl Drop for Scratch {
 
 /// What an archive built for a test holds.
 #[derive(Clone, Copy)]
-enum Entry<'a> {
+pub(crate) enum Entry<'a> {
     File(&'a [u8]),
     /// A file with the Unix mode 4777: executable, setuid and writable by
     /// anyone.
@@ -54,7 +54,7 @@ enum Entry<'a> {
 
 /// A zip archive of `entries`, written with the `zip` crate. Files are
 /// stored uncompressed, so a test can find and change their headers.
-fn archive(entries: &[(&str, Entry)]) -> Result<Vec<u8>> {
+pub(crate) fn archive(entries: &[(&str, Entry)]) -> Result<Vec<u8>> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     for (name, entry) in entries {
@@ -92,7 +92,7 @@ fn manifest(uuid: Option<&str>, code: serde_json::Value) -> String {
 
 /// A plugin that BareDeck can install and run, as an archive with
 /// `version` in its manifest and `extra` beside it.
-fn good(version: &str, extra: &[(&str, Entry)]) -> Result<Vec<u8>> {
+pub(crate) fn good(version: &str, extra: &[(&str, Entry)]) -> Result<Vec<u8>> {
     let mut text: serde_json::Value = serde_json::from_str(&manifest(
         Some("com.example.net"),
         json!({ "CodePath": "bin/net" }),
@@ -232,7 +232,7 @@ fn the_tag_is_escaped_in_the_address() {
     assert_eq!(url_component("plugin/1.0 rc#1"), "plugin%2F1.0%20rc%231");
 }
 
-fn release_of(assets: &[&str]) -> Result<Release> {
+pub(crate) fn release_of(assets: &[&str]) -> Result<Release> {
     // The shape GitHub documents for a release, with fields BareDeck
     // doesn't read.
     Ok(serde_json::from_value(json!({
