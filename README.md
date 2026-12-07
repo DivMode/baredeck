@@ -86,9 +86,14 @@ steps 2 and 3 for you.
      so macOS blocks it the first time when the archive came through a
      browser; allow it once in System Settings, Privacy & Security, "Open
      Anyway" ([Apple's instructions](https://support.apple.com/en-us/102445))
+   - Linux, by hand: the Linux archives on the releases page hold the
+     `baredeck` binary, with the first-party plugins in `plugins/` beside it.
+     Keep that folder next to the binary.
    - Any system, from crates.io: `cargo install --locked baredeck`
-     (`--locked` keeps the dependency versions CI tested)
-   - From a checkout: `cargo install --locked --path .`
+     (`--locked` keeps the dependency versions CI tested). This installs
+     BareDeck alone, without the first-party plugins (see
+     [Plugins](#plugins)).
+   - From a checkout: `cargo install --locked --path .`, also without them.
 
    Building with cargo needs the Xcode Command Line Tools on macOS, and on
    Linux `pkg-config`, `libudev-dev` and the X11, Wayland, xkbcommon,
@@ -457,6 +462,34 @@ says so once.
 Not yet supported: property inspectors. The design is
 [ADR 0006](docs/adr/0006-plugins.md).
 
+#### Plugins that come with BareDeck
+
+BareDeck's own plugins, today [UniFi](#unifi-plugin), come with it, built for
+the same system:
+
+- `BareDeck.app` (the cask, or the macOS archives) holds them in
+  `BareDeck.app/Contents/Resources/plugins`;
+- the Linux archives hold them in `plugins/` beside the binary;
+- the Homebrew formula (Linux) installs them in `share/baredeck/plugins`
+  under its prefix, beside `bin/`;
+- `cargo install` brings none: take the plugin folders from a release
+  archive on the [releases page](https://github.com/DivMode/baredeck/releases)
+  and copy them into the plugins folder, or build them from a checkout (as in
+  [UniFi plugin](#unifi-plugin)).
+
+Each time BareDeck opens, it copies each of them into the plugins folder
+when that plugin isn't installed, or the installed copy's `Version` is
+older, replacing the whole folder; it does this before it runs any plugin.
+An installed copy of the same or a newer version is left as it is, and so
+are a copy whose version isn't dotted numbers, a symbolic link to a folder
+of your own, and a copy whose manifest it can't read, which it says on
+standard error. So these plugins update with BareDeck, and a copy you built
+yourself with a newer version stays. A bundled plugin's folder you delete
+comes back the next time BareDeck opens; it runs only while a key names one
+of its actions. A copy installed from GitHub that a newer bundled version
+replaces loses its `baredeck-source.json`, and from then on updates with
+BareDeck.
+
 #### Installing and updating plugins
 
 A plugin published as a GitHub release installs from its repository:
@@ -512,8 +545,10 @@ its `baredeck.json`.
 | `com.divmode.unifi.gateway` | The gateway's state, CPU and memory use |
 | `com.divmode.unifi.devices` | Adopted devices online out of the total, led by how many the console cannot reach |
 
-Build it and install the program beside its manifest and `baredeck.json`
-(on Windows the program is `bin\baredeck-unifi.exe`):
+It comes with `BareDeck.app`, the Homebrew formula and the release archives
+(see [Plugins that come with BareDeck](#plugins-that-come-with-baredeck)).
+From a checkout, build it and install the program beside its manifest and
+`baredeck.json` (on Windows the program is `bin\baredeck-unifi.exe`):
 
 ```sh
 cargo build --release -p baredeck-unifi

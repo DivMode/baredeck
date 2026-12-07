@@ -150,6 +150,7 @@ fn run(path: PathBuf) -> Result<()> {
     let Some(_lock) = instance::lock()? else {
         bail!("BareDeck is already running");
     };
+    plugin::bundled::start();
     let (file, config) = ConfigFile::open(path)?;
     // Nothing sends commands or reads the state; the open sender keeps the
     // deck running.
