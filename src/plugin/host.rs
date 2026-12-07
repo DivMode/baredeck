@@ -434,6 +434,10 @@ struct State {
     events: mpsc::UnboundedSender<Event>,
     keys: [Option<Instance>; KEYS],
     plugins: HashMap<String, Running>,
+    /// Plugins whose start, which reads files and can block for as long as
+    /// a stalled volume does (ADR 0004), has not returned. Each is started
+    /// again only once it has, so a stuck start holds one thread.
+    starting: HashSet<String>,
     globals: BTreeMap<String, Map<String, Value>>,
     next: u64,
     limiter: Limiter,
@@ -456,6 +460,7 @@ impl State {
             events,
             keys: Default::default(),
             plugins: HashMap::new(),
+            starting: HashSet::new(),
             globals: BTreeMap::new(),
             next: 0,
             limiter: Limiter::default(),
@@ -632,6 +637,10 @@ impl State {
     }
 
     fn launch(&mut self, uuid: &str, now: Instant) {
+        // Its last start has not returned: it is started once that has.
+        if self.starting.contains(uuid) {
+            return;
+        }
         let run = self.number();
         let Some(running) = self.plugins.get_mut(uuid) else {
             return;
@@ -644,6 +653,7 @@ impl State {
         let events = self.events.clone();
         let port = self.port;
         let uuid = uuid.to_owned();
+        self.starting.insert(uuid.clone());
         // Reading the saved settings and starting a program read files, which
         // can block.
         tokio::task::spawn_blocking(move || {
@@ -775,6 +785,7 @@ impl State {
                 self.tell_overridden(&uuid);
             }
             Event::Launched { uuid, run, result } => {
+                self.starting.remove(&uuid);
                 let Some(running) = self
                     .plugins
                     .get_mut(&uuid)
@@ -957,11 +968,16 @@ impl State {
 
     /// The next time the host has something to do by itself.
     fn deadline(&self) -> Option<Instant> {
-        let plugins = self.plugins.values().map(|running| match running.phase {
-            Phase::Starting { since } => Some(since + REGISTER_WITHIN),
-            Phase::Paused { until } => Some(until),
-            Phase::Connected { .. } => None,
-        });
+        let plugins = self
+            .plugins
+            .iter()
+            .map(|(uuid, running)| match running.phase {
+                Phase::Starting { since } => Some(since + REGISTER_WITHIN),
+                // Due once its last start returns, which wakes the host.
+                Phase::Paused { .. } if self.starting.contains(uuid) => None,
+                Phase::Paused { until } => Some(until),
+                Phase::Connected { .. } => None,
+            });
         let alerts = self
             .keys
             .iter()
@@ -1636,6 +1652,74 @@ mod tests {
         }
         assert!(pauses[0] >= Duration::from_millis(900), "{pauses:?}");
         assert!(pauses[1] >= Duration::from_millis(1900), "{pauses:?}");
+        Ok(())
+    }
+
+    /// Turns of the scheduler, which never move the paused clock, for the
+    /// host to act on what it was told.
+    async fn settle() {
+        for _ in 0..1000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A start that never returns, as one reading a stalled volume's files
+    /// does (ADR 0004), holds one thread: the plugin is not started again
+    /// beside it, however long it takes, and is started again once it ends.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_stuck_on_the_disk_is_not_started_again_beside_it() -> Result<()> {
+        let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(std::sync::Mutex::new(released));
+        let launcher: Launcher = {
+            let starts = Arc::clone(&starts);
+            Arc::new(move |_: &Plugin, _: u16, _: &str| {
+                starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Blocks until the test releases it, or ends.
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "released or not, the start then fails"
+                )]
+                let _ = released
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                Err(anyhow!("the volume did not answer"))
+            })
+        };
+        let started = || starts.load(std::sync::atomic::Ordering::SeqCst);
+        let host = Host::with_launcher(launcher, store()?);
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+            Path::new(DECK),
+        );
+        // The start runs on a blocking thread, outside the paused clock.
+        time::timeout(WAIT, async {
+            while started() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .context("the plugin was not started")?;
+        // Ten minutes of registration timeouts and pauses.
+        for _ in 0..20 {
+            time::advance(Duration::from_secs(31)).await;
+            settle().await;
+        }
+        assert_eq!(started(), 1, "started again beside the stuck start");
+
+        // The stuck start ends: the plugin is started again.
+        release.send(())?;
+        time::timeout(WAIT, async {
+            while started() < 2 {
+                time::advance(Duration::from_secs(1)).await;
+                settle().await;
+            }
+        })
+        .await
+        .context("the plugin was not started again")?;
+        drop(release);
         Ok(())
     }
 

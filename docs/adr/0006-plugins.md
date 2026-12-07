@@ -174,9 +174,12 @@ There were four ways to add integrations without growing the core:
      replaced on the next save. A save the disk refuses is retried after
      1 s, doubling to 60 s. The deck file in a key's lookup is its absolute
      path, worked out without touching the file system. Reading the state
-     file has no time limit yet, so on a stalled volume the plugin does not
-     start until the read returns; that read gets a time limit, as
-     ADR 0004 asks, next.
+     file and starting the program happen on one blocking thread, off the
+     deck's loop. On a stalled volume that start may not return, and the
+     plugin is not started again until it does, so it holds one thread
+     however long the volume stalls; its keys show that it is not running.
+     A time limit on the state file alone would not help: the program is
+     read from beside it.
    - The state file is the one mutable settings store, an exception to
      ADR 0001 decision 3: it holds only what plugins write, which deck.toml
      must not (below), and the user's choices stay declarative in deck.toml.
@@ -366,7 +369,6 @@ There were four ways to add integrations without growing the core:
   caps and the logs (#43, #45, #46). Still to come within it:
   - SVG, in `setImage` data URLs and as manifest state images, image file
     paths in `setImage`, and `setAttention` (decisions 5 and 6);
-  - a time limit on reading the state file (decision 4's amendment);
   - the window's plugin list with each plugin's cost, making plugin keys in
     the window, and `baredeck.json` fields (decisions 6 and 11);
   - installing from GitHub (decision 9);
