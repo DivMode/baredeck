@@ -163,6 +163,7 @@ fn source() -> Source {
         &Repository {
             owner: "example".into(),
             name: "net".into(),
+            plugin: None,
         },
         &Release {
             tag_name: "v1.2.0".into(),
@@ -183,6 +184,7 @@ fn a_repository_is_read_in_the_forms_github_gives_it() -> Result<()> {
     let repository = |owner: &str, name: &str| Repository {
         owner: owner.into(),
         name: name.into(),
+        plugin: None,
     };
     for (argument, tag) in [
         ("github.com/divmode/net-plugin", None),
@@ -227,6 +229,53 @@ fn a_repository_is_read_in_the_forms_github_gives_it() -> Result<()> {
 }
 
 #[test]
+fn an_address_may_name_one_plugin_of_the_release() -> Result<()> {
+    let grafana = || Repository {
+        owner: "DivMode".into(),
+        name: "baredeck".into(),
+        plugin: Some("com.divmode.grafana".into()),
+    };
+    for (argument, tag) in [
+        ("github.com/DivMode/baredeck/com.divmode.grafana", None),
+        (
+            "https://github.com/DivMode/baredeck/com.divmode.grafana/",
+            None,
+        ),
+        ("github.com/DivMode/baredeck.git/com.divmode.grafana", None),
+        (
+            "github.com/DivMode/baredeck/com.divmode.grafana@v0.5.0",
+            Some("v0.5.0"),
+        ),
+    ] {
+        assert_eq!(
+            parse(argument)?,
+            (grafana(), tag.map(Into::into)),
+            "{argument}"
+        );
+    }
+    assert_eq!(
+        parse("github.com/o/r/Com.Example_2.net-plugin")?
+            .0
+            .plugin
+            .as_deref(),
+        Some("Com.Example_2.net-plugin")
+    );
+    // Not a reverse-DNS UUID, or more after it.
+    for argument in [
+        "github.com/divmode/net-plugin/grafana",
+        "github.com/divmode/net-plugin/.git",
+        "github.com/divmode/net-plugin/com..grafana",
+        "github.com/divmode/net-plugin/com.grafana.",
+        "github.com/divmode/net-plugin/com.divmode.grafana/x",
+        "github.com/divmode/net-plugin/com.divmode grafana",
+        "github.com/divmode/net-plugin//",
+    ] {
+        assert!(parse(argument).is_err(), "{argument} was accepted");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_tag_is_escaped_in_the_address() {
     assert_eq!(url_component("v1.2.0"), "v1.2.0");
     assert_eq!(url_component("plugin/1.0 rc#1"), "plugin%2F1.0%20rc%231");
@@ -253,6 +302,14 @@ pub(crate) fn release_of(assets: &[&str]) -> Result<Release> {
 
 #[test]
 fn the_asset_is_the_one_plugin_file_or_else_the_one_zip() -> Result<()> {
+    // A repository named without a plugin, as every one was before.
+    fn choose_asset(release: &Release) -> Result<&Asset> {
+        super::choose_asset(
+            release,
+            &parse("github.com/example/net")?.0,
+            Some("aarch64-apple-darwin"),
+        )
+    }
     let chosen = |assets: &[&str]| -> Result<String> {
         let release = release_of(assets)?;
         Ok(choose_asset(&release)?.name.clone())
@@ -290,6 +347,255 @@ fn the_asset_is_the_one_plugin_file_or_else_the_one_zip() -> Result<()> {
             assert!(error.contains("none"), "{error}");
         }
     }
+    Ok(())
+}
+
+/// The `.streamDeckPlugin` files a BareDeck release carries: each of
+/// `plugins` for each of the four released targets, beside the archives.
+fn first_party(plugins: &[&str]) -> Vec<String> {
+    let mut names = vec![
+        "baredeck-0.5.0-aarch64-apple-darwin.tar.gz".to_owned(),
+        "sha256sums.txt".to_owned(),
+    ];
+    for plugin in plugins {
+        for target in [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ] {
+            names.push(format!("{plugin}-{target}.streamDeckPlugin"));
+        }
+    }
+    names
+}
+
+#[test]
+fn a_release_of_several_plugins_gives_the_named_one_for_this_system() -> Result<()> {
+    let choose = |address: &str, assets: &[String], target: Option<&str>| -> Result<String> {
+        let names: Vec<&str> = assets.iter().map(String::as_str).collect();
+        let release = release_of(&names)?;
+        let repository = parse(address)?.0;
+        Ok(choose_asset(&release, &repository, target)?.name.clone())
+    };
+    let error = |address: &str, assets: &[String], target: Option<&str>| -> Result<String> {
+        match choose(address, assets, target) {
+            Ok(name) => bail!("{address} chose {name}"),
+            Err(error) => Ok(error.to_string()),
+        }
+    };
+    let both = first_party(&["com.divmode.grafana", "com.divmode.unifi"]);
+    for target in [
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+    ] {
+        assert_eq!(
+            choose(
+                "github.com/DivMode/baredeck/com.divmode.unifi",
+                &both,
+                Some(target)
+            )?,
+            format!("com.divmode.unifi-{target}.streamDeckPlugin")
+        );
+    }
+    // Several plugins, none named: the error says how to name one.
+    let said = error(
+        "github.com/DivMode/baredeck",
+        &both,
+        Some("x86_64-apple-darwin"),
+    )?;
+    assert!(
+        said.contains("several plugins")
+            && said.contains("as in github.com/DivMode/baredeck/com.divmode.grafana."),
+        "{said}"
+    );
+    // One plugin, every target, none named: the one for this system.
+    assert_eq!(
+        choose(
+            "github.com/DivMode/baredeck",
+            &first_party(&["com.divmode.grafana"]),
+            Some("aarch64-unknown-linux-gnu")
+        )?,
+        "com.divmode.grafana-aarch64-unknown-linux-gnu.streamDeckPlugin"
+    );
+    // A plugin the release doesn't hold.
+    let said = error(
+        "github.com/DivMode/baredeck/com.divmode.t3code",
+        &both,
+        Some("aarch64-apple-darwin"),
+    )?;
+    assert!(
+        said.contains("has no file for the plugin com.divmode.t3code"),
+        "{said}"
+    );
+    // Only other systems' files.
+    let macs = [
+        "com.divmode.grafana-aarch64-apple-darwin.streamDeckPlugin".to_owned(),
+        "com.divmode.grafana-x86_64-apple-darwin.streamDeckPlugin".to_owned(),
+    ];
+    for address in [
+        "github.com/DivMode/baredeck",
+        "github.com/DivMode/baredeck/com.divmode.grafana",
+    ] {
+        let said = error(address, &macs, Some("x86_64-unknown-linux-gnu"))?;
+        assert!(
+            said.contains("none of its 2 ends in -x86_64-unknown-linux-gnu.streamDeckPlugin"),
+            "{address}: {said}"
+        );
+        let said = error(address, &macs, None)?;
+        assert!(
+            said.contains("BareDeck's releases name none for"),
+            "{address}: {said}"
+        );
+    }
+    // A third party's one file named for its plugin, the UUID given.
+    assert_eq!(
+        choose(
+            "github.com/example/net/com.example.net",
+            &["com.example.net.streamDeckPlugin".to_owned()],
+            Some("aarch64-apple-darwin")
+        )?,
+        "com.example.net.streamDeckPlugin"
+    );
+    // No plugin file left for this system: the release's one .zip.
+    assert_eq!(
+        choose(
+            "github.com/example/net",
+            &[
+                "net-mac.streamDeckPlugin".to_owned(),
+                "net-linux.streamDeckPlugin".to_owned(),
+                "net.zip".to_owned()
+            ],
+            Some("aarch64-apple-darwin")
+        )?,
+        "net.zip"
+    );
+    // This build's own target is one the releases are named for.
+    assert!(target().is_some());
+    Ok(())
+}
+
+/// A release whose files are archives held in memory, as GitHub would
+/// serve them: each a name and its bytes.
+struct Files(Vec<(String, Vec<u8>)>);
+
+impl Fetch for Files {
+    fn release(&self, _: &Repository, _: Option<&str>) -> Result<Release> {
+        let names: Vec<&str> = self.0.iter().map(|(name, _)| name.as_str()).collect();
+        release_of(&names)
+    }
+
+    fn download(&self, asset: &Asset) -> Result<Vec<u8>> {
+        self.0
+            .iter()
+            .find(|(name, _)| *name == asset.name)
+            .map(|(_, bytes)| bytes.clone())
+            .with_context(|| format!("the release has no {}", asset.name))
+    }
+}
+
+/// A plugin archive whose folder is `<folder>.sdPlugin` and whose manifest
+/// declares `uuid`.
+fn plugin_archive(folder: &str, uuid: &str) -> Result<Vec<u8>> {
+    let text = manifest(Some(uuid), json!({ "CodePath": "bin/net" }));
+    archive(&[
+        (
+            &format!("{folder}.sdPlugin/manifest.json"),
+            Entry::File(text.as_bytes()),
+        ),
+        (&format!("{folder}.sdPlugin/bin/net"), Entry::File(b"")),
+    ])
+}
+
+#[test]
+fn the_named_plugin_installs_and_updates_from_a_release_of_several() -> Result<()> {
+    let plugins = Scratch::new("several")?;
+    let ours = target().context("no release target for this system")?;
+    let mut files = Vec::new();
+    for uuid in ["com.divmode.grafana", "com.divmode.unifi"] {
+        for target in [ours, "riscv64gc-unknown-linux-gnu"] {
+            files.push((
+                format!("{uuid}-{target}.streamDeckPlugin"),
+                plugin_archive(uuid, uuid)?,
+            ));
+        }
+    }
+    let fetch = Files(files);
+    let (repository, tag) = parse("github.com/DivMode/baredeck/com.divmode.unifi")?;
+    let mut offer = look_up(&fetch, &plugins.0, repository, tag.as_deref(), None)?;
+    assert_eq!(offer.checked.uuid, "com.divmode.unifi");
+    assert_eq!(
+        offer.asset.name,
+        format!("com.divmode.unifi-{ours}.streamDeckPlugin")
+    );
+    let folder = offer.write(Kind::Install)?;
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(folder.join(SOURCE))?)?;
+    assert_eq!(record["repository"], "github.com/DivMode/baredeck");
+    assert_eq!(record["plugin"], "com.divmode.unifi");
+    // An update takes the same plugin from the latest release.
+    let repository = recorded(&plugins.0, "com.divmode.unifi")?;
+    let offer = look_up(
+        &fetch,
+        &plugins.0,
+        repository,
+        None,
+        Some("com.divmode.unifi"),
+    )?;
+    assert_eq!(
+        offer.asset.name,
+        format!("com.divmode.unifi-{ours}.streamDeckPlugin")
+    );
+    assert_eq!(offer.kind(), Kind::Update);
+    Ok(())
+}
+
+#[test]
+fn a_file_named_for_one_plugin_that_holds_another_is_refused() -> Result<()> {
+    let plugins = Scratch::new("mislabelled")?;
+    let ours = target().context("no release target for this system")?;
+    // Named for com.example.net, but its folder and manifest are another
+    // plugin's: it passes the archive's own checks.
+    let fetch = Files(vec![(
+        format!("com.example.net-{ours}.streamDeckPlugin"),
+        plugin_archive("com.example.other", "com.example.other")?,
+    )]);
+    let (repository, tag) = parse("github.com/example/net/com.example.net")?;
+    let error = look_up(&fetch, &plugins.0, repository, tag.as_deref(), None)
+        .err()
+        .context("another plugin was offered")?;
+    assert!(
+        format!("{error:#}").contains("holds the plugin com.example.other, not com.example.net"),
+        "{error:#}"
+    );
+    // Without a plugin in the address it is offered, as any release's one
+    // file is.
+    let (repository, tag) = parse("github.com/example/net")?;
+    let offer = look_up(&fetch, &plugins.0, repository, tag.as_deref(), None)?;
+    assert_eq!(offer.checked.uuid, "com.example.other");
+    assert_eq!(plugins.names()?, Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn a_source_record_from_before_the_plugin_field_still_reads() -> Result<()> {
+    let plugins = Scratch::new("old-record")?;
+    let folder = plugins.0.join("com.example.net.sdPlugin");
+    fs::create_dir_all(&folder)?;
+    fs::write(
+        folder.join(SOURCE),
+        r#"{
+  "repository": "github.com/example/net",
+  "tag": "v1.2.0",
+  "asset": "net.streamDeckPlugin",
+  "installed": "2026-12-01T10:00:00Z"
+}"#,
+    )?;
+    assert_eq!(
+        recorded(&plugins.0, "com.example.net")?,
+        parse("github.com/example/net")?.0
+    );
     Ok(())
 }
 
@@ -591,6 +897,8 @@ fn a_plugin_installs_with_its_program_runnable_and_where_it_came_from() -> Resul
     assert_eq!(record["repository"], "github.com/example/net");
     assert_eq!(record["tag"], "v1.2.0");
     assert_eq!(record["asset"], "net.streamDeckPlugin");
+    // An address without a plugin writes the record as before.
+    assert_eq!(record.get("plugin"), None);
     // An RFC 3339 time, read back by T3 Code's own parser, of about now.
     let installed = record["installed"]
         .as_str()

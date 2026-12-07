@@ -1,6 +1,7 @@
 //! Installing and updating a plugin from a GitHub release (ADR 0006
-//! decision 9): `baredeck plugin install github.com/<owner>/<repo>[@<tag>]`
-//! and `baredeck plugin update <plugin uuid>`, which run in the command's
+//! decision 9): `baredeck plugin install
+//! github.com/<owner>/<repo>[/<plugin uuid>][@<tag>]` and `baredeck plugin
+//! update <plugin uuid>`, which run in the command's
 //! own process, and the same from the window's Settings screen, which runs
 //! each step on a thread of its own, only while the user installs. Both
 //! take every step from here: `parse` or `recorded`, then `look_up`, then
@@ -49,7 +50,8 @@ your network and your other programs, as it would under OpenDeck or Elgato's app
 Install it only if you trust where it comes from.";
 
 /// `baredeck plugin install`: installs the plugin in a GitHub repository's
-/// latest release, or the release tagged `@<tag>`, once the user confirms.
+/// latest release, or the release tagged `@<tag>`, or the plugin the address
+/// names from a release that holds several, once the user confirms.
 pub fn install(argument: &str) -> Result<()> {
     let (repository, tag) = parse(argument)?;
     let directory = super::directory()?;
@@ -117,13 +119,20 @@ pub fn recorded(directory: &Path, uuid: &str) -> Result<Repository> {
             return Err(error).with_context(|| format!("read {}", folder.join(SOURCE).display()));
         }
     };
-    let (repository, _) = parse(&recorded.repository)
-        .with_context(|| format!("the repository recorded in {SOURCE}"))?;
+    // The plugin the install's address named, if any, so the same one is
+    // taken from a release that holds several.
+    let address = match &recorded.plugin {
+        Some(plugin) => format!("{}/{plugin}", recorded.repository),
+        None => recorded.repository,
+    };
+    let (repository, _) =
+        parse(&address).with_context(|| format!("the repository recorded in {SOURCE}"))?;
     Ok(repository)
 }
 
 /// Looks up the latest release of `repository`, or the one tagged `tag`,
-/// downloads its asset and checks the archive, writing nothing. With
+/// downloads its asset and checks the archive, writing nothing. When the
+/// address named a plugin, the archive must hold that plugin; with
 /// `replacing`, the release must hold that plugin, as an update's must. The
 /// offer knows whether the plugin is in the plugins folder `directory`
 /// already, and its version there.
@@ -135,8 +144,18 @@ pub fn look_up(
     replacing: Option<&str>,
 ) -> Result<Offer> {
     let release = fetch.release(&repository, tag)?;
-    let asset = choose_asset(&release)?.clone();
+    let asset = choose_asset(&release, &repository, target())?.clone();
     let checked = check(fetch.download(&asset)?)?;
+    if let Some(plugin) = &repository.plugin {
+        ensure!(
+            checked.uuid == *plugin,
+            "{} in the release {} of {} holds the plugin {}, not {plugin}, which the address names, so BareDeck doesn't install it.",
+            asset.name,
+            release.tag_name,
+            repository.id(),
+            checked.uuid
+        );
+    }
     if let Some(uuid) = replacing {
         ensure!(
             checked.uuid == uuid,
@@ -300,11 +319,14 @@ impl Offer {
     }
 }
 
-/// A GitHub repository.
+/// A GitHub repository, and the plugin to take from a release of it that
+/// holds several, when the address names one.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Repository {
     owner: String,
     name: String,
+    /// The plugin's UUID, from `github.com/<owner>/<repo>/<plugin uuid>`.
+    plugin: Option<String>,
 }
 
 impl Repository {
@@ -314,14 +336,15 @@ impl Repository {
     }
 }
 
-/// The repository, and the release tag when one is named, in `argument`:
-/// `github.com/<owner>/<repo>`, which may start with `https://` and end
-/// with `.git` or `/`, then `@<tag>`.
+/// The repository, with the plugin when one is named, and the release tag
+/// when one is named, in `argument`: `github.com/<owner>/<repo>`, which may
+/// start with `https://` and whose `<repo>` may end with `.git`, then
+/// `/<plugin uuid>` and `/`, then `@<tag>`.
 pub fn parse(argument: &str) -> Result<(Repository, Option<String>)> {
     let refuse = || {
         anyhow!(
             "{argument:?} is not a GitHub repository. Give it as github.com/<owner>/<repo>, \
-             optionally followed by @<tag>."
+             optionally followed by /<plugin UUID> and @<tag>."
         )
     };
     // Neither an owner nor a repository has an @ in its name, so the first
@@ -336,8 +359,13 @@ pub fn parse(argument: &str) -> Result<(Repository, Option<String>)> {
     let path = path.strip_prefix("https://").unwrap_or(path);
     let path = path.strip_prefix("github.com/").ok_or_else(refuse)?;
     let path = path.strip_suffix('/').unwrap_or(path);
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, name) = path.split_once('/').ok_or_else(refuse)?;
+    let mut parts = path.split('/');
+    let (Some(owner), Some(name), plugin, None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(refuse());
+    };
+    let name = name.strip_suffix(".git").unwrap_or(name);
     // GitHub's rules: letters, digits, `-`, `_` and `.`, and never `.` or
     // `..` alone, which would change the address's path.
     let allowed = |part: &str| {
@@ -347,13 +375,20 @@ pub fn parse(argument: &str) -> Result<(Repository, Option<String>)> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
     };
-    if !allowed(owner) || !allowed(name) {
+    // A plugin's UUID is reverse-DNS, such as `com.divmode.grafana`: the
+    // same characters, in at least two parts between dots, none empty. So
+    // a path such as `/releases` is still not an address.
+    let reverse_dns = |part: &str| {
+        allowed(part) && part.contains('.') && part.split('.').all(|label| !label.is_empty())
+    };
+    if !allowed(owner) || !allowed(name) || plugin.is_some_and(|plugin| !reverse_dns(plugin)) {
         return Err(refuse());
     }
     Ok((
         Repository {
             owner: owner.to_owned(),
             name: name.to_owned(),
+            plugin: plugin.map(str::to_owned),
         },
         tag,
     ))
@@ -374,17 +409,47 @@ pub struct Asset {
     size: u64,
 }
 
-/// The asset to install: the release's one `.streamDeckPlugin`, or else its
-/// one `.zip`.
-fn choose_asset(release: &Release) -> Result<&Asset> {
+/// The asset to install from `release` of `repository`, on the system
+/// whose target triple is `target`. Among the release's `.streamDeckPlugin`
+/// files: when the address names a plugin, only `<uuid>.streamDeckPlugin`
+/// and `<uuid>-*.streamDeckPlugin`; then, when more than one is left, only
+/// those ending `-<target>.streamDeckPlugin`, as BareDeck's own releases name
+/// each first-party plugin's file for each system. Exactly one left is the
+/// asset, or else the release's one `.zip`. Names compare ignoring case.
+fn choose_asset<'a>(
+    release: &'a Release,
+    repository: &Repository,
+    target: Option<&str>,
+) -> Result<&'a Asset> {
+    const PLUGIN: &str = ".streamDeckPlugin";
     let ending = |end: &str| -> Vec<&Asset> {
         release
             .assets
             .iter()
-            .filter(|asset| asset.name.to_lowercase().ends_with(end))
+            .filter(|asset| ends_with_ignoring_case(&asset.name, end))
             .collect()
     };
-    if let [asset] = ending(".streamdeckplugin")[..] {
+    let mut plugins = ending(PLUGIN);
+    if let Some(uuid) = &repository.plugin {
+        plugins.retain(|asset| {
+            match (asset.name.get(..uuid.len()), asset.name.get(uuid.len()..)) {
+                (Some(start), Some(rest)) => {
+                    start.eq_ignore_ascii_case(uuid)
+                        && (rest.eq_ignore_ascii_case(PLUGIN) || rest.starts_with('-'))
+                }
+                _ => false,
+            }
+        });
+    }
+    let named = plugins.len();
+    let ours = target.map(|target| format!("-{target}{PLUGIN}"));
+    if named > 1 {
+        plugins.retain(|asset| {
+            ours.as_deref()
+                .is_some_and(|ours| ends_with_ignoring_case(&asset.name, ours))
+        });
+    }
+    if let [asset] = plugins[..] {
         return Ok(asset);
     }
     if let [asset] = ending(".zip")[..] {
@@ -395,8 +460,36 @@ fn choose_asset(release: &Release) -> Result<&Asset> {
         .iter()
         .map(|asset| asset.name.as_str())
         .collect();
+    let why = match (&repository.plugin, &ours) {
+        (Some(uuid), _) if named == 0 => format!(
+            "has no file for the plugin {uuid}, named {uuid}{PLUGIN} or {uuid}-<target>{PLUGIN}"
+        ),
+        (_, Some(ours)) if named > 1 && plugins.is_empty() => {
+            format!("has no {PLUGIN} file for this system: none of its {named} ends in {ours}")
+        }
+        (_, None) if named > 1 => format!(
+            "has no {PLUGIN} file for this system: BareDeck's releases name none for {} on {}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+        (None, Some(ours)) if plugins.len() > 1 => {
+            // An example from the first file: its name without the target.
+            let name = &plugins[0].name;
+            let example = name
+                .len()
+                .checked_sub(ours.len())
+                .and_then(|end| name.get(..end))
+                .unwrap_or("<plugin UUID>");
+            format!(
+                "holds several plugins for this system. Name the one to install after the \
+                 repository, as in {}/{example}",
+                repository.id()
+            )
+        }
+        _ => "has no single .streamDeckPlugin or .zip file to install".to_owned(),
+    };
     bail!(
-        "The release {} has no single .streamDeckPlugin or .zip file to install. Its files: {}.",
+        "The release {} {why}. Its files: {}.",
         release.tag_name,
         if names.is_empty() {
             "none".to_owned()
@@ -404,6 +497,27 @@ fn choose_asset(release: &Release) -> Result<&Asset> {
             names.join(", ")
         }
     )
+}
+
+/// Whether `name` ends with `end`, ignoring the case of ASCII letters.
+fn ends_with_ignoring_case(name: &str, end: &str) -> bool {
+    name.len() >= end.len()
+        && name.as_bytes()[name.len() - end.len()..].eq_ignore_ascii_case(end.as_bytes())
+}
+
+/// The target triple BareDeck's releases name this system's files with,
+/// `<uuid>-<target>.streamDeckPlugin`, as built: `None` where BareDeck has
+/// no name for it, so no such file is ever taken as this system's.
+fn target() -> Option<&'static str> {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => Some("aarch64-apple-darwin"),
+        ("x86_64", "macos") => Some("x86_64-apple-darwin"),
+        ("x86_64", "linux") => Some("x86_64-unknown-linux-gnu"),
+        ("aarch64", "linux") => Some("aarch64-unknown-linux-gnu"),
+        ("x86_64", "windows") => Some("x86_64-pc-windows-msvc"),
+        ("aarch64", "windows") => Some("aarch64-pc-windows-msvc"),
+        _ => None,
+    }
 }
 
 /// Where releases and their files come from: GitHub, or a test's own.
@@ -854,6 +968,10 @@ fn done(offer: &Offer, installed: &Path, kind: Kind) {
 #[derive(Debug, Serialize, Deserialize)]
 struct Source {
     repository: String,
+    /// The plugin the address named, so `update` takes the same one from a
+    /// release that holds several. Absent from records written before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin: Option<String>,
     tag: String,
     asset: String,
     /// When it was installed, in RFC 3339.
@@ -864,6 +982,7 @@ impl Source {
     fn new(repository: &Repository, release: &Release, asset: &Asset) -> Self {
         Self {
             repository: repository.id(),
+            plugin: repository.plugin.clone(),
             tag: release.tag_name.clone(),
             asset: asset.name.clone(),
             installed: utc(now_seconds()),

@@ -1,8 +1,9 @@
 name: release
 
 # A `v*` tag releases baredeck: BareDeck.app for macOS and binaries for
-# Linux on a GitHub release (the DivMode Homebrew tap installs those), then
-# the crate on crates.io through trusted publishing, so no registry token is
+# Linux on a GitHub release (the DivMode Homebrew tap installs those), with
+# each first-party plugin for each target as <UUID>-<target>.streamDeckPlugin,
+# then the crate on crates.io through trusted publishing, so no registry token is
 # stored anywhere. crates.io accepts only this workflow file, in this repository,
 # running in the `release` environment, which only `v*` tags may use.
 #
@@ -114,6 +115,22 @@ jobs:
             cp "target/${{ matrix.target }}/release/$(basename "$code")" "$folder/$code"
           done
           echo "PLUGINS=$plugins" >> "$GITHUB_ENV"
+      # Each plugin's folder also goes on the release by itself, as
+      # <UUID>-<target>.streamDeckPlugin, for `cargo install` users and
+      # OpenDeck: a zip whose one top-level entry is <UUID>.sdPlugin/, as
+      # Elgato's and OpenDeck's tools make it, keeping the program's
+      # executable bit. `baredeck plugin install
+      # github.com/DivMode/baredeck/<UUID>` takes the file for its own system
+      # (ADR 0006 decision 9).
+      - name: Plugin files
+        run: |
+          files="$RUNNER_TEMP/plugin-files"
+          mkdir "$files"
+          for folder in "$PLUGINS"/*.sdPlugin; do
+            uuid=$(basename "$folder" .sdPlugin)
+            (cd "$PLUGINS" && zip -q -r -X "$files/$uuid-${{ matrix.target }}.streamDeckPlugin" "$uuid.sdPlugin")
+          done
+          echo "PLUGIN_FILES=$files" >> "$GITHUB_ENV"
       # On macOS the program ships as BareDeck.app; the command is its
       # Contents/MacOS/baredeck. It is signed with the project's own
       # self-signed identity ("BareDeck code signing", in the MACOS_SIGNING_*
@@ -194,9 +211,35 @@ jobs:
               codesign -d -r- "$program" 2>&1 | grep -F 'certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
             fi
           done
+      # The same from each .streamDeckPlugin, unzipped as an installer
+      # would: its one top-level entry is the folder named for the plugin,
+      # whose manifest has that UUID and whose program is executable and
+      # built for this target.
+      - name: Check the plugin files
+        run: |
+          check="$RUNNER_TEMP/check-files"
+          mkdir "$check"
+          for manifest in plugins/*/manifest.json; do
+            uuid=$(jq -er .UUID "$manifest")
+            file="$PLUGIN_FILES/$uuid-${{ matrix.target }}.streamDeckPlugin"
+            unzipped="$check/$uuid"
+            mkdir "$unzipped"
+            unzip -q "$file" -d "$unzipped"
+            top=$(ls -A "$unzipped")
+            test "$top" = "$uuid.sdPlugin" || { echo "$file holds $top, where it should hold only $uuid.sdPlugin"; exit 1; }
+            folder="$unzipped/$uuid.sdPlugin"
+            declared=$(jq -er .UUID "$folder/manifest.json")
+            test "$declared" = "$uuid" || { echo "$file's manifest has the UUID $declared, not $uuid"; exit 1; }
+            code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
+            program="$folder/$code"
+            test -x "$program" || { echo "$file: $code is missing or not executable"; exit 1; }
+            description=$(file -b "$program")
+            echo "$file: $code: $description"
+            grep -Eq "^${{ matrix.executable }}" <<< "$description" || { echo "$file: $code is not built for ${{ matrix.target }}"; exit 1; }
+          done
       - name: Upload to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release upload "$TAG" "$ARCHIVE"
+        run: gh release upload "$TAG" "$ARCHIVE" "$PLUGIN_FILES"/*.streamDeckPlugin
 
   # crates.io installs resolve dependencies afresh unless the user passes
   # --locked: check that such an install still builds on Linux.
@@ -226,8 +269,8 @@ jobs:
     steps:
       - name: Checksums, then publish the release
         run: |
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.tar.gz' --dir assets
-          (cd assets && sha256sum *.tar.gz > sha256sums.txt)
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern '*.tar.gz' --pattern '*.streamDeckPlugin' --dir assets
+          (cd assets && sha256sum -- *.tar.gz *.streamDeckPlugin > sha256sums.txt)
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" assets/sha256sums.txt
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 

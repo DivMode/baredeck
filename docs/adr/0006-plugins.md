@@ -434,6 +434,29 @@ There were four ways to add integrations without growing the core:
      the window can't update a plugin a key is using, and says, as the
      command does, to quit BareDeck first. Stopping the plugin before the
      write would lift this; it waits until a Windows user needs it.
+   - Amended: a release may hold several plugins. The address may name one
+     after the repository, `github.com/<owner>/<repo>[/<plugin uuid>][@<tag>]`,
+     the UUID reverse-DNS (letters, digits, `-` and `_`, in two or more
+     parts between dots). Of the release's `.streamDeckPlugin` files, a
+     named plugin keeps only `<uuid>.streamDeckPlugin` and `<uuid>-*`; when
+     more than one is left, only those ending in `-<target>.streamDeckPlugin`,
+     where the target triple is this build's, mapped from its architecture
+     and system for the four released targets and Windows on x86_64 and
+     aarch64; a system with no mapping matches none. Exactly one left is
+     installed, or else the release's one `.zip`; otherwise the error lists
+     the files, and says to name a plugin when several are left for this
+     system. A release with one `.streamDeckPlugin`, as third-party ones
+     have, installs as before. The archive must hold the plugin the address
+     names, or it is refused before the user is asked. `baredeck-source.json`
+     records that plugin as `plugin` (absent when none was named, so older
+     records still read), and `update` takes the same one. BareDeck's own
+     release workflow zips each first-party plugin's folder, as laid out for
+     the archives (decision 7's amendment), into
+     `<UUID>-<target>.streamDeckPlugin` for each target, with one top-level
+     entry, `<UUID>.sdPlugin/`, and the program's executable bit kept,
+     checks each one unzipped as the archives are checked, and puts them on
+     the release and in its checksums, so `cargo install` users and OpenDeck
+     can install the first-party plugins.
 
 10. **Plugins are trusted programs.** They run as the user, with the user's
     access, as they do under OpenDeck and Elgato's app. The window says so

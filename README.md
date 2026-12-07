@@ -485,10 +485,12 @@ BareDeck's own plugins, today [UniFi](#unifi-plugin) and
 - the Linux archives hold them in `plugins/` beside the binary;
 - the Homebrew formula (Linux) installs them in `share/baredeck/plugins`
   under its prefix, beside `bin/`;
-- `cargo install` brings none: take the plugin folders from a release
-  archive on the [releases page](https://github.com/DivMode/baredeck/releases)
-  and copy them into the plugins folder, or build them from a checkout (as in
-  [UniFi plugin](#unifi-plugin)).
+- `cargo install` brings none: from the release after 0.6.2, install each
+  with `baredeck plugin install github.com/DivMode/baredeck/<uuid>` (see
+  [Installing and updating plugins](#installing-and-updating-plugins)),
+  which takes the `<uuid>-<target>.streamDeckPlugin` file of the
+  [release](https://github.com/DivMode/baredeck/releases) for your system,
+  or build them from a checkout (as in [UniFi plugin](#unifi-plugin)).
 
 Each time BareDeck opens, it copies each of them into the plugins folder
 when that plugin isn't installed, or the installed copy's `Version` is
@@ -510,13 +512,29 @@ A plugin published as a GitHub release installs from its repository:
 ```sh
 baredeck plugin install github.com/<owner>/<repo>          # the latest release
 baredeck plugin install github.com/<owner>/<repo>@v1.2.0   # the release tagged v1.2.0
+baredeck plugin install github.com/<owner>/<repo>/<plugin uuid>  # one plugin of several
 baredeck plugin update <plugin uuid>                       # the latest release again
 ```
 
 `https://github.com/<owner>/<repo>` and a trailing `.git` work too. BareDeck
 asks GitHub for the release, with no account and nothing about you, and
 downloads its one `.streamDeckPlugin` file, or else its one `.zip`, up to
-64 MB. Before installing anything it checks the archive's list of entries:
+64 MB. A release may hold several `.streamDeckPlugin` files. With a
+plugin's UUID after the repository, BareDeck keeps only
+`<uuid>.streamDeckPlugin` and `<uuid>-….streamDeckPlugin`, and the plugin it
+installs must then be the one named. Either way, when more than one file is
+left, it takes the one whose name ends in this system's target, such as
+`-aarch64-apple-darwin.streamDeckPlugin`. BareDeck's own releases after
+0.6.2 carry each of its plugins this way, as
+`<uuid>-<target>.streamDeckPlugin` for each system they are built for, so
+`cargo install` users can install them, and OpenDeck can too:
+
+```sh
+baredeck plugin install github.com/DivMode/baredeck/com.divmode.grafana
+baredeck plugin install github.com/DivMode/baredeck/com.divmode.unifi
+```
+
+Before installing anything it checks the archive's list of entries:
 one `<uuid>.sdPlugin` folder and nothing beside it, no absolute paths, `..`
 or symbolic links, at most 4096 entries and 256 MB unpacked, and a
 `manifest.json` naming a program for this system that is in the archive. It
@@ -528,8 +546,9 @@ with standard input from anything else it refuses, and no option skips the
 question.
 
 The plugin goes into the plugins folder, with a `baredeck-source.json` in
-its folder recording the repository, tag and file it came from, which
-`update` reads; a plugin copied in by hand has none, and updates by hand.
+its folder recording the repository, the plugin's UUID when the address
+named it, and the tag and file it came from, which `update` reads, so it
+takes the same plugin again; a plugin copied in by hand has none, and updates by hand.
 `install` refuses a plugin already installed, and `update` replaces the
 whole folder, keeping nothing of the old one. A running BareDeck uses a
 newly installed plugin for keys that name its actions the next time it looks
@@ -541,8 +560,8 @@ install only when named with `@<tag>`. BareDeck never checks for updates by
 itself.
 
 The window does the same from the Settings screen's Plugins section: type
-`github.com/<owner>/<repo>`, with `@<tag>` for one release, and click Look
-up. It checks the release exactly as the command does, then shows the same
+`github.com/<owner>/<repo>`, with `/<plugin uuid>` for one plugin of several
+and `@<tag>` for one release, and click Look up. It checks the release exactly as the command does, then shows the same
 facts and the same warning, with Install and Cancel; nothing is written
 until you click Install. A failure, such as GitHub's limit on requests or an
 archive BareDeck refuses, shows there in the command's words. A plugin that
