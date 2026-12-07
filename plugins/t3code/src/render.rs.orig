@@ -1,0 +1,605 @@
+//! The monitoring keys' faces, drawn as BareDeck's core draws them
+//! (`src/render.rs`), at the window preview's 216 pixels: BareDeck reduces a
+//! PNG three times the key's size by averaging each 3×3 block, so it stays
+//! sharp on the key. The golden test below keeps the two drawings the same.
+
+use anyhow::{Result, anyhow};
+use fontdue::{Font, FontSettings};
+use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
+
+use crate::state::{Attention, Count, Face, Provider, Trouble};
+
+/// BareDeck's one font, the core's own copy.
+const INTER: &[u8] = include_bytes!("../../../assets/Inter-Bold.ttf");
+
+const SIZE: u32 = 72;
+/// The window's preview draws each key pixel as a 3×3 block: 216 pixels.
+/// The plugin draws every face at that size.
+pub const PREVIEW_SCALE: u32 = 3;
+type Rgb = [u8; 3];
+const TEXT: Rgb = [246, 248, 252];
+const MUTED: Rgb = [155, 171, 193];
+const BLUE: Rgb = [130, 178, 255];
+const AMBER: Rgb = [255, 194, 96];
+const VIOLET: Rgb = [211, 173, 255];
+const MINT: Rgb = [126, 228, 202];
+const RED: Rgb = [255, 129, 137];
+
+pub struct Renderer {
+    font: Font,
+}
+
+/// Which of a blinking key's two images to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Normal,
+    Alternate,
+}
+
+impl Phase {
+    /// Whether `face` is drawn flashing in this phase.
+    fn flash(self, face: &Face) -> Flash {
+        if self == Self::Alternate && face.blinks() {
+            Flash::Flashing
+        } else {
+            Flash::Steady
+        }
+    }
+}
+
+/// Whether a key's panel is drawn in its brighter, flashing form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flash {
+    Steady,
+    Flashing,
+}
+
+impl Renderer {
+    pub fn new() -> Result<Self> {
+        let font = Font::from_bytes(INTER, FontSettings::default())
+            .map_err(|error| anyhow!("load embedded Inter: {error}"))?;
+        Ok(Self { font })
+    }
+
+    /// The key drawn at `72 * PREVIEW_SCALE` pixels a side, as a PNG.
+    pub fn png_bytes(&self, face: &Face, phase: Phase) -> Result<Vec<u8>> {
+        let tile = self.draw(face, phase, PREVIEW_SCALE)?;
+        let side = tile.width();
+        let rgba = tile.take_demultiplied();
+        let mut png = Vec::new();
+        // The PNG encoder itself, not a format lookup that links every codec.
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            &rgba,
+            side,
+            side,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(png)
+    }
+
+    fn draw(&self, face: &Face, phase: Phase, scale: u32) -> Result<Pixmap> {
+        let side = SIZE * scale;
+        let mut tile = Pixmap::new(side, side).ok_or_else(|| anyhow!("invalid tile dimensions"))?;
+        match face {
+            Face::Offline => {
+                self.panel(&mut tile, RED, Flash::Steady);
+                self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
+                self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
+            }
+            Face::Working { working, waiting } if *waiting > 0 => {
+                self.panel(&mut tile, BLUE, Flash::Steady);
+                self.text(&mut tile, &working.to_string(), 32.0, (36, 34), 61.0, TEXT);
+                self.text(&mut tile, "WORKING", 10.0, (36, 48), 64.0, BLUE);
+                self.text(
+                    &mut tile,
+                    &format!("{waiting} WAITING"),
+                    10.0,
+                    (36, 63),
+                    64.0,
+                    MUTED,
+                );
+            }
+            Face::Working { working, .. } => {
+                self.panel(&mut tile, BLUE, Flash::Steady);
+                self.text(&mut tile, &working.to_string(), 42.0, (36, 44), 61.0, TEXT);
+                self.text(&mut tile, "WORKING", 11.0, (36, 61), 64.0, BLUE);
+            }
+            Face::Count(state, count) => {
+                let (label, accent) = match state {
+                    Count::Working => ("WORKING", BLUE),
+                    Count::Needs => ("NEEDS", AMBER),
+                    Count::Plan => ("PLAN", VIOLET),
+                    Count::Failed => ("FAILED", RED),
+                };
+                let flash = phase.flash(face);
+                self.panel(&mut tile, accent, flash);
+                self.text(
+                    &mut tile,
+                    &count.to_string(),
+                    42.0,
+                    (36, 44),
+                    61.0,
+                    if flash == Flash::Flashing {
+                        AMBER
+                    } else {
+                        TEXT
+                    },
+                );
+                self.text(&mut tile, label, 11.0, (36, 61), 64.0, accent);
+            }
+            Face::Unseen(count, title) => {
+                self.panel(&mut tile, MINT, Flash::Steady);
+                self.text(&mut tile, "UNSEEN", 9.0, (36, 14), 64.0, MINT);
+                let baseline = if title.is_some() { 39 } else { 54 };
+                self.text(
+                    &mut tile,
+                    &count.to_string(),
+                    if title.is_some() { 30.0 } else { 40.0 },
+                    (36, baseline),
+                    62.0,
+                    TEXT,
+                );
+                if let Some(title) = title {
+                    self.title(&mut tile, title, 53);
+                }
+            }
+            Face::Urgent(target) => {
+                let (label, accent) = match target.as_ref().map(|(_, state, _)| state) {
+                    Some(Attention::Approval) => ("APPROVAL", AMBER),
+                    Some(Attention::Question) => ("QUESTION", AMBER),
+                    Some(Attention::Failed) => ("FAILED", RED),
+                    Some(Attention::Done) => ("DONE", MINT),
+                    None => ("URGENT", MUTED),
+                };
+                self.panel(&mut tile, accent, phase.flash(face));
+                self.text(&mut tile, label, 10.0, (36, 20), 64.0, accent);
+                if let Some((title, _, _)) = target {
+                    self.title(&mut tile, title, 42);
+                } else {
+                    self.text(&mut tile, "All quiet", 12.0, (36, 48), 64.0, TEXT);
+                }
+            }
+            Face::Overview {
+                working,
+                needs,
+                done,
+                failed,
+            } => {
+                tile.fill(color([10, 14, 22]));
+                for ((label, count, accent), index) in [
+                    ("WORK", working, BLUE),
+                    ("NEED", needs, AMBER),
+                    ("NEW", done, MINT),
+                    ("FAIL", failed, RED),
+                ]
+                .into_iter()
+                .zip(0_i32..)
+                {
+                    let x = 2 + index % 2 * 36;
+                    let y = 2 + index / 2 * 36;
+                    let flash = phase == Phase::Alternate && index == 1 && *needs > 0;
+                    rectangle(
+                        &mut tile,
+                        x as f32,
+                        y as f32,
+                        32.0,
+                        32.0,
+                        tint(accent, if flash { 0.35 } else { 0.12 }),
+                    );
+                    self.text(
+                        &mut tile,
+                        &count.to_string(),
+                        20.0,
+                        (x + 16, y + 19),
+                        29.0,
+                        if flash { AMBER } else { TEXT },
+                    );
+                    self.text(&mut tile, label, 8.0, (x + 16, y + 29), 30.0, accent);
+                }
+            }
+            Face::WeeklyTrouble(provider, trouble) => {
+                let (text, accent) = match trouble {
+                    Trouble::SignedOut => ("SIGNED OUT", AMBER),
+                    Trouble::Error => ("ERROR", RED),
+                    Trouble::Down => ("DOWN", RED),
+                    Trouble::NoAccess => ("NO ACCESS", AMBER),
+                };
+                self.panel(&mut tile, accent, Flash::Steady);
+                self.text(
+                    &mut tile,
+                    provider_label(*provider),
+                    10.0,
+                    (36, 15),
+                    64.0,
+                    accent,
+                );
+                self.text(&mut tile, text, 14.0, (36, 43), 60.0, TEXT);
+                self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
+            }
+            Face::Weekly(provider, weekly) => {
+                let label = provider_label(*provider);
+                let accent = match weekly
+                    .as_ref()
+                    .filter(|weekly| !weekly.stale)
+                    .map(|weekly| weekly.left)
+                {
+                    Some(0..=15) => RED,
+                    Some(16..=35) => AMBER,
+                    Some(_) => MINT,
+                    None => MUTED,
+                };
+                self.panel(&mut tile, accent, Flash::Steady);
+                self.text(&mut tile, label, 10.0, (36, 15), 64.0, accent);
+                if let Some(weekly) = weekly {
+                    self.text(
+                        &mut tile,
+                        &format!("{}%", weekly.left),
+                        27.0,
+                        (36, 39),
+                        64.0,
+                        TEXT,
+                    );
+                    let label = if weekly.stale {
+                        "WEEKLY STALE"
+                    } else {
+                        "WEEKLY LEFT"
+                    };
+                    self.text(&mut tile, label, 8.0, (36, 50), 64.0, accent);
+                    if let Some(date) = &weekly.reset_date {
+                        self.text(&mut tile, &format!("↻ {date}"), 10.0, (36, 64), 64.0, TEXT);
+                    }
+                } else {
+                    self.text(&mut tile, "No data", 12.0, (36, 43), 64.0, TEXT);
+                    self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
+                }
+            }
+        }
+        Ok(tile)
+    }
+
+    fn panel(&self, tile: &mut Pixmap, accent: Rgb, flash: Flash) {
+        tile.fill(color([8, 12, 19]));
+        rectangle(
+            tile,
+            2.0,
+            2.0,
+            68.0,
+            68.0,
+            tint(accent, if flash == Flash::Flashing { 0.29 } else { 0.10 }),
+        );
+        let height = if flash == Flash::Flashing { 3.0 } else { 2.0 };
+        rectangle(tile, 2.0, 2.0, 68.0, height, accent);
+    }
+
+    fn width(&self, text: &str, size: f32) -> f32 {
+        text.chars()
+            .map(|ch| self.font.metrics(ch, size).advance_width)
+            .sum()
+    }
+
+    fn text(
+        &self,
+        tile: &mut Pixmap,
+        text: &str,
+        size: f32,
+        position: (i32, i32),
+        max_width: f32,
+        rgb: Rgb,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let size = size * (max_width / self.width(text, size)).min(1.0);
+        let scale = tile_scale(tile);
+        let size = size * scale;
+        let (x, baseline) = position;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a baseline inside a key tile of at most a few hundred pixels fits in i32"
+        )]
+        let baseline = (baseline as f32 * scale) as i32;
+        let mut pen = x as f32 * scale - self.width(text, size) / 2.0;
+        let width = tile.width() as i32;
+        let height = tile.height() as i32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "glyph sizes and pixel coordinates in a key tile fit in i32; only \
+                      coordinates checked to be inside the tile become indices; a blend of \
+                      two bytes rounds to at most 255"
+        )]
+        for ch in text.chars() {
+            let (glyph, mask) = self.font.rasterize(ch, size);
+            let left = pen.round() as i32 + glyph.xmin;
+            let top = baseline - glyph.ymin - glyph.height as i32;
+            for (row, bits) in mask.chunks(glyph.width.max(1)).enumerate() {
+                for (column, &alpha) in bits.iter().enumerate() {
+                    let (x, y) = (left + column as i32, top + row as i32);
+                    if alpha == 0 || !(0..width).contains(&x) || !(0..height).contains(&y) {
+                        continue;
+                    }
+                    let pixel = &mut tile.pixels_mut()[y as usize * width as usize + x as usize];
+                    let mix = |ink: u8, background: u8| {
+                        let alpha = u16::from(alpha);
+                        ((u16::from(ink) * alpha + u16::from(background) * (255 - alpha) + 127)
+                            / 255) as u8
+                    };
+                    *pixel = ColorU8::from_rgba(
+                        mix(rgb[0], pixel.red()),
+                        mix(rgb[1], pixel.green()),
+                        mix(rgb[2], pixel.blue()),
+                        255,
+                    )
+                    .premultiply();
+                }
+            }
+            pen += glyph.advance_width;
+        }
+    }
+
+    fn title(&self, tile: &mut Pixmap, title: &str, baseline: i32) {
+        const FONT: f32 = 10.0;
+        const WIDTH: f32 = 62.0;
+        let normalized = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut rest = normalized.as_str();
+        for row in 0..2 {
+            let mut end = rest.len();
+            let mut width = 0.0;
+            for (index, ch) in rest.char_indices() {
+                width += self.font.metrics(ch, FONT).advance_width;
+                if width > WIDTH {
+                    end = index;
+                    break;
+                }
+            }
+            let mut line = String::from(&rest[..end]);
+            if end < rest.len() {
+                if row == 0 {
+                    if let Some(space) = line.rfind(' ') {
+                        end = space;
+                        line.truncate(space);
+                    }
+                } else {
+                    while self.width(&line, FONT) + self.width("…", FONT) > WIDTH {
+                        line.pop();
+                    }
+                    line.push('…');
+                }
+            }
+            self.text(tile, &line, FONT, (36, baseline + row * 12), WIDTH, TEXT);
+            rest = rest[end..].trim_start();
+        }
+    }
+}
+
+fn provider_label(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Codex => "CODEX",
+        Provider::ClaudeAgent => "CLAUDE",
+    }
+}
+
+fn color([r, g, b]: Rgb) -> Color {
+    Color::from_rgba8(r, g, b, 255)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "every strength is between 0 and 1, so a rounded channel stays in 0..=255"
+)]
+fn tint(rgb: Rgb, strength: f32) -> Rgb {
+    rgb.map(|component| (f32::from(component) * strength).round() as u8)
+}
+
+fn tile_scale(tile: &Pixmap) -> f32 {
+    tile.width() as f32 / SIZE as f32
+}
+
+fn tile_transform(tile: &Pixmap) -> Transform {
+    let scale = tile_scale(tile);
+    Transform::from_scale(scale, scale)
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "every caller passes finite positive sizes that are constants in the rendering code"
+)]
+fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
+    let mut paint = Paint::default();
+    paint.set_color(color(rgb));
+    tile.fill_rect(
+        Rect::from_xywh(x, y, w, h).expect("fixed rectangle"),
+        &paint,
+        tile_transform(tile),
+        None,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, path::Path};
+
+    use anyhow::Context;
+
+    use super::*;
+    use crate::state::Weekly;
+
+    /// The golden faces, made once by BareDeck's core renderer: every
+    /// monitoring face and, for a blinking one, its blink frame as
+    /// `<name>-blink.png`. The core's `render.rs` tests hold the same list.
+    fn goldens() -> Vec<(&'static str, Face)> {
+        let weekly = |left, reset: Option<&str>, stale| {
+            Some(Weekly {
+                left,
+                reset_date: reset.map(str::to_owned),
+                stale,
+            })
+        };
+        let urgent =
+            |title: &str, state, waiting| Face::Urgent(Some((title.to_owned(), state, waiting)));
+        vec![
+            ("offline", Face::Offline),
+            (
+                "working-0",
+                Face::Working {
+                    working: 0,
+                    waiting: 0,
+                },
+            ),
+            (
+                "working-3",
+                Face::Working {
+                    working: 3,
+                    waiting: 0,
+                },
+            ),
+            (
+                "working-2-waiting-1",
+                Face::Working {
+                    working: 2,
+                    waiting: 1,
+                },
+            ),
+            ("needs-0", Face::Count(Count::Needs, 0)),
+            ("needs-2", Face::Count(Count::Needs, 2)),
+            ("plan-0", Face::Count(Count::Plan, 0)),
+            ("plan-1", Face::Count(Count::Plan, 1)),
+            ("failed-0", Face::Count(Count::Failed, 0)),
+            ("failed-12", Face::Count(Count::Failed, 12)),
+            ("unseen-0", Face::Unseen(0, None)),
+            (
+                "unseen-1-short-title",
+                Face::Unseen(1, Some("Ship it".to_owned())),
+            ),
+            (
+                "unseen-3-long-title",
+                Face::Unseen(
+                    3,
+                    Some("Fix the flaky login test that fails on CI every other run".to_owned()),
+                ),
+            ),
+            ("urgent-none", Face::Urgent(None)),
+            (
+                "urgent-approval",
+                urgent("Approve the database migration", Attention::Approval, true),
+            ),
+            (
+                "urgent-question",
+                urgent("Which branch?", Attention::Question, true),
+            ),
+            (
+                "urgent-failed",
+                urgent("Release build", Attention::Failed, false),
+            ),
+            (
+                "urgent-done",
+                urgent("Refactor the parser", Attention::Done, false),
+            ),
+            (
+                "overview-0",
+                Face::Overview {
+                    working: 0,
+                    needs: 0,
+                    done: 0,
+                    failed: 0,
+                },
+            ),
+            (
+                "overview-calm",
+                Face::Overview {
+                    working: 5,
+                    needs: 0,
+                    done: 2,
+                    failed: 1,
+                },
+            ),
+            (
+                "overview-needs",
+                Face::Overview {
+                    working: 3,
+                    needs: 2,
+                    done: 1,
+                    failed: 0,
+                },
+            ),
+            (
+                "weekly-codex-72",
+                Face::Weekly(Provider::Codex, weekly(72, Some("Dec 8"), false)),
+            ),
+            (
+                "weekly-codex-30",
+                Face::Weekly(Provider::Codex, weekly(30, Some("Jan 12"), false)),
+            ),
+            (
+                "weekly-claude-10",
+                Face::Weekly(Provider::ClaudeAgent, weekly(10, None, false)),
+            ),
+            (
+                "weekly-codex-stale",
+                Face::Weekly(Provider::Codex, weekly(55, Some("Dec 8"), true)),
+            ),
+            ("weekly-codex-none", Face::Weekly(Provider::Codex, None)),
+            (
+                "weekly-claude-none",
+                Face::Weekly(Provider::ClaudeAgent, None),
+            ),
+            (
+                "weekly-codex-signed-out",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::SignedOut),
+            ),
+            (
+                "weekly-codex-error",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::Error),
+            ),
+            (
+                "weekly-codex-down",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::Down),
+            ),
+            (
+                "weekly-codex-no-access",
+                Face::WeeklyTrouble(Provider::Codex, Trouble::NoAccess),
+            ),
+            (
+                "weekly-claude-down",
+                Face::WeeklyTrouble(Provider::ClaudeAgent, Trouble::Down),
+            ),
+        ]
+    }
+
+    fn rgba(png: &[u8]) -> Result<image::RgbaImage> {
+        Ok(image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8())
+    }
+
+    /// Every face the plugin draws is, pixel for pixel, the one BareDeck's
+    /// core drew when the goldens were made, so moving the keys into the
+    /// plugin changes nothing on the deck.
+    #[test]
+    fn every_face_matches_its_golden_pixel_for_pixel() -> Result<()> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");
+        let renderer = Renderer::new()?;
+        let mut expected = BTreeSet::new();
+        for (name, face) in goldens() {
+            let mut frames = vec![(name.to_owned(), Phase::Normal)];
+            if face.blinks() {
+                frames.push((format!("{name}-blink"), Phase::Alternate));
+            }
+            for (file, phase) in frames {
+                let golden = std::fs::read(folder.join(format!("{file}.png")))
+                    .with_context(|| format!("read the golden {file}.png"))?;
+                let golden = rgba(&golden)?;
+                let drawn = rgba(&renderer.png_bytes(&face, phase)?)?;
+                assert_eq!(drawn.dimensions(), (216, 216), "{file}");
+                assert!(drawn.as_raw() == golden.as_raw(), "{file} differs");
+                expected.insert(format!("{file}.png"));
+            }
+        }
+        // No golden is left without a face that checks it.
+        let present: BTreeSet<String> = std::fs::read_dir(&folder)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_>>()?;
+        assert_eq!(present, expected);
+        Ok(())
+    }
+}

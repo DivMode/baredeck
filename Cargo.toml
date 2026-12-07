@@ -112,7 +112,7 @@ workspace = true
 
 # BareDeck and the plugins built beside it (plugins/).
 [workspace]
-members = [".", "plugins/grafana", "plugins/unifi"]
+members = [".", "plugins/grafana", "plugins/t3code", "plugins/unifi"]
 
 # The lint floor of every crate here (see clippy.toml for the test
 # exemptions). CI runs clippy with -D warnings, so "warn" fails CI as well;

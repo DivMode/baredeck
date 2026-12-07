@@ -1,0 +1,46 @@
+{
+  "plugin": [
+    {
+      "name": "origin",
+      "label": "Address",
+      "type": "text",
+      "placeholder": "http://127.0.0.1:3773",
+      "help": "T3 Code's address, on this computer only. Leave it empty to find T3 Code each time the plugin connects, in the file T3 Code writes when it starts (~/.t3/userdata/server-runtime.json)."
+    },
+    {
+      "name": "token_file",
+      "label": "Token file",
+      "type": "file",
+      "placeholder": "~/.config/baredeck/t3-token",
+      "help": "Where the T3 Code token is kept. The plugin writes it there itself, with T3 Code's own t3 command (mode 0600), when the file is missing or T3 Code rejects the token. The token itself stays out of deck.toml."
+    }
+  ],
+  "actions": {
+    "com.divmode.t3code.count": [
+      {
+        "name": "state",
+        "label": "Count",
+        "type": "choice",
+        "default": "working",
+        "options": [
+          { "value": "working", "label": "Working" },
+          { "value": "needs", "label": "Needs you" },
+          { "value": "plan", "label": "Plan to review" },
+          { "value": "failed", "label": "Failed" }
+        ]
+      }
+    ],
+    "com.divmode.t3code.weekly": [
+      {
+        "name": "provider",
+        "label": "Provider",
+        "type": "choice",
+        "default": "codex",
+        "options": [
+          { "value": "codex", "label": "Codex" },
+          { "value": "claudeAgent", "label": "Claude" }
+        ]
+      }
+    ]
+  }
+}
