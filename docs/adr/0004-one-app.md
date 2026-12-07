@@ -34,10 +34,11 @@ Windows.
    - deck to app: a `watch` channel with the deck's state: the view it shows,
      whether T3 Code is connected, and whether a Stream Deck is open;
    - app to deck: an `mpsc` channel of commands: use this config, and quit.
-   The window reads the deck's own state. There is one T3 Code connection,
-   the deck's, so the window no longer watches as a viewer and `Role::Viewer`
-   goes. Edits reach the running deck as they are made; Save writes
-   `deck.toml`, which stays the record that is kept. The deck still rereads
+   The window reads the deck's own state. There is at most one T3 Code
+   connection, the deck's, and only while a key uses T3 Code, so the window
+   no longer watches as a viewer and `Role::Viewer` goes. Edits reach the
+   running deck as they are made; Save writes `deck.toml`, which stays the
+   record that is kept. The deck still rereads
    the file every 500 ms (ADR 0002 decision 6) for edits made elsewhere.
 
    The app loads `deck.toml`, checks whether it can write it and reads its

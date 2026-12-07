@@ -615,12 +615,12 @@ async fn a_weekly_key_press_sends_one_full_refresh_while_the_last_is_in_flight()
 
 /// The token BareDeck's fake `t3` issues.
 #[cfg(unix)]
-const ISSUED: &str = "issued-token";
+pub(crate) const ISSUED: &str = "issued-token";
 
 /// A directory for one token test, with a stand-in for T3 Code's `t3` that
 /// prints `ISSUED` and counts its runs in `issued`.
 #[cfg(unix)]
-fn token_scratch(name: &str) -> Result<(std::path::PathBuf, Tokens)> {
+pub(crate) fn token_scratch(name: &str) -> Result<(std::path::PathBuf, Tokens)> {
     use std::os::unix::fs::PermissionsExt;
     let directory = std::env::temp_dir().join(format!("baredeck-t3-{name}-{}", std::process::id()));
     if directory.exists() {
@@ -638,7 +638,7 @@ fn token_scratch(name: &str) -> Result<(std::path::PathBuf, Tokens)> {
 
 /// How many tokens the fake `t3` in `directory` has issued.
 #[cfg(unix)]
-fn issued(directory: &Path) -> usize {
+pub(crate) fn issued(directory: &Path) -> usize {
     std::fs::read_to_string(directory.join("issued")).map_or(0, |runs| runs.lines().count())
 }
 
@@ -662,6 +662,49 @@ fn mode(path: &Path) -> Result<u32> {
     Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
 }
 
+/// Reads one ticket request from `stream` and answers it with
+/// `status(token)`: a ticket for 200, an empty reply otherwise. The bearer
+/// token goes to `report` before the reply does, so a test holding its
+/// ticket finds the token already recorded.
+#[cfg(unix)]
+pub(crate) fn answer_ticket(
+    stream: &mut std::net::TcpStream,
+    status: impl Fn(&str) -> u16,
+    report: impl FnOnce(String),
+) {
+    let mut head = Vec::new();
+    let mut byte = [0];
+    while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let token = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.trim().strip_prefix("Bearer "))
+        .unwrap_or_default()
+        .to_owned();
+    let reply = match status(&token) {
+        200 => {
+            let body = r#"{"ticket":"ticket"}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+        status => {
+            format!("HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+    };
+    report(token);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "a client that hung up early fails its own assertions"
+    )]
+    let _ = stream.write_all(reply.as_bytes());
+}
+
 /// T3 Code's ticket endpoint on a loopback port, answering each request with
 /// `status(token)`: a ticket for 200, an empty reply otherwise. Returns its
 /// origin and the bearer tokens it was sent.
@@ -674,37 +717,9 @@ fn ticket_server(status: fn(&str) -> u16) -> Result<(String, Arc<std::sync::Mute
     thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let mut head = Vec::new();
-            let mut byte = [0];
-            while !head.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head);
-            let token = head
-                .lines()
-                .filter_map(|line| line.split_once(':'))
-                .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                .and_then(|(_, value)| value.trim().strip_prefix("Bearer "))
-                .unwrap_or_default()
-                .to_owned();
-            let reply = match status(&token) {
-                200 => {
-                    let body = r#"{"ticket":"ticket"}"#;
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                }
-                status => format!(
-                    "HTTP/1.1 {status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                ),
-            };
-            log.lock().expect("ticket log").push(token);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a client that hung up early fails its own assertions"
-            )]
-            let _ = stream.write_all(reply.as_bytes());
+            answer_ticket(&mut stream, status, |token| {
+                log.lock().expect("ticket log").push(token);
+            });
         }
     });
     Ok((origin, sent))
@@ -894,4 +909,82 @@ fn a_custom_address_takes_the_version_only_from_a_runtime_file_that_matches() ->
     assert_eq!(missing.origin, "http://127.0.0.1:3773");
     assert_eq!(missing.version, None);
     Ok(())
+}
+
+/// A connection the deck dropped stops waiting to retry at once, so its
+/// thread ends now; one still wanted waits out its delay.
+#[test]
+fn the_retry_wait_ends_when_the_deck_drops_the_connection() -> Result<()> {
+    let (commands, queue) = command_channel()?;
+    assert!(back_off(&queue, Duration::from_millis(50)));
+
+    drop(commands);
+    let started = Instant::now();
+    assert!(!back_off(&queue, MAX_RECONNECT_DELAY));
+    assert!(started.elapsed() < TIMEOUT);
+    Ok(())
+}
+
+/// Every key kind that shows or acts on T3 Code wants the connection, alone
+/// among empty keys; empty and plugin keys never do.
+#[test]
+fn only_a_deck_with_a_t3_code_key_wants_t3_code() {
+    use crate::config::{Count, Provider};
+    let deck = |keys: [Key; KEYS]| Config {
+        origin: None,
+        token_file: "token".into(),
+        brightness: 60,
+        start_at_login: false,
+        show_menu_bar_icon: true,
+        keys,
+        plugins: Default::default(),
+        file: Default::default(),
+    };
+    let with = |key: Key| {
+        let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
+        keys[7] = key;
+        deck(keys)
+    };
+    let plugin = || Key::Plugin {
+        action: "com.example.net.clients".to_owned(),
+        settings: Default::default(),
+    };
+
+    assert!(!wanted(&with(Key::Empty)));
+    assert!(!wanted(&with(plugin())));
+    assert!(!wanted(&deck(std::array::from_fn(|_| plugin()))));
+    for key in [
+        Key::Count {
+            state: Count::Working,
+        },
+        Key::Count {
+            state: Count::Needs,
+        },
+        Key::Count { state: Count::Plan },
+        Key::Count {
+            state: Count::Failed,
+        },
+        Key::Unseen,
+        Key::MostUrgent,
+        Key::Overview,
+        Key::WeeklyLimit {
+            provider: Provider::Codex,
+        },
+        Key::WeeklyLimit {
+            provider: Provider::ClaudeAgent,
+        },
+        Key::New,
+        Key::Model,
+        Key::Effort,
+        Key::Send {
+            template: SendTemplate::Continue,
+        },
+        Key::Plan,
+    ] {
+        assert!(wanted(&with(key.clone())), "{key:?}");
+    }
+    // One T3 Code key among plugin keys is enough.
+    let mut mixed: [Key; KEYS] = std::array::from_fn(|_| plugin());
+    mixed[0] = Key::Overview;
+    assert!(wanted(&deck(mixed)));
 }

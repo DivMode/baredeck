@@ -9,6 +9,8 @@ use crate::t3::{Address, Link, NOT_RUNNING, token::NO_T3};
 const PLUGGED_IN: &str = "A Stream Deck MK.2 is connected.";
 const UNPLUGGED: &str =
     "No Stream Deck MK.2 is plugged in; BareDeck looks for one every few seconds.";
+/// The Settings screen's T3 Code line for a deck without T3 Code keys.
+const NO_T3_KEYS: &str = "No key uses T3 Code, so BareDeck doesn't connect to it.";
 
 /// How far the window got with deck.toml.
 #[derive(Clone, Copy)]
@@ -34,6 +36,9 @@ pub struct Facts<'a> {
     pub deck_error: Option<&'a str>,
     /// Whether a Stream Deck MK.2 is open.
     pub device: bool,
+    /// Whether the deck connects to T3 Code, which it does only while a key
+    /// uses it. A running deck that doesn't says nothing of T3 Code.
+    pub t3: bool,
     /// Whether the deck shows T3 Code.
     pub connected: bool,
     pub link: &'a Link,
@@ -79,6 +84,11 @@ pub fn describe(facts: &Facts) -> Status {
             text: not_running(error),
             ok: false,
         }
+    } else if without_t3(facts) {
+        Line {
+            text: if facts.device { PLUGGED_IN } else { UNPLUGGED }.into(),
+            ok: facts.device,
+        }
     } else if facts.device {
         t3.clone()
     } else {
@@ -105,9 +115,23 @@ fn not_running(error: &str) -> String {
     format!("The deck is not running: {error}.")
 }
 
+/// Whether the deck runs without connecting to T3 Code, having no key that
+/// uses it. A deck that isn't running says what it said before.
+fn without_t3(facts: &Facts) -> bool {
+    facts.deck_running && !facts.t3
+}
+
 /// The deck's T3 Code connection, and whether it is connected.
 fn t3_line(facts: &Facts) -> Line {
     let link = facts.link;
+    if without_t3(facts) {
+        // Nothing is connected, so it is not `ok`; the Settings screen shows
+        // it without the connection's dot, claiming no connection state.
+        return Line {
+            text: NO_T3_KEYS.into(),
+            ok: false,
+        };
+    }
     if facts.connected {
         let text = match &link.address {
             Some(address) => format!(
@@ -151,6 +175,9 @@ fn found(facts: &Facts) -> String {
     if let File::Loaded { custom: true } = facts.file {
         return "Save to find T3 Code automatically.".into();
     }
+    if without_t3(facts) {
+        return "BareDeck looks for T3 Code once a key uses it.".into();
+    }
     let link = facts.link;
     match (&link.address, &link.problem) {
         (Some(address), _) if address.automatic => match &address.version {
@@ -171,6 +198,7 @@ fn short(facts: &Facts) -> String {
         File::Broken if !facts.deck_running => "deck.toml has a problem".into(),
         _ if !facts.deck_running => "Deck stopped".into(),
         _ if !facts.device => "Stream Deck unplugged".into(),
+        _ if without_t3(facts) => "Deck running".into(),
         _ => match (facts.connected, &link.address) {
             (true, Some(address)) => format!(
                 "Deck connected to {} ({})",
@@ -271,6 +299,7 @@ mod tests {
             deck_running: true,
             deck_error: None,
             device: true,
+            t3: true,
             connected: false,
             link,
             token_problem: None,
@@ -511,6 +540,43 @@ mod tests {
         let status = describe(&facts(&none));
         assert_eq!(status.line, line("Connecting to T3 Code…", Health::Problem));
         assert_eq!(status.found, "Looking for T3 Code…");
+    }
+
+    #[test]
+    fn a_deck_without_t3_code_keys_says_nothing_of_t3_code() {
+        // What a deck that never connects leaves: no address, no problem.
+        let none = link(None, None);
+        let plugged_in = describe(&Facts {
+            t3: false,
+            ..facts(&none)
+        });
+        assert_eq!(
+            plugged_in.line,
+            line("A Stream Deck MK.2 is connected.", Health::Ok)
+        );
+        assert_eq!(plugged_in.short, "Deck running");
+        // Settings: no connection state, and no address being looked for.
+        assert_eq!(
+            plugged_in.t3,
+            line(
+                "No key uses T3 Code, so BareDeck doesn't connect to it.",
+                Health::Problem
+            )
+        );
+        assert_eq!(
+            plugged_in.found,
+            "BareDeck looks for T3 Code once a key uses it."
+        );
+
+        // Nor does a token problem, nor an unplugged Stream Deck, bring it up.
+        let unplugged = describe(&Facts {
+            t3: false,
+            device: false,
+            token_problem: Some("permission denied (os error 13)"),
+            ..facts(&none)
+        });
+        assert_eq!(unplugged.line, line(UNPLUGGED_TEXT, Health::Problem));
+        assert_eq!(unplugged.short, "Stream Deck unplugged");
     }
 
     #[test]
