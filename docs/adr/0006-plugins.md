@@ -307,6 +307,42 @@ There were four ways to add integrations without growing the core:
    - Putting a folder in `plugins/` by hand still works. A shared list of
      known plugins, like OpenDeck's `catalogue.json`, comes later in an ADR
      of its own.
+   - Amended: built as the command line first, `baredeck plugin install` and
+     `baredeck plugin update <uuid>`, which run in their own process and
+     never touch the running app, the window or the deck, so nothing
+     downloads on a background thread of the app, as the bullets above
+     planned. The window's install button comes later. Only stored and
+     deflate entries are unpacked; an encrypted entry, or another method, is
+     refused before the user is asked. The repository, tag, asset and install
+     time are recorded as `baredeck-source.json` inside the plugin's own
+     folder, not in the plugin state file: the running app owns that file and
+     caches it, so a second process writing it would lose or clobber what
+     either wrote. `update` reads the record, always takes the latest
+     release, and refuses a plugin without one. The release's one
+     `.streamDeckPlugin` asset is taken, or else its one `.zip`. The download
+     is capped at 64 MB, refused as soon as it passes that, and the archive
+     at 4096 entries and 256 MB unpacked, counted from the entries' headers
+     before installing and again while unpacking, so a header that
+     understates an entry stops the install. The check also refuses an entry
+     that is not inside one `<uuid>.sdPlugin` folder or whose name is not
+     UTF-8, and a manifest `UUID` other than the folder's; the program is
+     chosen by the same function as for an installed plugin. The confirmation
+     runs only when standard input is a terminal, which it must be, and no
+     option skips it. Installing unpacks into a temporary folder inside
+     `plugins/`, so the rename stays on one file system; `install` refuses a
+     UUID already installed, and `update` renames the old folder aside,
+     renames the new one in, and removes the old one, putting it back if the
+     new one can't be renamed in. A failed install removes its temporary
+     folder, unless the old plugin could not be put back: it then stays in
+     the temporary folder, and the error says where. An install interrupted
+     by the user can leave a `.baredeck-install-*` folder, which BareDeck
+     ignores. A running BareDeck uses a newly installed plugin at its next
+     lookup (decision 1's amendment); after an update it must be reopened, as
+     a copy of the plugin already running is the old version, its files gone.
+     An entry the archive marks executable is made 0755, every other file
+     keeps the default mode, and the program is always made 0755. TLS is
+     ureq's `rustls` feature: rustls and ring, already in the tree through
+     GPUI, with Mozilla's roots compiled in.
 
 10. **Plugins are trusted programs.** They run as the user, with the user's
     access, as they do under OpenDeck and Elgato's app. The window says so
@@ -395,10 +431,11 @@ There were four ways to add integrations without growing the core:
   `setImage` and `setAttention`, the Settings screen's list of the
   plugins the deck uses, with each running plugin's cost (decision 11),
   making plugin keys in the window, from a list of every installed plugin's
-  actions, with a key's settings shown read-only (decisions 1 and 6), and
-  `baredeck.json` fields, without the `secret` type (decisions 4 and 6).
+  actions, with a key's settings shown read-only (decisions 1 and 6),
+  `baredeck.json` fields, without the `secret` type (decisions 4 and 6), and
+  installing and updating from GitHub on the command line (decision 9).
   Still to come within it:
-  - installing from GitHub (decision 9);
+  - the window's install button (decision 9);
   - shipping first-party plugins in release archives, the Homebrew formula
     and `BareDeck.app`, and the app installing the bundled ones
     (decision 7).

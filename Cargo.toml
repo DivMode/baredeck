@@ -43,7 +43,13 @@ toml = "1"
 toml_edit = { version = "0.25.21", features = ["serde"] }
 # The menu bar or tray icon. GPUI has none (ADR 0004 decision 4).
 tray-icon = { version = "0.28", default-features = false }
-ureq = { version = "3", default-features = false }
+# HTTP to T3 Code, and HTTPS to GitHub for `baredeck plugin install` (ADR 0006
+# decision 9): rustls with ring, both already in the tree, and Mozilla's roots
+# compiled in.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Plugin archives (ADR 0006 decision 9): reading deflate with flate2 on
+# zlib-rs, both already in the tree; the tests write stored entries.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # A running plugin's footprint and CPU time for the window

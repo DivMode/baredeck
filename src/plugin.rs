@@ -9,6 +9,7 @@
 pub mod cost;
 pub mod fields;
 mod host;
+pub mod install;
 mod protocol;
 mod store;
 
@@ -548,22 +549,38 @@ const TARGET: Option<&str> = if cfg!(all(target_arch = "aarch64", target_os = "m
     None
 };
 
+/// The file whose fields override `manifest.json`'s on this system.
+fn overlay_name() -> String {
+    format!("manifest.{}.json", env::consts::OS)
+}
+
+/// `manifest.json`'s `text` with `overlay`, the bytes of
+/// `manifest.<os>.json`, laid over it when there is one. A folder on disk and
+/// an archive being installed are both read this way.
+fn merged_manifest(text: &str, overlay: Option<&[u8]>) -> Result<Value> {
+    let mut value: Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).context("parse manifest.json")?;
+    if let Some(bytes) = overlay {
+        merge(
+            &mut value,
+            serde_json::from_slice(bytes).with_context(|| format!("parse {}", overlay_name()))?,
+        );
+    }
+    Ok(value)
+}
+
 /// Reads the plugin in `folder`: its `manifest.json`, with
 /// `manifest.<os>.json` laid over it when there is one.
 fn read_plugin(uuid: &str, folder: &Path) -> Result<Plugin> {
     let text = fs::read_to_string(folder.join("manifest.json")).context("read manifest.json")?;
-    let mut value: Value =
-        serde_json::from_str(text.trim_start_matches('\u{feff}')).context("parse manifest.json")?;
-    let overlay = format!("manifest.{}.json", env::consts::OS);
-    match fs::read(folder.join(&overlay)) {
-        Ok(bytes) => merge(
-            &mut value,
-            serde_json::from_slice(&bytes).with_context(|| format!("parse {overlay}"))?,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+    let overlay = overlay_name();
+    let overlay = match fs::read(folder.join(&overlay)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error).with_context(|| format!("read {overlay}")),
-    }
-    let manifest: Manifest = serde_json::from_value(value).context("parse manifest.json")?;
+    };
+    let manifest: Manifest = serde_json::from_value(merged_manifest(&text, overlay.as_deref())?)
+        .context("parse manifest.json")?;
     Ok(Plugin {
         uuid: uuid.to_owned(),
         folder: folder.to_owned(),
@@ -578,9 +595,22 @@ fn read_plugin(uuid: &str, folder: &Path) -> Result<Plugin> {
     })
 }
 
-/// The program to run, chosen as OpenDeck chooses it: `CodePaths` for this
-/// target, then the code path for this system, then `CodePath`.
+/// The program to run in `folder`, as `code_path` chooses it, when it is
+/// there.
 fn program(manifest: &Manifest, folder: &Path) -> Result<PathBuf, String> {
+    let path = code_path(manifest)?;
+    let program = folder.join(path);
+    if !program.is_file() {
+        return Err(format!("its program {path} is missing"));
+    }
+    Ok(program)
+}
+
+/// The path, inside the plugin's folder, of the program to run, chosen as
+/// OpenDeck chooses it: `CodePaths` for this target, then the code path for
+/// this system, then `CodePath`. A folder on disk and an archive being
+/// installed are both checked this way.
+fn code_path(manifest: &Manifest) -> Result<&str, String> {
     if !manifest.os.iter().any(|os| os.platform == PLATFORM) {
         return Err(
             if manifest.os.iter().all(|os| os.platform == "windows") && !manifest.os.is_empty() {
@@ -615,11 +645,7 @@ fn program(manifest: &Manifest, folder: &Path) -> Result<PathBuf, String> {
     if !inside(path) {
         return Err(format!("its program {path} is outside the plugin's folder"));
     }
-    let program = folder.join(path);
-    if !program.is_file() {
-        return Err(format!("its program {path} is missing"));
-    }
-    Ok(program)
+    Ok(path.as_str())
 }
 
 /// Lays `patch` over `target` as a JSON merge patch (RFC 7396), as OpenDeck
