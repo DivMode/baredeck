@@ -6,15 +6,20 @@
 
 use std::{
     cell::Cell,
+    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
     config::{Config, ConfigFile, FileState, KEYS, Key, Reading, loopback_origin},
     deck::{self, Command},
+    plugin::{
+        Condition,
+        cost::{self, Usage},
+    },
     render::{PREVIEW_SCALE, Phase, Renderer},
     service::{self, LoginItem, StartAtLogin},
     state::Face,
@@ -56,6 +61,9 @@ const QUIT_LIMIT: Duration = Duration::from_secs(3);
 /// BareDeck is waiting for it.
 const WAIT_NOTICE: Duration = Duration::from_secs(3);
 
+/// How often the window reads each running plugin's cost while it is open.
+const COST_INTERVAL: Duration = Duration::from_secs(2);
+
 const CHANGED_ON_DISK: &str = "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.";
 
 #[cfg(target_os = "macos")]
@@ -85,6 +93,11 @@ pub struct AppView {
     /// What the deck reports, followed by `_following`.
     state: deck::State,
     _following: Option<Task<()>>,
+    /// What each running plugin costs, by process ID, as last read.
+    costs: HashMap<u32, Cost>,
+    /// Reads `costs` every `COST_INTERVAL`, only while the window is open
+    /// and a plugin runs (ADR 0006 decision 11).
+    measuring: Option<Task<()>>,
     /// Why there is no deck, when it stopped or could not start.
     deck_error: Option<String>,
     /// The error that stops this deck's token reaching T3 Code, if any; the
@@ -130,6 +143,16 @@ impl Effects {
             apply_login: Arc::new(service::apply),
         }
     }
+}
+
+/// A running plugin's process as last read.
+struct Cost {
+    usage: Usage,
+    /// When it was read.
+    at: Instant,
+    /// Its CPU use since the reading before, as a percentage of one core;
+    /// `None` after the first.
+    cpu: Option<f64>,
 }
 
 /// What the `deck.toml` thread makes of the file each time it changes.
@@ -226,6 +249,8 @@ impl AppView {
             deck: None,
             state: deck::State::default(),
             _following: None,
+            costs: HashMap::new(),
+            measuring: None,
             deck_error: None,
             token_problem: None,
             settings: None,
@@ -279,12 +304,87 @@ impl AppView {
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window = window.window_handle().downcast::<Self>();
         self.refresh_images(Some(window), cx);
+        self.measure(cx);
     }
 
     /// The window closed; the deck, the icon and unsaved edits stay.
     pub fn detach(&mut self, cx: &mut Context<Self>) {
         self.window = None;
         self.refresh_images(None, cx);
+        self.measure(cx);
+    }
+
+    /// The process IDs of the plugins whose programs run, connected or not.
+    fn running(&self) -> Vec<u32> {
+        self.state
+            .in_use
+            .iter()
+            .filter_map(|plugin| match plugin.condition {
+                Condition::Starting { pid } | Condition::Running { pid } => pid,
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Reads each running plugin's cost every `COST_INTERVAL` while the
+    /// window is open and a plugin runs; otherwise there is no task or timer
+    /// and nothing is read.
+    fn measure(&mut self, cx: &mut Context<Self>) {
+        let running = self.running();
+        if self.window.is_none() || running.is_empty() {
+            self.measuring = None;
+            self.costs.clear();
+            return;
+        }
+        // A process that stopped is forgotten, so its ID, which another
+        // process may get, starts afresh.
+        self.costs.retain(|pid, _| running.contains(pid));
+        if self.measuring.is_some() {
+            return;
+        }
+        self.measuring = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(running) = this.update(cx, |app, _| app.running()) else {
+                    return;
+                };
+                // On Linux each read is a file in /proc, so the reads run off
+                // the window's thread.
+                let read = cx
+                    .background_spawn(async move {
+                        running
+                            .into_iter()
+                            .map(|pid| (pid, cost::read(pid), Instant::now()))
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                if this.update(cx, |app, cx| app.measured(read, cx)).is_err() {
+                    return;
+                }
+                cx.background_executor().timer(COST_INTERVAL).await;
+            }
+        }));
+    }
+
+    /// Takes in what `measure` read: each process's figures, and its CPU use
+    /// since the reading before. One that can't be read shows a dash.
+    fn measured(&mut self, read: Vec<(u32, Option<Usage>, Instant)>, cx: &mut Context<Self>) {
+        let running = self.running();
+        for (pid, usage, at) in read {
+            let Some(usage) = usage.filter(|_| running.contains(&pid)) else {
+                self.costs.remove(&pid);
+                continue;
+            };
+            let cpu = self.costs.get(&pid).and_then(|before| {
+                let wall = at.duration_since(before.at).as_secs_f64();
+                let used = usage.cpu.saturating_sub(before.usage.cpu).as_secs_f64();
+                (wall > 0.).then(|| used / wall * 100.)
+            });
+            self.costs.insert(pid, Cost { usage, at, cpu });
+        }
+        // Only the Settings page shows them.
+        if self.page == Page::Settings {
+            cx.notify();
+        }
     }
 
     /// Quit: turns the Stream Deck off and takes the icon away.
@@ -441,6 +541,7 @@ impl AppView {
                 app.deck = None;
                 app.state = deck::State::default();
                 app.deck_error = Some("the deck stopped; BareDeck's log says why".into());
+                app.measure(cx);
                 app.refresh_images(None, cx);
                 app.show_status();
                 cx.notify();
@@ -450,10 +551,18 @@ impl AppView {
 
     fn show(&mut self, state: deck::State, cx: &mut Context<Self>) {
         let before = (self.status(), self.state.link.clone());
+        let plugins_changed = state.in_use != self.state.in_use;
         self.state = state;
-        // Redraw only when a face, a status sentence or the address changed.
-        if self.refresh_images(None, cx) || (self.status(), self.state.link.clone()) != before {
+        // Redraw only when a face, a status sentence, the address or the
+        // plugin list changed.
+        if self.refresh_images(None, cx)
+            || (self.status(), self.state.link.clone()) != before
+            || plugins_changed
+        {
             cx.notify();
+        }
+        if plugins_changed {
+            self.measure(cx);
         }
         self.show_status();
     }
@@ -906,6 +1015,21 @@ fn label(content: impl Into<SharedString>) -> gpui::Div {
     text(11., MUTED)
         .font_weight(FontWeight::SEMIBOLD)
         .child(content.into().to_uppercase())
+}
+
+/// A running plugin's memory in MB, as `footprint` counts them (1,048,576
+/// bytes), and its CPU use as a percentage of one core, each a dash until it
+/// has been read.
+fn cost_text(cost: Option<&Cost>) -> String {
+    const MB: f64 = 1024. * 1024.;
+    let memory = cost.map_or_else(
+        || "—".to_owned(),
+        |cost| format!("{:.1} MB", cost.usage.memory as f64 / MB),
+    );
+    let cpu = cost
+        .and_then(|cost| cost.cpu)
+        .map_or_else(|| "—".to_owned(), |cpu| format!("{cpu:.1}%"));
+    format!("Memory {memory} · CPU {cpu}")
 }
 
 /// T3 Code's address: found automatically, or the one typed in.
@@ -1585,6 +1709,43 @@ impl AppView {
                 ),
         );
 
+        // The plugins the deck uses, and what each running one costs. A deck
+        // with no plugin keys has no such section.
+        let plugins = (!self.state.in_use.is_empty()).then(|| {
+            let mut rows = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .debug_selector(|| "plugins".into());
+            for plugin in &self.state.in_use {
+                let (doing, color) = match &plugin.condition {
+                    Condition::Starting { pid } => {
+                        let cost = pid.and_then(|pid| self.costs.get(&pid));
+                        (format!("Starting · {}", cost_text(cost)), MUTED)
+                    }
+                    Condition::Running { pid } => {
+                        let cost = pid.and_then(|pid| self.costs.get(&pid));
+                        (format!("Running · {}", cost_text(cost)), TEXT)
+                    }
+                    Condition::NotRunning => ("Not running".to_owned(), AMBER),
+                    Condition::CannotRun(reason) => (format!("Can't run: {reason}"), RED),
+                };
+                rows = rows.child(
+                    div()
+                        .flex()
+                        .gap(px(12.))
+                        .child(text(14., TEXT).flex_none().child(plugin.name.clone()))
+                        .child(text(13., color).flex_1().min_w(px(0.)).child(doing)),
+                );
+            }
+            section(
+                "Plugins",
+                rows.child(text(13., MUTED).child(
+                    "Plugins run as you, with your access. Their memory and CPU are read every 2 s while this window is open.",
+                )),
+            )
+        });
+
         div()
             .flex_1()
             .flex()
@@ -1610,6 +1771,7 @@ impl AppView {
                             .child(t3_section)
                             .child(startup)
                             .child(stream_deck)
+                            .children(plugins)
                             .child(self.render_actions(deck, cx)),
                     ),
             )
@@ -1967,5 +2129,60 @@ mod tests {
 
         click("reconnect", cx);
         assert_eq!(fake.borrow_mut().reconnects(), 1);
+    }
+
+    /// Whether the app reads plugin costs, and what it has read for `pid`.
+    fn measuring(
+        app: &Entity<AppView>,
+        pid: u32,
+        cx: &mut VisualTestContext,
+    ) -> (bool, Option<(u64, Option<f64>)>) {
+        app.read_with(cx, |app, _| {
+            (
+                app.measuring.is_some(),
+                app.costs
+                    .get(&pid)
+                    .map(|cost| (cost.usage.memory, cost.cpu)),
+            )
+        })
+    }
+
+    #[gpui::test]
+    fn a_running_plugins_cost_is_read_only_while_the_window_is_open(cx: &mut TestAppContext) {
+        let path = scratch_deck("plugins", None);
+        let (app, cx, fake) = open(cx, &path);
+        assert!(cx.debug_bounds("plugins").is_none());
+        // This test's own process stands in for the plugin's.
+        let pid = std::process::id();
+        let in_use = vec![crate::plugin::InUse {
+            uuid: "com.example.net".into(),
+            name: "Example".into(),
+            condition: Condition::Running { pid: Some(pid) },
+        }];
+        fake.borrow()
+            ._state
+            .as_ref()
+            .expect("the deck was started")
+            .send_modify(|state| state.in_use = in_use);
+        cx.run_until_parked();
+        // The test's window was never attached, so to the app it is closed.
+        assert_eq!(measuring(&app, pid, cx), (false, None));
+        cx.executor().advance_clock(COST_INTERVAL * 3);
+        cx.run_until_parked();
+        assert_eq!(measuring(&app, pid, cx), (false, None));
+
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        // The first reading has memory and no CPU interval yet.
+        let (on, first) = measuring(&app, pid, cx);
+        assert!(on && first.is_some_and(|(memory, cpu)| memory > 0 && cpu.is_none()));
+        cx.executor().advance_clock(COST_INTERVAL);
+        cx.run_until_parked();
+        let (_, second) = measuring(&app, pid, cx);
+        assert!(second.is_some_and(|(_, cpu)| cpu.is_some()), "{second:?}");
+        assert!(cx.debug_bounds("plugins").is_some());
+
+        app.update(cx, |app, cx| app.detach(cx));
+        assert_eq!(measuring(&app, pid, cx), (false, None));
     }
 }

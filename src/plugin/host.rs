@@ -11,6 +11,8 @@
 //! What plugins show reaches the deck through `faces`, at most 10 times a
 //! second for a key and 30 key faces a second for the deck. Faster updates
 //! are coalesced, the newest face wins, and waiting keys are served in turn.
+//! Which plugins run, and each one's process ID for the window, reach it
+//! through `in_use`, only when one starts, connects or stops.
 //! The host sleeps while nothing changes: it wakes only for a message, a
 //! press, a process that exits, or a deadline it set itself.
 
@@ -40,7 +42,7 @@ use tokio_tungstenite::tungstenite::{
 };
 
 use super::{
-    Action, Image, Plugin, protocol,
+    Action, Condition, Image, InUse, Plugin, protocol,
     store::{Saved, Store},
 };
 use crate::{
@@ -94,6 +96,8 @@ pub struct Process {
     pub exited: oneshot::Receiver<()>,
     /// Sent or dropped: the program is to stop.
     pub stop: oneshot::Sender<()>,
+    /// Its process ID, when the system gave one.
+    pub pid: Option<u32>,
 }
 
 /// The running plugin host. Dropping it tells every plugin its keys have
@@ -101,6 +105,9 @@ pub struct Process {
 pub struct Host {
     orders: mpsc::UnboundedSender<Order>,
     pub faces: watch::Receiver<Faces>,
+    /// The plugins the host runs and what each is doing, by UUID. It
+    /// changes only when one starts, connects or stops.
+    pub in_use: watch::Receiver<Vec<InUse>>,
 }
 
 enum Order {
@@ -123,12 +130,17 @@ impl Host {
     pub fn with_launcher(launcher: Launcher, store: Store) -> Self {
         let (orders, received) = mpsc::unbounded_channel();
         let (publish, faces) = watch::channel(Faces::default());
+        let (list, in_use) = watch::channel(Vec::new());
         tokio::spawn(async move {
-            if let Err(error) = run(received, publish, launcher, store).await {
+            if let Err(error) = run(received, publish, list, launcher, store).await {
                 eprintln!("The plugin host stopped: {error:#}");
             }
         });
-        Self { orders, faces }
+        Self {
+            orders,
+            faces,
+            in_use,
+        }
     }
 
     /// Runs the plugins `slots` need, with `globals` from deck.toml's
@@ -162,6 +174,7 @@ impl Host {
 async fn run(
     mut orders: mpsc::UnboundedReceiver<Order>,
     publish: watch::Sender<Faces>,
+    list: watch::Sender<Vec<InUse>>,
     launcher: Launcher,
     store: Store,
 ) -> Result<()> {
@@ -196,6 +209,14 @@ async fn run(
         if host.flush(Instant::now()) {
             publish.send_replace(host.limiter.published.clone());
         }
+        list.send_if_modified(|listed| {
+            let now = host.in_use();
+            let changed = *listed != now;
+            if changed {
+                *listed = now;
+            }
+            changed
+        });
     }
     // Every key has gone: each plugin hears so before it is stopped.
     host.show(Default::default(), BTreeMap::new(), Instant::now());
@@ -506,6 +527,8 @@ struct Running {
     /// Stops since it last ran steadily.
     failures: u32,
     stop: Option<oneshot::Sender<()>>,
+    /// The process of the current start, from its launch until it stops.
+    pid: Option<u32>,
     /// What the plugin stored, for every deck; empty until read.
     saved: Saved,
 }
@@ -706,6 +729,7 @@ impl State {
                             phase: Phase::Paused { until: now },
                             failures: 0,
                             stop: None,
+                            pid: None,
                             saved: Saved::default(),
                         },
                     );
@@ -807,6 +831,8 @@ impl State {
             )]
             let _ = stop.send(());
         }
+        // Its ID may soon belong to another process.
+        running.pid = None;
         let steady = matches!(running.phase, Phase::Connected { since, .. } if now.duration_since(since) >= STEADY);
         running.failures = if steady { 1 } else { running.failures + 1 };
         let pause = FIRST_PAUSE
@@ -921,8 +947,9 @@ impl State {
                     return;
                 };
                 match result {
-                    Ok(Process { exited, stop }) => {
+                    Ok(Process { exited, stop, pid }) => {
                         running.stop = Some(stop);
+                        running.pid = pid;
                         let events = self.events.clone();
                         tokio::spawn(async move {
                             #[expect(
@@ -1240,6 +1267,25 @@ impl State {
         })
     }
 
+    /// The plugins wanted now and what each is doing, by UUID.
+    fn in_use(&self) -> Vec<InUse> {
+        let mut listed: Vec<InUse> = self
+            .plugins
+            .iter()
+            .map(|(uuid, running)| InUse {
+                uuid: uuid.clone(),
+                name: running.plugin.name.clone(),
+                condition: match running.phase {
+                    Phase::Starting { .. } => Condition::Starting { pid: running.pid },
+                    Phase::Connected { .. } => Condition::Running { pid: running.pid },
+                    Phase::Paused { .. } => Condition::NotRunning,
+                },
+            })
+            .collect();
+        listed.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+        listed
+    }
+
     /// Passes the faces that changed to the deck, within its limits. True
     /// when any did.
     fn flush(&mut self, now: Instant) -> bool {
@@ -1380,6 +1426,7 @@ fn launch(plugin: &Plugin, port: u16, info: &str) -> Result<Process> {
     let mut child = command
         .spawn()
         .with_context(|| format!("start {}", program.display()))?;
+    let pid = child.id();
     let (stop, stopping) = oneshot::channel::<()>();
     let (exit, exited) = oneshot::channel();
     tokio::spawn(async move {
@@ -1405,7 +1452,7 @@ fn launch(plugin: &Plugin, port: u16, info: &str) -> Result<Process> {
         )]
         let _ = exit.send(());
     });
-    Ok(Process { exited, stop })
+    Ok(Process { exited, stop, pid })
 }
 
 fn log_file(uuid: &str) -> Result<File> {
@@ -1523,10 +1570,14 @@ mod tests {
             Ok(Process {
                 exited: exited_here,
                 stop,
+                pid: Some(FAKE_PID),
             })
         });
         (launcher, received)
     }
+
+    /// The process ID the fakes give; no process is ever read by it.
+    const FAKE_PID: u32 = 4_000_123;
 
     fn plugin() -> Arc<Plugin> {
         plugin_in(std::env::temp_dir())
@@ -1861,6 +1912,69 @@ mod tests {
         }
         assert!(pauses[0] >= Duration::from_millis(900), "{pauses:?}");
         assert!(pauses[1] >= Duration::from_millis(1900), "{pauses:?}");
+        Ok(())
+    }
+
+    /// Waits until the host's list of plugins passes `check`.
+    async fn listed(host: &mut Host, check: impl Fn(&[InUse]) -> bool) -> Result<()> {
+        time::timeout(WAIT, async {
+            while !check(&host.in_use.borrow_and_update()) {
+                host.in_use.changed().await?;
+            }
+            Ok(())
+        })
+        .await
+        .with_context(|| format!("the list never matched: {:?}", host.in_use.borrow()))?
+    }
+
+    fn example(condition: Condition) -> InUse {
+        InUse {
+            uuid: "com.example.net".to_owned(),
+            name: "Example".to_owned(),
+            condition,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_of_plugins_has_each_running_ones_process_until_it_stops() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher, store()?);
+        assert!(host.in_use.borrow().is_empty());
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+            Path::new(DECK),
+        );
+        let Fake {
+            mut socket, exit, ..
+        } = launched(&mut fakes).await?;
+        let running = example(Condition::Running {
+            pid: Some(FAKE_PID),
+        });
+        listed(&mut host, |list| list == [running.clone()]).await?;
+
+        // What the plugin shows changes; the list does not, so it is not
+        // published again.
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        let context = next(&mut socket).await?["context"]
+            .as_str()
+            .context("a context")?
+            .to_owned();
+        send(
+            &mut socket,
+            json!({ "event": "setTitle", "context": context, "payload": { "title": "7" } }),
+        )
+        .await?;
+        face(&mut host, 3, |face| title(face) == Some("7")).await?;
+        assert!(!host.in_use.has_changed()?, "{:?}", host.in_use.borrow());
+
+        // It exits: its process ID leaves the list at once.
+        drop(exit);
+        listed(&mut host, |list| list == [example(Condition::NotRunning)]).await?;
+
+        // Its keys go: so does it.
+        host.show(Default::default(), BTreeMap::new(), Path::new(DECK));
+        listed(&mut host, <[InUse]>::is_empty).await?;
         Ok(())
     }
 

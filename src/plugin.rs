@@ -5,6 +5,7 @@
 //! and only while the deck has plugin keys, so a deck without them never
 //! touches the folder. `host` runs the plugins.
 
+pub mod cost;
 mod host;
 mod protocol;
 mod store;
@@ -159,6 +160,31 @@ impl Hash for Image {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u64(self.hash);
     }
+}
+
+/// A plugin the deck uses, for the window's plugin list (ADR 0006
+/// decision 11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InUse {
+    pub uuid: String,
+    /// Its name from its manifest, or its UUID when that can't be used.
+    pub name: String,
+    pub condition: Condition,
+}
+
+/// What a plugin the deck uses is doing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// Started, and not connected yet. A program that never connects still
+    /// costs while it runs, so its cost is read too.
+    Starting { pid: Option<u32> },
+    /// Connected. `pid` is the process BareDeck started for it, while that
+    /// runs; the window reads its cost by this ID.
+    Running { pid: Option<u32> },
+    /// Stopped, and started again after a pause.
+    NotRunning,
+    /// BareDeck can't run it: why.
+    CannotRun(String),
 }
 
 /// What a plugin key's action turned out to be.
@@ -634,6 +660,23 @@ impl Plugins {
         })
     }
 
+    /// The plugins `keys` use, by UUID: the ones BareDeck can't run, and
+    /// what the host's are doing. Empty for a deck with no plugin keys.
+    pub fn in_use(&self, keys: &[Key; KEYS]) -> Vec<InUse> {
+        let mut listed: BTreeMap<String, InUse> = self
+            .finder
+            .cannot_run(keys)
+            .into_iter()
+            .map(|plugin| (plugin.uuid.clone(), plugin))
+            .collect();
+        if let Some(host) = &self.host {
+            for plugin in host.in_use.borrow().iter() {
+                listed.insert(plugin.uuid.clone(), plugin.clone());
+            }
+        }
+        listed.into_values().collect()
+    }
+
     pub fn press(&self, index: usize, press: Press) {
         if let Some(host) = &self.host {
             host.press(index, press);
@@ -641,11 +684,16 @@ impl Plugins {
     }
 }
 
+/// Waits until the host changes a face or its list of plugins.
 async fn hosted(host: &mut Option<Host>) {
-    if let Some(host) = host
-        && host.faces.changed().await.is_ok()
-    {
-        return;
+    if let Some(host) = host {
+        let changed = tokio::select! {
+            changed = host.faces.changed() => changed,
+            changed = host.in_use.changed() => changed,
+        };
+        if changed.is_ok() {
+            return;
+        }
     }
     std::future::pending().await
 }
@@ -747,6 +795,26 @@ impl Finder {
             Key::Plugin { action, .. } => Some(face(action, self.lookups.get(action))),
             _ => None,
         })
+    }
+
+    /// The plugins of `keys` that were found and can't run, with why.
+    fn cannot_run(&self, keys: &[Key; KEYS]) -> Vec<InUse> {
+        actions(keys)
+            .iter()
+            .filter_map(|action| match self.lookups.get(action)? {
+                Lookup::Found { plugin, .. } => plugin.program.as_ref().err().map(|reason| InUse {
+                    uuid: plugin.uuid.clone(),
+                    name: plugin.name.clone(),
+                    condition: Condition::CannotRun(reason.clone()),
+                }),
+                Lookup::Broken { plugin, reason } if !plugin.is_empty() => Some(InUse {
+                    uuid: plugin.clone(),
+                    name: plugin.clone(),
+                    condition: Condition::CannotRun(reason.clone()),
+                }),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The keys whose plugin was found and can run, for the host.

@@ -367,9 +367,11 @@ There were four ways to add integrations without growing the core:
   On acceptance, step 2 is built in part: plugin keys, manifests, running
   plugins, the protocol's events and commands, saved settings, the face
   caps and the logs (#43, #45, #46); since then, SVG images, image files in
-  `setImage` and `setAttention`. Still to come within it:
-  - the window's plugin list with each plugin's cost, making plugin keys in
-    the window, and `baredeck.json` fields (decisions 6 and 11);
+  `setImage` and `setAttention`, and the Settings screen's list of the
+  plugins the deck uses, with each running plugin's cost (decision 11).
+  Still to come within it:
+  - making plugin keys in the window, and `baredeck.json` fields
+    (decision 6);
   - installing from GitHub (decision 9);
   - shipping first-party plugins in release archives, the Homebrew formula
     and `BareDeck.app`, and the app installing the bundled ones
