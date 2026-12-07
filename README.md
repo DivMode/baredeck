@@ -377,8 +377,16 @@ under the UUID it was started with. A plugin that exits is started again after
 `plugin-state/<uuid>.log` beside the plugins folder.
 
 The key shows the action's manifest image and title until the plugin sets its
-own with `setTitle`, `setImage` (a PNG or JPEG data URL up to 1 MB)
-or `setState`; `showOk` and `showAlert` flash a mark. Each key's face changes
+own with `setTitle`, `setImage` or `setState`; `showOk` and `showAlert` flash
+a mark. An image is PNG, JPEG or SVG, up to 1 MB: in `setImage`, a data URL,
+an SVG string, or a path inside the plugin's folder, which, like a manifest
+image with no extension, is looked for as `.svg`, `@2x.png`, then `.png`. SVG
+text is drawn in BareDeck's own font, and an SVG's `<image>` elements are not
+drawn. BareDeck adds one event of its own:
+`{"event":"setAttention","context":…,"payload":{"on":true}}` makes a key blink
+amber as T3 Code's waiting keys do, until `"on":false` or the plugin stops. A
+plugin sends it only when `-info`'s `application.version` starts with
+`BareDeck`. Each key's face changes
 at most 10 times a second and the deck's 30 times a second, the newest face
 winning. A press sends `keyDown` and `keyUp`, and a key with two states
 switches between them as OpenDeck does. `openUrl` opens http and https
@@ -391,8 +399,8 @@ to another slot by hand starts with `deck.toml`'s settings alone. Where
 `deck.toml` sets a field the plugin also saved, `deck.toml` wins and BareDeck
 says so once.
 
-Not yet supported: SVG images, image file paths in `setImage`, property
-inspectors, and installing plugins from GitHub. The design is
+Not yet supported: property inspectors, and installing plugins from GitHub.
+The design is
 [ADR 0006](docs/adr/0006-plugins.md).
 
 #### UniFi plugin

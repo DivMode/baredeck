@@ -15,7 +15,7 @@ use std::{
 use crate::{
     config::{Config, ConfigFile, FileState, KEYS, Key, Reading, loopback_origin},
     deck::{self, Command},
-    render::{Phase, Renderer},
+    render::{PREVIEW_SCALE, Phase, Renderer},
     service::{self, LoginItem, StartAtLogin},
     state::Face,
     t3,
@@ -36,9 +36,6 @@ use super::{
     tray,
 };
 
-/// Each key image pixel becomes a 3×3 block: 216 pixels, shown at 108 points,
-/// one image pixel per screen pixel on a Retina display.
-const SCALE: u32 = 3;
 const KEY: f32 = 108.;
 const GAP: f32 = 14.;
 
@@ -606,7 +603,7 @@ impl AppView {
             changed = true;
             let image = self
                 .renderer
-                .png_bytes(&face, Phase::Normal, SCALE)
+                .png_bytes(&face, Phase::Normal, PREVIEW_SCALE)
                 .and_then(|png| {
                     Image::from_bytes(ImageFormat::Png, png).to_image_data(cx.svg_renderer())
                 });

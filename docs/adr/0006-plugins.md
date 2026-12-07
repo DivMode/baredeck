@@ -366,9 +366,8 @@ There were four ways to add integrations without growing the core:
 
   On acceptance, step 2 is built in part: plugin keys, manifests, running
   plugins, the protocol's events and commands, saved settings, the face
-  caps and the logs (#43, #45, #46). Still to come within it:
-  - SVG, in `setImage` data URLs and as manifest state images, image file
-    paths in `setImage`, and `setAttention` (decisions 5 and 6);
+  caps and the logs (#43, #45, #46); since then, SVG images, image files in
+  `setImage` and `setAttention`. Still to come within it:
   - the window's plugin list with each plugin's cost, making plugin keys in
     the window, and `baredeck.json` fields (decisions 6 and 11);
   - installing from GitHub (decision 9);

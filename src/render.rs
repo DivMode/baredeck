@@ -1,4 +1,7 @@
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
 mod controls;
 
@@ -6,12 +9,17 @@ use anyhow::{Result, anyhow};
 use elgato_streamdeck::{images::convert_image, info::Kind};
 use fontdue::{Font, FontSettings};
 use image::{DynamicImage, ImageBuffer};
+use resvg::usvg::{self, fontdb};
 use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
 
 use crate::{
     config::{Count, Provider},
+    plugin::{Image, ImageKind},
     state::{Alert, Attention, Face, PluginFace, PluginNote, Shown, Trouble},
 };
+
+/// BareDeck's one font: its own text, and the text of plugins' SVG images.
+const INTER: &[u8] = include_bytes!("../assets/Inter-Bold.ttf");
 
 const SIZE: u32 = 72;
 type Rgb = [u8; 3];
@@ -55,11 +63,8 @@ enum Flash {
 
 impl Renderer {
     pub fn new() -> Result<Self> {
-        let font = Font::from_bytes(
-            include_bytes!("../assets/Inter-Bold.ttf") as &[u8],
-            FontSettings::default(),
-        )
-        .map_err(|error| anyhow!("load embedded Inter: {error}"))?;
+        let font = Font::from_bytes(INTER, FontSettings::default())
+            .map_err(|error| anyhow!("load embedded Inter: {error}"))?;
         Ok(Self { font })
     }
 
@@ -112,7 +117,7 @@ impl Renderer {
             Face::ControlReview(review) => self.control_review(&mut tile, review),
             Face::Plugin(PluginFace {
                 shown: Some(shown), ..
-            }) => self.plugin(&mut tile, shown),
+            }) => self.plugin(&mut tile, shown, phase.flash(face)),
             Face::Plugin(plugin) => {
                 let (note, accent) = match plugin.note {
                     PluginNote::Finding | PluginNote::Running => ("PLUGIN", MUTED),
@@ -297,8 +302,10 @@ impl Renderer {
     }
 
     /// What a running plugin shows: its image filling the key, its title
-    /// over it, or an alert in their place while one is shown.
-    fn plugin(&self, tile: &mut Pixmap, shown: &Shown) {
+    /// over it, or an alert in their place while one is shown. A key the
+    /// plugin asked to blink (`setAttention`) flashes amber as T3 Code's
+    /// waiting keys do, its title alone on the flash.
+    fn plugin(&self, tile: &mut Pixmap, shown: &Shown, flash: Flash) {
         match shown.alert {
             Some(Alert::Ok) => {
                 self.panel(tile, MINT, Flash::Flashing);
@@ -312,17 +319,24 @@ impl Renderer {
             }
             None => {}
         }
-        tile.fill(color(BLACK));
         let image = match &shown.image {
+            _ if flash == Flash::Flashing => {
+                self.panel(tile, AMBER, flash);
+                false
+            }
             Some(image) => {
-                let drawn = self.image(tile, image.bytes());
+                tile.fill(color(BLACK));
+                let drawn = self.image(tile, image);
                 if !drawn {
                     self.text(tile, "UNSUPPORTED", 9.0, (36, 32), 64.0, MUTED);
                     self.text(tile, "IMAGE", 9.0, (36, 44), 64.0, MUTED);
                 }
                 drawn
             }
-            None => false,
+            None => {
+                tile.fill(color(BLACK));
+                false
+            }
         };
         let Some(title) = &shown.title else {
             return;
@@ -351,40 +365,14 @@ impl Renderer {
         }
     }
 
-    /// Draws a PNG or JPEG over the whole key. False when it can't be read.
-    /// Images over 1024 pixels a side are refused, so decoding never holds
-    /// up the deck's loop.
-    fn image(&self, tile: &mut Pixmap, bytes: &[u8]) -> bool {
-        let mut reader =
-            match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
-                Ok(reader) => reader,
-                Err(_) => return false,
-            };
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(1024);
-        limits.max_image_height = Some(1024);
-        reader.limits(limits);
-        let Ok(decoded) = reader.decode() else {
-            return false;
-        };
-        let side = tile.width();
-        let rgba = image::imageops::resize(
-            &decoded.to_rgba8(),
-            side,
-            side,
-            image::imageops::FilterType::Triangle,
-        );
-        for (pixel, source) in tile.pixels_mut().iter_mut().zip(rgba.pixels()) {
-            let [red, green, blue, alpha] = source.0;
-            // Over the key's black background.
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a byte scaled by alpha over 255 rounds to at most 255"
-            )]
-            let over = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
-            *pixel = ColorU8::from_rgba(over(red), over(green), over(blue), 255).premultiply();
+    /// Draws a plugin's image over the whole key. False when it can't be
+    /// drawn.
+    fn image(&self, tile: &mut Pixmap, image: &Image) -> bool {
+        match image.kind() {
+            ImageKind::Raster => raster(tile, image.bytes()),
+            ImageKind::Svg(drawn) => svg(tile, drawn),
+            ImageKind::Unreadable(_) => false,
         }
-        true
     }
 
     fn panel(&self, tile: &mut Pixmap, accent: Rgb, flash: Flash) {
@@ -502,6 +490,154 @@ impl Renderer {
     }
 }
 
+/// Draws a PNG or JPEG over the whole key. False when it can't be read.
+/// Images over 1024 pixels a side are refused, so decoding never holds up the
+/// deck's loop.
+fn raster(tile: &mut Pixmap, bytes: &[u8]) -> bool {
+    let mut reader =
+        match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+            Ok(reader) => reader,
+            Err(_) => return false,
+        };
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    reader.limits(limits);
+    let Ok(decoded) = reader.decode() else {
+        return false;
+    };
+    let side = tile.width();
+    let rgba = image::imageops::resize(
+        &decoded.to_rgba8(),
+        side,
+        side,
+        image::imageops::FilterType::Triangle,
+    );
+    for (pixel, source) in tile.pixels_mut().iter_mut().zip(rgba.pixels()) {
+        let [red, green, blue, alpha] = source.0;
+        // Over the key's black background.
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a byte scaled by alpha over 255 rounds to at most 255"
+        )]
+        let over = |channel: u8| ((u16::from(channel) * u16::from(alpha) + 127) / 255) as u8;
+        *pixel = ColorU8::from_rgba(over(red), over(green), over(blue), 255).premultiply();
+    }
+    true
+}
+
+/// The window's preview draws each key pixel as a 3×3 block: 216 pixels,
+/// shown at 108 points, one image pixel per screen pixel on a Retina display.
+pub const PREVIEW_SCALE: u32 = 3;
+
+/// The side an SVG is drawn at: the window's preview. A key averages each
+/// square of its pixels, so an SVG is drawn only once.
+const SVG_SIDE: u32 = SIZE * PREVIEW_SCALE;
+
+/// Draws a plugin's SVG image once, scaled to fit and centred, into
+/// premultiplied RGBA pixels `SVG_SIDE` a side. Parsing and drawing take as
+/// long as the SVG is complex, so this runs only off the deck's loop, through
+/// `Image::parse`; drawing a key then only copies pixels.
+pub fn draw_svg(bytes: &[u8]) -> Result<Arc<[u8]>, String> {
+    // A panic in the parser or renderer refuses this image, not the next
+    // ones: the key's image queue waits for each to finish.
+    std::panic::catch_unwind(|| {
+        let tree = parse_svg(bytes)?;
+        let mut target = resvg::tiny_skia::Pixmap::new(SVG_SIDE, SVG_SIDE)
+            .ok_or("its SVG could not be drawn")?;
+        let side = SVG_SIDE as f32;
+        let size = tree.size();
+        let scale = (side / size.width()).min(side / size.height());
+        let x = (side - size.width() * scale) / 2.0;
+        let y = (side - size.height() * scale) / 2.0;
+        resvg::render(
+            &tree,
+            resvg::tiny_skia::Transform::from_row(scale, 0.0, 0.0, scale, x, y),
+            &mut target.as_mut(),
+        );
+        Ok(target.take().into())
+    })
+    .unwrap_or_else(|_| Err("its SVG could not be drawn".to_owned()))
+}
+
+/// Parses a plugin's SVG image. Its text is set in BareDeck's Inter whatever
+/// font it names. Nothing outside the image is read: its `<image>` elements
+/// are dropped, so no file, and no image nested in it, is ever loaded. Text
+/// that does not start like XML is refused before the fonts are loaded.
+fn parse_svg(bytes: &[u8]) -> Result<usvg::Tree, String> {
+    let text = std::str::from_utf8(bytes)
+        .ok()
+        // Editors on Windows often start a file with a byte order mark.
+        .map(|text| text.trim_start_matches('\u{feff}'))
+        .filter(|text| text.trim_start().starts_with('<'))
+        .ok_or("it is not a PNG, JPEG or SVG")?;
+    let options = usvg::Options {
+        font_family: "Inter".to_owned(),
+        fontdb: Arc::clone(svg_fonts()),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    usvg::Tree::from_str(text, &options).map_err(|error| format!("its SVG is invalid: {error}"))
+}
+
+/// The fonts SVG text is drawn with: the embedded Inter, for every family.
+/// Made on the first SVG; system fonts are never loaded.
+fn svg_fonts() -> &'static Arc<fontdb::Database> {
+    static FONTS: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut fonts = fontdb::Database::new();
+        fonts.load_font_source(fontdb::Source::Binary(Arc::new(INTER)));
+        let family = fonts
+            .faces()
+            .next()
+            .and_then(|face| face.families.first())
+            .map_or_else(|| "Inter".to_owned(), |(name, _)| name.clone());
+        fonts.set_serif_family(family.clone());
+        fonts.set_sans_serif_family(family.clone());
+        fonts.set_cursive_family(family.clone());
+        fonts.set_fantasy_family(family.clone());
+        fonts.set_monospace_family(family);
+        Arc::new(fonts)
+    })
+}
+
+/// Puts an SVG drawn by `draw_svg` over the key's black: as drawn for the
+/// window's preview, each square of its pixels averaged for a smaller key.
+/// Bounded work whatever the SVG was.
+fn svg(tile: &mut Pixmap, drawn: &[u8]) -> bool {
+    let side = tile.width();
+    let source = SVG_SIDE as usize;
+    if side == 0 || !SVG_SIDE.is_multiple_of(side) || drawn.len() != source * source * 4 {
+        return false;
+    }
+    let count = (SVG_SIDE / side).pow(2);
+    let step = (SVG_SIDE / side) as usize;
+    let rows: Vec<&[u8]> = drawn.chunks_exact(source * 4).collect();
+    for (y, line) in tile.pixels_mut().chunks_mut(side as usize).enumerate() {
+        for (x, pixel) in line.iter_mut().enumerate() {
+            let mut sum = [0_u32; 3];
+            for row in rows.iter().skip(y * step).take(step) {
+                for color in row.as_chunks::<4>().0.iter().skip(x * step).take(step) {
+                    for (total, &channel) in sum.iter_mut().zip(color) {
+                        *total += u32::from(channel);
+                    }
+                }
+            }
+            // Premultiplied over opaque black is the colour itself.
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "an average of bytes is at most 255"
+            )]
+            let [red, green, blue] = sum.map(|total| ((total + count / 2) / count) as u8);
+            *pixel = ColorU8::from_rgba(red, green, blue, 255).premultiply();
+        }
+    }
+    true
+}
+
 fn provider_label(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "CODEX",
@@ -544,4 +680,141 @@ fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
         tile_transform(tile),
         None,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A running plugin's key showing `image` alone.
+    fn shown(image: &[u8]) -> Shown {
+        Shown {
+            image: Some(Image::parse(image.to_vec())),
+            title: None,
+            alert: None,
+            attention: false,
+        }
+    }
+
+    fn face(shown: Shown) -> Face {
+        Face::Plugin(PluginFace {
+            action: "com.example.net.clients".to_owned(),
+            name: "Clients".to_owned(),
+            note: PluginNote::Running,
+            shown: Some(shown),
+        })
+    }
+
+    fn pixel(tile: &Pixmap, x: u32, y: u32) -> Rgb {
+        let pixel = tile.pixel(x, y).expect("inside the tile").demultiply();
+        [pixel.red(), pixel.green(), pixel.blue()]
+    }
+
+    const WHITE: Rgb = [255, 255, 255];
+
+    /// Red on the left half, blue on the right.
+    const HALVES: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+        <rect width="5" height="10" fill="#f00"/><rect x="5" width="5" height="10" fill="#00f"/>
+    </svg>"##;
+
+    #[test]
+    fn an_svg_fills_the_key_keeping_its_shape() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let tile = renderer.draw(&face(shown(HALVES)), Phase::Normal, 1)?;
+        assert_eq!(pixel(&tile, 1, 1), [255, 0, 0]);
+        assert_eq!(pixel(&tile, 34, 70), [255, 0, 0]);
+        assert_eq!(pixel(&tile, 37, 1), [0, 0, 255]);
+        assert_eq!(pixel(&tile, 70, 70), [0, 0, 255]);
+        // The window's larger preview draws it at its own size.
+        let large = renderer.draw(&face(shown(HALVES)), Phase::Normal, PREVIEW_SCALE)?;
+        assert_eq!(pixel(&large, 2, 213), [255, 0, 0]);
+        assert_eq!(pixel(&large, 106, 2), [255, 0, 0]);
+        assert_eq!(pixel(&large, 109, 2), [0, 0, 255]);
+        assert_eq!(pixel(&large, 213, 213), [0, 0, 255]);
+
+        // Twice as wide as high: as wide as the key, centred, black above
+        // and below.
+        let wide = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10">
+            <rect width="20" height="10" fill="#0f0"/></svg>"##;
+        let tile = renderer.draw(&face(shown(wide)), Phase::Normal, 1)?;
+        assert_eq!(pixel(&tile, 0, 36), [0, 255, 0]);
+        assert_eq!(pixel(&tile, 71, 36), [0, 255, 0]);
+        assert_eq!(pixel(&tile, 36, 10), BLACK);
+        assert_eq!(pixel(&tile, 36, 62), BLACK);
+
+        // A file saved with a byte order mark draws the same.
+        let marked = [&b"\xef\xbb\xbf"[..], HALVES].concat();
+        let tile = renderer.draw(&face(shown(&marked)), Phase::Normal, 1)?;
+        assert_eq!(pixel(&tile, 1, 1), [255, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn svg_text_is_drawn_in_the_embedded_font_whatever_font_it_names() -> Result<()> {
+        let renderer = Renderer::new()?;
+        // No system font is loaded, so only the embedded Inter can draw it.
+        let text = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72">
+            <text x="36" y="60" font-family="Helvetica, sans-serif" font-size="60"
+                  text-anchor="middle" fill="#fff">H</text></svg>"##;
+        let tile = renderer.draw(&face(shown(text)), Phase::Normal, 1)?;
+        let lit = |x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+            x.flat_map(|x| y.clone().map(move |y| (x, y)))
+                .filter(|(x, y)| pixel(&tile, *x, *y) == WHITE)
+                .count()
+        };
+        // Both stems of the H and its bar are white; between the stems,
+        // above the bar, nothing is.
+        assert!(lit(0..33, 20..58) > 100, "no left stem");
+        assert!(lit(39..72, 20..58) > 100, "no right stem");
+        assert!(lit(30..42, 32..46) > 20, "no bar");
+        assert_eq!(lit(30..42, 0..30), 0, "ink above the bar");
+        Ok(())
+    }
+
+    #[test]
+    fn an_svg_that_does_not_parse_shows_unsupported() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let broken = br#"<svg xmlns="http://www.w3.org/2000/svg"><rect"#;
+        assert!(
+            Image::parse(broken.to_vec())
+                .trouble()
+                .is_some_and(|reason| reason.contains("SVG")),
+            "the host has no reason to log"
+        );
+        let drawn = renderer.draw(&face(shown(broken)), Phase::Normal, 1)?;
+        // The face every image BareDeck can't draw shows.
+        let unsupported = renderer.draw(&face(shown(b"GIF89a")), Phase::Normal, 1)?;
+        assert_eq!(drawn.data(), unsupported.data());
+        assert!(
+            drawn.pixels().iter().any(|pixel| pixel.red() > 100),
+            "no UNSUPPORTED IMAGE text"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_with_attention_flashes_amber_on_the_blink() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let titled = || Shown {
+            title: Some("Go".to_owned()),
+            ..shown(HALVES)
+        };
+        let calm = face(titled());
+        let calling = face(Shown {
+            attention: true,
+            ..titled()
+        });
+        assert!(!calm.blinks());
+        assert!(calling.blinks());
+        // Its normal face is unchanged; the other is the waiting keys' flash.
+        let normal = renderer.draw(&calling, Phase::Normal, 1)?;
+        assert_eq!(
+            normal.data(),
+            renderer.draw(&calm, Phase::Normal, 1)?.data()
+        );
+        let flash = renderer.draw(&calling, Phase::Alternate, 1)?;
+        assert_eq!(pixel(&flash, 36, 3), AMBER);
+        assert_eq!(pixel(&flash, 10, 60), tint(AMBER, 0.29));
+        Ok(())
+    }
 }

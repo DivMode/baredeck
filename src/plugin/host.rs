@@ -243,6 +243,28 @@ enum Event {
         uuid: String,
         run: u64,
     },
+    /// A `setImage` image, read or parsed off the deck's loop (`Load`);
+    /// `None` when its file could not be read.
+    ImageReady {
+        uuid: String,
+        context: String,
+        number: u64,
+        run: u64,
+        /// The file it came from, if any, for the log.
+        file: Option<String>,
+        image: Option<Image>,
+    },
+}
+
+/// A `setImage` image to make off the deck's loop: a file to read, or bytes
+/// that are not a raster image, to parse as SVG.
+struct Load {
+    source: protocol::ImageSource,
+    /// The `setImage`'s number: it sets the states it is still the newest
+    /// `setImage` for.
+    number: u64,
+    /// The plugin's run that asked; an image for an earlier run is dropped.
+    run: u64,
 }
 
 /// A plugin's WebSocket: the handshake, which refuses browsers, the
@@ -341,9 +363,21 @@ struct Instance {
     /// What the plugin set for each state; `None` shows the manifest's.
     titles: Vec<Option<String>>,
     images: Vec<Option<Image>>,
+    /// For each state, the number of the newest `setImage` for it, so an
+    /// image made after a newer `setImage` is dropped.
+    asked: Vec<Option<u64>>,
+    /// The number of the image being made off the loop. Images are made one
+    /// at a time, so a read stuck on a stalled volume (ADR 0004) holds one
+    /// thread and a flood of SVGs one parse.
+    loading: Option<u64>,
+    /// The images waiting their turn: only those still the newest for some
+    /// state, so at most one per state.
+    queued: VecDeque<Load>,
     /// What the plugin stored with `setSettings`.
     written: Map<String, Value>,
     alert: Option<(Alert, Instant)>,
+    /// Whether the plugin asked the key to blink (`setAttention`).
+    attention: bool,
     /// Whether the plugin was sent keyDown and not yet keyUp.
     pressed: bool,
 }
@@ -361,7 +395,11 @@ impl Instance {
             state: 0,
             titles: vec![None; states],
             images: vec![None; states],
+            asked: vec![None; states],
+            loading: None,
+            queued: VecDeque::new(),
             alert: None,
+            attention: false,
             pressed: false,
         }
     }
@@ -396,7 +434,66 @@ impl Instance {
                 .or_else(|| state.title.clone())
                 .filter(|_| state.show_title),
             alert: self.alert.map(|(alert, _)| alert),
+            attention: self.attention,
         }
+    }
+
+    /// Makes `load`'s image off the deck's loop, now or once the image being
+    /// made is done. Call it after `asked` names `load`.
+    fn load(&mut self, events: &mpsc::UnboundedSender<Event>, load: Load) {
+        self.queued
+            .retain(|queued| self.asked.contains(&Some(queued.number)));
+        if self.loading.is_some() {
+            self.queued.push_back(load);
+        } else {
+            self.start(events, load);
+        }
+    }
+
+    /// The image being made is done: makes the next one still wanted.
+    fn loaded(&mut self, events: &mpsc::UnboundedSender<Event>) {
+        self.loading = None;
+        self.queued
+            .retain(|queued| self.asked.contains(&Some(queued.number)));
+        if let Some(next) = self.queued.pop_front() {
+            self.start(events, next);
+        }
+    }
+
+    fn start(&mut self, events: &mpsc::UnboundedSender<Event>, load: Load) {
+        self.loading = Some(load.number);
+        let (events, uuid, context, folder) = (
+            events.clone(),
+            self.slot.plugin.uuid.clone(),
+            self.context.clone(),
+            self.slot.plugin.folder.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            let Load {
+                source,
+                number,
+                run,
+            } = load;
+            let (file, image) = match source {
+                protocol::ImageSource::File(path) => {
+                    let image = super::read_image(&folder, &path);
+                    (Some(path), image)
+                }
+                protocol::ImageSource::Bytes(bytes) => (None, Some(Image::parse(bytes))),
+            };
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only once the host has stopped, and then no key shows the image"
+            )]
+            let _ = events.send(Event::ImageReady {
+                uuid,
+                context,
+                number,
+                run,
+                file,
+                image,
+            });
+        });
     }
 }
 
@@ -531,6 +628,7 @@ impl State {
                     instance.state = 0;
                     instance.titles = vec![None; next.info.states.len()];
                     instance.images = vec![None; next.info.states.len()];
+                    instance.asked = vec![None; next.info.states.len()];
                 }
                 instance.slot = next;
                 if settings_changed {
@@ -556,6 +654,23 @@ impl State {
                     &instance.slot.plugin.uuid,
                     instance.event("willAppear", index),
                 );
+                let troubles: Vec<String> = instance
+                    .slot
+                    .info
+                    .states
+                    .iter()
+                    .filter_map(|state| state.image.as_ref()?.trouble())
+                    .map(|reason| {
+                        format!(
+                            "The plugin {} has a manifest image for {} that BareDeck can't \
+                             draw: {reason}.",
+                            instance.slot.plugin.uuid, instance.slot.action
+                        )
+                    })
+                    .collect();
+                for message in troubles {
+                    self.log_once(message);
+                }
                 self.keys[index] = Some(instance);
             }
         }
@@ -707,6 +822,10 @@ impl State {
         for instance in self.keys.iter_mut().flatten() {
             if instance.slot.plugin.uuid == uuid {
                 instance.pressed = false;
+                instance.attention = false;
+                // Images the stopped run sent but are not yet being made
+                // are never made; one being made is dropped when done.
+                instance.queued.clear();
             }
         }
     }
@@ -830,12 +949,54 @@ impl State {
                     self.down(&uuid, "it exited", now);
                 }
             }
+            Event::ImageReady {
+                uuid,
+                context,
+                number,
+                run,
+                file,
+                image,
+            } => {
+                let current = self
+                    .plugins
+                    .get(&uuid)
+                    .is_some_and(|running| running.run == run);
+                // The key may have gone, or another taken its place.
+                let Some((_, instance)) = own_key(&mut self.keys, &uuid, &context)
+                    .filter(|(_, instance)| instance.loading == Some(number))
+                else {
+                    return;
+                };
+                instance.loaded(&self.events);
+                if !current {
+                    return;
+                }
+                let what =
+                    file.map_or_else(|| "an image".to_owned(), |path| format!("the image {path}"));
+                let Some(image) = image else {
+                    return self.log_once(format!(
+                        "The plugin {uuid} sent {what}, which BareDeck can't read: it is \
+                         missing, unreadable or over 1 MB."
+                    ));
+                };
+                // Each state this setImage is still the newest for.
+                for (shown, asked) in instance.images.iter_mut().zip(&instance.asked) {
+                    if *asked == Some(number) {
+                        *shown = Some(image.clone());
+                    }
+                }
+                if let Some(reason) = image.trouble() {
+                    self.log_once(format!(
+                        "The plugin {uuid} sent {what}, which BareDeck can't draw: {reason}."
+                    ));
+                }
+            }
         }
     }
 
     /// Carries out a message from plugin `uuid`.
     fn command(&mut self, uuid: &str, text: &str, now: Instant) {
-        use protocol::Command;
+        use protocol::{Command, ImageSource};
         let command = match protocol::command(text) {
             Ok(command) => command,
             Err(event) => {
@@ -851,20 +1012,59 @@ impl State {
                 }
             }
             Command::SetImage { context, payload } => {
-                let image = match payload.image.filter(|image| !image.trim().is_empty()) {
-                    None => Ok(None),
-                    Some(url) => protocol::data_url(&url).map(|bytes| Some(Image::new(bytes))),
-                };
-                match image {
-                    Ok(image) => {
-                        if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
-                            set(&mut instance.images, payload.state, image);
+                let source = match payload.image.filter(|image| !image.trim().is_empty()) {
+                    None => None,
+                    Some(image) => match protocol::image(&image) {
+                        Ok(source) => Some(source),
+                        Err(reason) => {
+                            return self.log_once(format!(
+                                "The plugin {uuid} sent an image BareDeck can't use: {reason}."
+                            ));
                         }
-                    }
-                    Err(reason) => self.log_once(format!(
-                        "The plugin {uuid} sent an image BareDeck can't use: {reason}."
-                    )),
+                    },
+                };
+                if let Some(ImageSource::File(path)) = &source
+                    && !super::inside(path)
+                {
+                    return self.log_once(format!(
+                        "The plugin {uuid} sent the image {path}, which is outside its folder, \
+                         so BareDeck did not read it."
+                    ));
                 }
+                let number = self.number();
+                let run = self.plugins.get(uuid).map_or(0, |running| running.run);
+                // A state the key doesn't have is ignored, before anything
+                // is read or drawn for it.
+                let Some((_, instance)) =
+                    own_key(&mut self.keys, uuid, &context).filter(|(_, instance)| {
+                        payload
+                            .state
+                            .is_none_or(|state| state < instance.asked.len())
+                    })
+                else {
+                    return;
+                };
+                set(&mut instance.asked, payload.state, Some(number));
+                let source = match source {
+                    None => return set(&mut instance.images, payload.state, None),
+                    // A PNG or JPEG is shown at once: it is decoded only
+                    // when drawn, within the face caps.
+                    Some(ImageSource::Bytes(bytes)) => match Image::raster(bytes) {
+                        Ok(image) => return set(&mut instance.images, payload.state, Some(image)),
+                        Err(bytes) => ImageSource::Bytes(bytes),
+                    },
+                    Some(file) => file,
+                };
+                // A file, or an SVG to parse: made off the deck's loop, and
+                // shown once made.
+                instance.load(
+                    &self.events,
+                    Load {
+                        source,
+                        number,
+                        run,
+                    },
+                );
             }
             Command::SetState { context, payload } => {
                 if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context)
@@ -881,6 +1081,11 @@ impl State {
             Command::ShowOk { context } => {
                 if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
                     instance.alert = Some((Alert::Ok, now + ALERT));
+                }
+            }
+            Command::SetAttention { context, payload } => {
+                if let Some((_, instance)) = own_key(&mut self.keys, uuid, &context) {
+                    instance.attention = payload.on;
                 }
             }
             Command::SetSettings { context, payload } => {
@@ -1324,9 +1529,13 @@ mod tests {
     }
 
     fn plugin() -> Arc<Plugin> {
+        plugin_in(std::env::temp_dir())
+    }
+
+    fn plugin_in(folder: PathBuf) -> Arc<Plugin> {
         Arc::new(Plugin {
             uuid: "com.example.net".to_owned(),
-            folder: std::env::temp_dir(),
+            folder,
             name: "Example".to_owned(),
             version: "1.2.0".to_owned(),
             program: Ok(PathBuf::from("unused")),
@@ -1779,6 +1988,278 @@ mod tests {
         Ok(())
     }
 
+    /// A host whose key 2 belongs to the plugin in `folder`, which has
+    /// connected; `context` is the key's.
+    struct Connected {
+        host: Host,
+        socket: Socket,
+        exit: oneshot::Sender<()>,
+        context: String,
+        fakes: mpsc::UnboundedReceiver<Fake>,
+    }
+
+    async fn connect(folder: PathBuf) -> Result<Connected> {
+        let (launcher, mut fakes) = fakes();
+        let host = Host::with_launcher(launcher, store()?);
+        let mut slot = slot("com.example.net.clients", json!({}));
+        slot.plugin = plugin_in(folder);
+        host.show(keys(&[(2, slot)]), BTreeMap::new(), Path::new(DECK));
+        let Fake {
+            mut socket, exit, ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        let appear = next(&mut socket).await?;
+        let context = appear["context"].as_str().context("a context")?.to_owned();
+        Ok(Connected {
+            host,
+            socket,
+            exit,
+            context,
+            fakes,
+        })
+    }
+
+    async fn set_image(
+        socket: &mut Socket,
+        context: &str,
+        image: &str,
+        state: Option<usize>,
+    ) -> Result<()> {
+        let mut payload = json!({ "image": image });
+        if let Some(state) = state {
+            payload["state"] = json!(state);
+        }
+        let message = json!({ "event": "setImage", "context": context, "payload": payload });
+        send(socket, message).await
+    }
+
+    async fn set_state(socket: &mut Socket, context: &str, state: usize) -> Result<()> {
+        let message =
+            json!({ "event": "setState", "context": context, "payload": { "state": state } });
+        send(socket, message).await
+    }
+
+    fn image_bytes(face: &PluginFace) -> Option<&[u8]> {
+        Some(face.shown.as_ref()?.image.as_ref()?.bytes())
+    }
+
+    /// A face check: the key shows exactly `bytes`.
+    fn showing(bytes: &[u8]) -> impl Fn(&PluginFace) -> bool + '_ {
+        move |face| image_bytes(face) == Some(bytes)
+    }
+
+    /// A one-colour SVG.
+    fn svg(fill: &str) -> String {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><rect width="1" height="1" fill="{fill}"/></svg>"#
+        )
+    }
+
+    #[tokio::test]
+    async fn set_image_takes_svg_strings_and_files_inside_the_plugins_folder() -> Result<()> {
+        let folder = scratch()?;
+        fs::create_dir_all(folder.join("imgs"))?;
+        let blue = svg("#00f");
+        let png = png()?;
+        fs::write(folder.join("imgs/key.svg"), &blue)?;
+        fs::write(folder.join("imgs/key.png"), &png)?;
+        let yellow = svg("#ff0");
+        fs::write(folder.join("imgs/other.svg"), &yellow)?;
+        // Beside the plugin's folder, where the plugin must not reach.
+        let secret = svg("#0f0");
+        fs::write(folder.with_file_name("secret.svg"), &secret)?;
+        let Connected {
+            mut host,
+            mut socket,
+            exit: _exit,
+            context,
+            ..
+        } = connect(folder).await?;
+
+        let red = svg("#f00");
+        set_image(&mut socket, &context, &red, None).await?;
+        let shown = face(&mut host, 2, showing(red.as_bytes())).await?;
+        assert!(
+            shown
+                .shown
+                .as_ref()
+                .and_then(|shown| shown.image.as_ref())
+                .is_some_and(|image| matches!(image.kind(), crate::plugin::ImageKind::Svg(_)))
+        );
+
+        // A file, with no extension found as a manifest image is: SVG first.
+        set_image(&mut socket, &context, "imgs/key", None).await?;
+        face(&mut host, 2, showing(blue.as_bytes())).await?;
+        set_image(&mut socket, &context, "imgs/key.png", Some(0)).await?;
+        face(&mut host, 2, showing(&png)).await?;
+
+        // A path out of the folder is refused. A file for state 1 is read
+        // after anything asked before it, so once state 1 shows it, any read
+        // of the secret would have been done too.
+        set_image(&mut socket, &context, "../secret.svg", Some(0)).await?;
+        set_image(&mut socket, &context, "imgs/other.svg", Some(1)).await?;
+        set_state(&mut socket, &context, 1).await?;
+        face(&mut host, 2, showing(yellow.as_bytes())).await?;
+        set_state(&mut socket, &context, 0).await?;
+        let shown = face(&mut host, 2, |face| title(face) == Some("Idle")).await?;
+        assert_eq!(image_bytes(&shown), Some(&png[..]));
+        Ok(())
+    }
+
+    /// An image file whose read is held: a FIFO, whose open waits for a
+    /// writer, given `late` once released, or once the test ends early, so
+    /// the read never holds the runtime.
+    #[cfg(unix)]
+    struct Held {
+        release: std::sync::mpsc::Sender<()>,
+        writer: std::thread::JoinHandle<std::io::Result<()>>,
+    }
+
+    #[cfg(unix)]
+    fn hold(path: &Path, late: String) -> Result<Held> {
+        let made = std::process::Command::new("mkfifo").arg(path).status()?;
+        anyhow::ensure!(made.success(), "mkfifo failed");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let path = path.to_owned();
+        let writer = std::thread::spawn(move || {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "released or dropped, the image is written"
+            )]
+            let _ = released.recv();
+            fs::write(&path, late)
+        });
+        Ok(Held { release, writer })
+    }
+
+    #[cfg(unix)]
+    impl Held {
+        fn release(&self) -> Result<()> {
+            Ok(self.release.send(())?)
+        }
+
+        fn written(self) -> Result<()> {
+            Ok(self
+                .writer
+                .join()
+                .map_err(|_| anyhow!("the FIFO writer panicked"))??)
+        }
+    }
+
+    /// A `setImage` file still being read when a newer `setImage` for the
+    /// same state arrives never replaces it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_newer_set_image_wins_over_a_file_still_being_read() -> Result<()> {
+        let folder = scratch()?;
+        fs::create_dir_all(&folder)?;
+        let held = hold(&folder.join("slow.svg"), svg("#0f0"))?;
+        let blue = svg("#00f");
+        fs::write(folder.join("fast.svg"), &blue)?;
+        let Connected {
+            mut host,
+            mut socket,
+            exit: _exit,
+            context,
+            ..
+        } = connect(folder).await?;
+
+        set_image(&mut socket, &context, "slow.svg", Some(0)).await?;
+        // A PNG shows at once, while the file is still held.
+        let png = png()?;
+        let url = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&png)
+        );
+        set_image(&mut socket, &context, &url, Some(0)).await?;
+        face(&mut host, 2, showing(&png)).await?;
+
+        // Read after the slow file, so once state 1 shows it the slow read
+        // has been handled.
+        set_image(&mut socket, &context, "fast.svg", Some(1)).await?;
+        held.release()?;
+        set_state(&mut socket, &context, 1).await?;
+        face(&mut host, 2, showing(blue.as_bytes())).await?;
+        set_state(&mut socket, &context, 0).await?;
+        let shown = face(&mut host, 2, |face| title(face) == Some("Idle")).await?;
+        assert_eq!(image_bytes(&shown), Some(&png[..]));
+        held.written()
+    }
+
+    /// SVGs sent inline are parsed off the deck's loop, one at a time per
+    /// key: while an image is being made, those that follow wait, and only
+    /// the newest for each state is shown.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inline_svgs_wait_their_turn_and_only_the_newest_is_shown() -> Result<()> {
+        let folder = scratch()?;
+        fs::create_dir_all(&folder)?;
+        let held = hold(&folder.join("slow.svg"), svg("#0f0"))?;
+        let Connected {
+            mut host,
+            mut socket,
+            exit: _exit,
+            context,
+            ..
+        } = connect(folder).await?;
+
+        set_image(&mut socket, &context, "slow.svg", Some(0)).await?;
+        let (first, second, third) = (svg("#100"), svg("#200"), svg("#300"));
+        set_image(&mut socket, &context, &first, Some(1)).await?;
+        set_image(&mut socket, &context, &second, Some(0)).await?;
+        let url = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&third)
+        );
+        set_image(&mut socket, &context, &url, Some(0)).await?;
+        let marker =
+            json!({ "event": "setTitle", "context": context, "payload": { "title": "sent" } });
+        send(&mut socket, marker).await?;
+        // All taken in, none parsed on the loop: the key shows none of them.
+        let shown = face(&mut host, 2, |face| title(face) == Some("sent")).await?;
+        assert_eq!(image_bytes(&shown), None);
+
+        held.release()?;
+        face(&mut host, 2, showing(third.as_bytes())).await?;
+        // The newest for another state is kept, not dropped for state 0's.
+        set_state(&mut socket, &context, 1).await?;
+        face(&mut host, 2, showing(first.as_bytes())).await?;
+        held.written()
+    }
+
+    #[tokio::test]
+    async fn set_attention_blinks_a_key_until_it_is_off_or_the_plugin_stops() -> Result<()> {
+        let Connected {
+            mut host,
+            mut socket,
+            exit,
+            context,
+            mut fakes,
+        } = connect(std::env::temp_dir()).await?;
+        let attention = |on: bool| json!({ "event": "setAttention", "context": context, "payload": { "on": on } });
+        let blinking = |face: &PluginFace| crate::state::Face::Plugin(face.clone()).blinks();
+        let shown = face(&mut host, 2, |face| face.note == PluginNote::Running).await?;
+        assert!(!blinking(&shown));
+
+        send(&mut socket, attention(true)).await?;
+        face(&mut host, 2, blinking).await?;
+        send(&mut socket, attention(false)).await?;
+        face(&mut host, 2, |face| {
+            face.note == PluginNote::Running && !blinking(face)
+        })
+        .await?;
+
+        // A plugin that stops takes its attention with it.
+        send(&mut socket, attention(true)).await?;
+        face(&mut host, 2, blinking).await?;
+        drop(exit);
+        face(&mut host, 2, |face| face.note == PluginNote::NotRunning).await?;
+        let _restarted = launched(&mut fakes).await?;
+        let shown = face(&mut host, 2, |face| face.note == PluginNote::Running).await?;
+        assert!(!blinking(&shown));
+        Ok(())
+    }
+
     /// A BareDeck run, its settings saved in `directory`, with the plugin of
     /// one key of deck file `deck` connected. Returns the host, the plugin's
     /// socket, the settings its key appeared with and its global settings.
@@ -1854,6 +2335,7 @@ mod tests {
                 image: None,
                 title: Some(text.to_owned()),
                 alert: None,
+                attention: false,
             }),
         })
     }

@@ -118,6 +118,11 @@ pub enum Command {
     ShowOk {
         context: String,
     },
+    /// BareDeck's extension (ADR 0006 decision 6): the key blinks while on.
+    SetAttention {
+        context: String,
+        payload: AttentionPayload,
+    },
     SetSettings {
         context: String,
         payload: Value,
@@ -155,6 +160,11 @@ pub struct StatePayload {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct AttentionPayload {
+    pub on: bool,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct UrlPayload {
     pub url: String,
 }
@@ -182,6 +192,31 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
     &STANDARD,
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
+
+/// What a `setImage` image is, as Elgato's SDK has it: a data URL, an SVG
+/// string, or a path to a file in the plugin's folder.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImageSource {
+    Bytes(Vec<u8>),
+    File(String),
+}
+
+pub fn image(image: &str) -> Result<ImageSource, String> {
+    // A byte order mark is kept when a plugin reads an SVG file as text.
+    let image = image.trim_start_matches('\u{feff}').trim();
+    if image.starts_with("data:") {
+        return data_url(image).map(ImageSource::Bytes);
+    }
+    // No path starts like markup, so markup is an SVG: `<svg`, `<?xml`, a
+    // doctype or a comment.
+    if image.starts_with('<') {
+        if image.len() > MAX_IMAGE {
+            return Err("the image is over 1 MB".to_owned());
+        }
+        return Ok(ImageSource::Bytes(image.as_bytes().to_vec()));
+    }
+    Ok(ImageSource::File(image.to_owned()))
+}
 
 /// The bytes of a `setImage` data URL, base64 or URL-encoded, at most
 /// `MAX_IMAGE` of them.
@@ -253,5 +288,39 @@ mod tests {
         assert!(data_url("imgs/key.png").is_err());
         let huge = format!("data:image/png;base64,{}", "A".repeat(MAX_IMAGE * 2));
         assert_eq!(data_url(&huge), Err("the image is over 1 MB".to_owned()));
+    }
+
+    #[test]
+    fn a_set_image_is_a_data_url_an_svg_string_or_a_file() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+        assert_eq!(
+            image("data:image/svg+xml,%3Csvg%3E"),
+            Ok(ImageSource::Bytes(b"<svg>".to_vec()))
+        );
+        assert_eq!(image(svg), Ok(ImageSource::Bytes(svg.as_bytes().to_vec())));
+        assert_eq!(
+            image("<?xml version=\"1.0\"?><svg/>"),
+            Ok(ImageSource::Bytes(
+                b"<?xml version=\"1.0\"?><svg/>".to_vec()
+            ))
+        );
+        // Illustrator's exports open with a comment.
+        let commented = "<!-- Generator: Adobe Illustrator --><svg/>";
+        assert_eq!(
+            image(commented),
+            Ok(ImageSource::Bytes(commented.as_bytes().to_vec()))
+        );
+        // As does a file read as text with its byte order mark.
+        assert_eq!(
+            image("\u{feff}<svg/>"),
+            Ok(ImageSource::Bytes(b"<svg/>".to_vec()))
+        );
+        assert_eq!(
+            image("imgs/key"),
+            Ok(ImageSource::File("imgs/key".to_owned()))
+        );
+        // The 1 MB cap holds for SVG strings too.
+        let huge = format!("<svg>{}</svg>", " ".repeat(MAX_IMAGE));
+        assert_eq!(image(&huge), Err("the image is over 1 MB".to_owned()));
     }
 }
