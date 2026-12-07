@@ -303,8 +303,10 @@ impl Renderer {
 
     /// What a running plugin shows: its image filling the key, its title
     /// over it, or an alert in their place while one is shown. A key the
-    /// plugin asked to blink (`setAttention`) flashes amber as T3 Code's
-    /// waiting keys do, its title alone on the flash.
+    /// plugin asked to blink (`setAttention`) shows on the blink the image
+    /// the plugin gave for it, its title over it as on the face; without
+    /// one, or when it can't be drawn, it flashes amber as T3 Code's waiting
+    /// keys do, its title alone on the flash.
     fn plugin(&self, tile: &mut Pixmap, shown: &Shown, flash: Flash) {
         match shown.alert {
             Some(Alert::Ok) => {
@@ -321,8 +323,14 @@ impl Renderer {
         }
         let image = match &shown.image {
             _ if flash == Flash::Flashing => {
-                self.panel(tile, AMBER, flash);
-                false
+                let drawn = shown.flash.as_ref().is_some_and(|image| {
+                    tile.fill(color(BLACK));
+                    self.image(tile, image)
+                });
+                if !drawn {
+                    self.panel(tile, AMBER, flash);
+                }
+                drawn
             }
             Some(image) => {
                 tile.fill(color(BLACK));
@@ -507,12 +515,14 @@ fn raster(tile: &mut Pixmap, bytes: &[u8]) -> bool {
         return false;
     };
     let side = tile.width();
-    let rgba = image::imageops::resize(
-        &decoded.to_rgba8(),
-        side,
-        side,
-        image::imageops::FilterType::Triangle,
-    );
+    let decoded = decoded.to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width >= side && height >= side && width.is_multiple_of(side) && height.is_multiple_of(side)
+    {
+        blocks(tile, &decoded);
+        return true;
+    }
+    let rgba = image::imageops::resize(&decoded, side, side, image::imageops::FilterType::Triangle);
     for (pixel, source) in tile.pixels_mut().iter_mut().zip(rgba.pixels()) {
         let [red, green, blue, alpha] = source.0;
         // Over the key's black background.
@@ -524,6 +534,38 @@ fn raster(tile: &mut Pixmap, bytes: &[u8]) -> bool {
         *pixel = ColorU8::from_rgba(over(red), over(green), over(blue), 255).premultiply();
     }
     true
+}
+
+/// Puts a raster image whose sides are whole multiples of the key's over the
+/// key's black, each block of its pixels averaged, as an SVG is (`svg`): a
+/// 216-pixel image made for the window's preview stays sharp on a 72-pixel
+/// key, where a resampling filter would blur each block into its
+/// neighbours. An image already the key's size is copied as it is.
+fn blocks(tile: &mut Pixmap, rgba: &image::RgbaImage) {
+    let side = tile.width();
+    let (across, down) = (rgba.width() / side, rgba.height() / side);
+    // Each colour is put over black (times its alpha) before it is summed,
+    // so the mean is that of the block as drawn; 255 undoes the alpha.
+    let count = across * down * 255;
+    for (y, line) in (0..side).zip(tile.pixels_mut().chunks_mut(side as usize)) {
+        for (x, pixel) in (0..side).zip(line.iter_mut()) {
+            let mut sum = [0_u32; 3];
+            for row in y * down..(y + 1) * down {
+                for column in x * across..(x + 1) * across {
+                    let [red, green, blue, alpha] = rgba.get_pixel(column, row).0;
+                    for (total, channel) in sum.iter_mut().zip([red, green, blue]) {
+                        *total += u32::from(channel) * u32::from(alpha);
+                    }
+                }
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "an average of bytes is at most 255"
+            )]
+            let [red, green, blue] = sum.map(|total| ((total + count / 2) / count) as u8);
+            *pixel = ColorU8::from_rgba(red, green, blue, 255).premultiply();
+        }
+    }
 }
 
 /// The window's preview draws each key pixel as a 3×3 block: 216 pixels,
@@ -684,6 +726,8 @@ fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Context;
+
     use super::*;
 
     /// A running plugin's key showing `image` alone.
@@ -693,6 +737,7 @@ mod tests {
             title: None,
             alert: None,
             attention: false,
+            flash: None,
         }
     }
 
@@ -815,6 +860,229 @@ mod tests {
         let flash = renderer.draw(&calling, Phase::Alternate, 1)?;
         assert_eq!(pixel(&flash, 36, 3), AMBER);
         assert_eq!(pixel(&flash, 10, 60), tint(AMBER, 0.29));
+        Ok(())
+    }
+
+    #[test]
+    fn a_key_given_a_second_image_shows_it_on_the_blink() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let green = png(1, 1, &[0, 255, 0, 255])?;
+        let titled = |flash: Option<&[u8]>| Shown {
+            title: Some("Go".to_owned()),
+            attention: true,
+            flash: flash.map(|bytes| Image::parse(bytes.to_vec())),
+            ..shown(HALVES)
+        };
+        let calling = face(titled(Some(&green)));
+        // The face is the plugin's own; the blink shows the second image,
+        // the title over it.
+        let calm = face(Shown {
+            attention: false,
+            flash: None,
+            ..titled(None)
+        });
+        assert_eq!(
+            renderer.draw(&calling, Phase::Normal, 1)?.data(),
+            renderer.draw(&calm, Phase::Normal, 1)?.data()
+        );
+        let blink = renderer.draw(&calling, Phase::Alternate, 1)?;
+        assert_eq!(pixel(&blink, 1, 1), [0, 255, 0]);
+        assert_eq!(pixel(&blink, 70, 30), [0, 255, 0]);
+        assert!(
+            (24..48)
+                .flat_map(|x| (50..70).map(move |y| (x, y)))
+                .any(|(x, y)| pixel(&blink, x, y) == TEXT),
+            "no title on the blink"
+        );
+        // One that can't be drawn leaves the amber flash.
+        let amber = renderer.draw(&face(titled(None)), Phase::Alternate, 1)?;
+        let broken = renderer.draw(&face(titled(Some(b"GIF89a"))), Phase::Alternate, 1)?;
+        assert_eq!(broken.data(), amber.data());
+        Ok(())
+    }
+
+    /// A PNG of `width` by `height` RGBA pixels.
+    fn png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            rgba,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(png)
+    }
+
+    /// An opaque picture `side` pixels a side whose every pixel differs
+    /// from its neighbours, from `colour` at each pixel.
+    fn picture(side: u32, colour: impl Fn(u32, u32) -> Rgb) -> Vec<u8> {
+        (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let [red, green, blue] = colour(x, y);
+                [red, green, blue, 255]
+            })
+            .collect()
+    }
+
+    /// The key's pixels, as opaque RGBA.
+    fn drawn(tile: &Pixmap) -> Vec<u8> {
+        tile.pixels()
+            .iter()
+            .flat_map(|pixel| {
+                let pixel = pixel.demultiply();
+                [pixel.red(), pixel.green(), pixel.blue(), pixel.alpha()]
+            })
+            .collect()
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each channel is taken modulo 256"
+    )]
+    fn pattern(x: u32, y: u32) -> Rgb {
+        [
+            ((x * 7 + y * 3) % 256) as u8,
+            ((y * 5 + 40) % 256) as u8,
+            ((x ^ y) * 9 % 256) as u8,
+        ]
+    }
+
+    #[test]
+    fn a_png_three_times_the_keys_size_reduces_to_the_picture_it_was_made_from() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let small = picture(SIZE, pattern);
+        // Each pixel repeated into a 3×3 block.
+        let side = SIZE * 3;
+        let large = picture(side, |x, y| pattern(x / 3, y / 3));
+        let tile = renderer.draw(&face(shown(&png(side, side, &large)?)), Phase::Normal, 1)?;
+        assert_eq!(drawn(&tile), small);
+        // The window's preview, at the image's own size, shows it as it is.
+        let preview = renderer.draw(
+            &face(shown(&png(side, side, &large)?)),
+            Phase::Normal,
+            PREVIEW_SCALE,
+        )?;
+        assert_eq!(drawn(&preview), large);
+        Ok(())
+    }
+
+    #[test]
+    fn a_png_three_times_the_keys_size_reduces_to_its_block_means() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let side = SIZE * 3;
+        let large = picture(side, pattern);
+        // Each key pixel is the mean of its 3×3 block, to the nearest.
+        let expected = picture(SIZE, |x, y| {
+            let mut sum = [0_u32; 3];
+            for (dx, dy) in (0..3).flat_map(|dx| (0..3).map(move |dy| (dx, dy))) {
+                for (total, channel) in sum.iter_mut().zip(pattern(x * 3 + dx, y * 3 + dy)) {
+                    *total += u32::from(channel);
+                }
+            }
+            sum.map(|total| u8::try_from((total * 2 + 9) / 18).unwrap_or(u8::MAX))
+        });
+        let tile = renderer.draw(&face(shown(&png(side, side, &large)?)), Phase::Normal, 1)?;
+        assert_eq!(drawn(&tile), expected);
+
+        // An antialiased SVG, and the same drawing as a PNG, reduce alike.
+        let circle = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+            <rect width="10" height="10" fill="#000"/><circle cx="5" cy="5" r="3.7" fill="#fc8"/>
+        </svg>"##;
+        let pixels = draw_svg(circle).map_err(|reason| anyhow!(reason))?;
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255),
+            "the drawing is opaque, so its premultiplied pixels are its PNG's"
+        );
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[0] != 0 && pixel[0] != 0xff),
+            "the circle's edge is antialiased"
+        );
+        let from_svg = renderer.draw(&face(shown(circle)), Phase::Normal, 1)?;
+        let from_png = renderer.draw(&face(shown(&png(side, side, &pixels)?)), Phase::Normal, 1)?;
+        assert_eq!(drawn(&from_png), drawn(&from_svg));
+        Ok(())
+    }
+
+    #[test]
+    fn a_block_is_averaged_as_drawn_over_black_whatever_its_alpha() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let side = SIZE * 3;
+        // Every 3×3 block: one opaque white pixel, one half-transparent
+        // orange one, and seven fully transparent red ones, which show black.
+        let rgba: Vec<u8> = (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x % 3, y % 3)))
+            .flat_map(|cell| match cell {
+                (0, 0) => [255, 255, 255, 255],
+                (1, 0) => [200, 100, 50, 128],
+                _ => [255, 0, 0, 0],
+            })
+            .collect();
+        let tile = renderer.draw(&face(shown(&png(side, side, &rgba)?)), Phase::Normal, 1)?;
+        // Over black, then the mean of nine, to the nearest:
+        // red (255·255 + 200·128) / (255·9) = 39.49 → 39,
+        // green (255·255 + 100·128) / 2295 = 33.9 → 34,
+        // blue (255·255 + 50·128) / 2295 = 31.1 → 31.
+        assert_eq!(drawn(&tile), picture(SIZE, |_, _| [39, 34, 31]));
+        Ok(())
+    }
+
+    #[test]
+    fn each_side_is_averaged_by_its_own_multiple() -> Result<()> {
+        let renderer = Renderer::new()?;
+        // 144 across and 216 down: blocks two wide and three tall.
+        let (width, height) = (SIZE * 2, SIZE * 3);
+        let colour = |x: u32, y: u32| -> Rgb {
+            [
+                u8::try_from((x * 7 + y * 3) % 256).unwrap_or(0),
+                u8::try_from((x * 2 + y * 11) % 256).unwrap_or(0),
+                u8::try_from((x * 13) % 256).unwrap_or(0),
+            ]
+        };
+        let rgba: Vec<u8> = (0..height)
+            .flat_map(|y| (0..width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                let [red, green, blue] = colour(x, y);
+                [red, green, blue, 255]
+            })
+            .collect();
+        let expected = picture(SIZE, |x, y| {
+            let mut sum = [0_u32; 3];
+            for (dx, dy) in (0..2).flat_map(|dx| (0..3).map(move |dy| (dx, dy))) {
+                for (total, channel) in sum.iter_mut().zip(colour(x * 2 + dx, y * 3 + dy)) {
+                    *total += u32::from(channel);
+                }
+            }
+            sum.map(|total| u8::try_from((total * 2 + 6) / 12).unwrap_or(u8::MAX))
+        });
+        let tile = renderer.draw(&face(shown(&png(width, height, &rgba)?)), Phase::Normal, 1)?;
+        assert_eq!(drawn(&tile), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_png_the_keys_size_is_drawn_unchanged_and_an_odd_size_is_resized() -> Result<()> {
+        let renderer = Renderer::new()?;
+        let small = picture(SIZE, pattern);
+        let tile = renderer.draw(&face(shown(&png(SIZE, SIZE, &small)?)), Phase::Normal, 1)?;
+        assert_eq!(drawn(&tile), small);
+
+        // 100 pixels is no multiple of 72: filtered down as before.
+        let odd = picture(100, pattern);
+        let tile = renderer.draw(&face(shown(&png(100, 100, &odd)?)), Phase::Normal, 1)?;
+        let source = image::RgbaImage::from_raw(100, 100, odd).context("a 100-pixel image")?;
+        let filtered =
+            image::imageops::resize(&source, SIZE, SIZE, image::imageops::FilterType::Triangle);
+        assert_eq!(drawn(&tile), filtered.into_raw());
         Ok(())
     }
 }

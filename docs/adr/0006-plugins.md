@@ -223,12 +223,31 @@ There were four ways to add integrations without growing the core:
    - `showAlert` and `showOk` are drawn by BareDeck.
    - New dependencies: `resvg`, a base64 decoder, and tokio's `net` and
      `process` features.
+   - Amended: a PNG or JPEG whose sides are whole multiples of the key's is
+     reduced by averaging each block of its pixels over the key's black, as
+     an SVG, drawn once at the window preview's 216 pixels, already is. A
+     plugin can then draw a face at 216 pixels, three times the MK.2's key,
+     and have it stay sharp on the key, where the Triangle filter used for
+     other sizes blurs each block into its neighbours. One the key's size is
+     drawn as it is; any other size is resized as before.
 
 6. **Two BareDeck extensions, both invisible to other hosts.**
    - **`setAttention { on }`** makes a key blink: BareDeck alternates two
      images it draws once, as T3 Code's waiting keys blink today. A plugin
      sends it only when `-info` says the host is BareDeck. The `openaction`
      crate sends it through `send_arbitrary_json`.
+   - Amended: `setAttention { on, image }` may name the blink's second image,
+     taken as `setImage` takes one (a data URL, an SVG string or a file in the
+     plugin's folder), within the same 1 MB cap, through the key's image
+     queue off the deck's loop, and refused with the same log line. The
+     amber flash replaces the face with the title alone, so a plugin that
+     draws a count into its image would lose it on every flash; with an
+     image, the key alternates between its face and that image, the title
+     over both. The image is part of the face, so each of the two frames is
+     encoded once and a blink only writes one of the two kept. A new
+     `setImage` keeps it; an image refused, or one that can't be drawn,
+     leaves the amber flash; `on: false`, or the plugin stopping, forgets
+     it. Without `image`, the blink is as before.
    - **`baredeck.json`** describes a plugin's settings as typed fields: text,
      number, switch, choice, file and secret. Its `plugin` list holds the
      fields every key of the plugin shares, written to
