@@ -86,6 +86,8 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 # Tests act as plugins, connecting to the plugin host.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+# The paused clock, for the host's restart timings.
+tokio = { version = "1", features = ["test-util"] }
 # GPUI's test platform: windows, keys and text input with no display, for the
 # window's tests.
 gpui = { version = "0.2.2", features = ["test-support"] }
