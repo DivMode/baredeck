@@ -394,7 +394,7 @@ struct Instance {
     /// thread and a flood of SVGs one parse.
     loading: Option<u64>,
     /// The images waiting their turn: only those still the newest for some
-    /// state, so at most one per state.
+    /// state or for the blink, so at most one per state and one for the blink.
     queued: VecDeque<Load>,
     /// What the plugin stored with `setSettings`.
     written: Map<String, Value>,
