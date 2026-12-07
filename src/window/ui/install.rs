@@ -203,7 +203,8 @@ impl AppView {
         let part = match &self.install {
             Install::Idle => part.child(text(13., MUTED).line_height(relative(1.5)).child(
                 "A repository whose releases hold a plugin, as github.com/<owner>/<repo>, \
-                 with @<tag> for one release. Nothing is installed until you confirm.",
+                 with /<plugin UUID> for one of several plugins and @<tag> for one release. \
+                 Nothing is installed until you confirm.",
             )),
             Install::Working(doing) => part.child(text(13., MUTED).child(doing.clone())),
             Install::Failed(error) => part.child(

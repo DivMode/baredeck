@@ -86,7 +86,8 @@ enum PluginCommand {
     /// Install the plugin in a GitHub repository's latest release, or in the
     /// release with the given tag, once you confirm.
     Install {
-        /// github.com/<owner>/<repo>, optionally followed by @<tag>.
+        /// github.com/<owner>/<repo>, optionally followed by /<plugin UUID>,
+        /// for a release that holds several plugins, and @<tag>.
         repository: String,
     },
     /// Install the latest release of the repository a plugin was installed
