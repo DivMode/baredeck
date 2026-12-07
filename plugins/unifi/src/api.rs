@@ -710,10 +710,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_console_that_is_not_there_is_offline_alike_for_every_request() -> Result<()> {
-        // A port that was just free, now closed.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-        let base = Url::parse(&format!("https://{}/", listener.local_addr()?))?;
-        drop(listener);
+        // Port 0, where no server can listen, so every connection fails
+        // alike and at once. A port that was free and given back could be
+        // taken by another test meanwhile and answer one of the requests.
+        let base = Url::parse("https://127.0.0.1:0/")?;
         let console =
             Console::new(api(&base)?, Arc::new(Pin::default())).map_err(|f| anyhow!("{f}"))?;
         let key = key("the-key")?;
