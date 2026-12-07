@@ -16,7 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
-    io,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -73,25 +73,77 @@ pub struct State {
     pub show_title: bool,
 }
 
-/// A PNG or JPEG for a key, hashed once so faces compare cheaply.
+/// A PNG, JPEG or SVG for a key, hashed once so faces compare cheaply. A
+/// raster image is decoded when it is drawn; an SVG is drawn once, when the
+/// image is made, which is always off the deck's loop (`Image::parse`).
 #[derive(Clone, Debug)]
 pub struct Image {
     hash: u64,
     bytes: Arc<[u8]>,
+    kind: ImageKind,
+}
+
+/// What an image's bytes turned out to be.
+#[derive(Clone, Debug)]
+pub enum ImageKind {
+    /// A raster image, decoded when it is drawn: PNG or JPEG are drawn.
+    Raster,
+    /// An SVG, already drawn: premultiplied RGBA pixels at the window
+    /// preview's size, which a key's face only copies.
+    Svg(Arc<[u8]>),
+    /// Neither: why it can't be drawn.
+    Unreadable(String),
 }
 
 impl Image {
-    pub fn new(bytes: Vec<u8>) -> Self {
+    /// The image, when `bytes` carry a raster image's signature; otherwise
+    /// the bytes back, for `parse`. Cheap enough for the deck's loop: a hash
+    /// and a signature check.
+    pub fn raster(bytes: Vec<u8>) -> Result<Self, Vec<u8>> {
+        if image::guess_format(&bytes).is_err() {
+            return Err(bytes);
+        }
+        Ok(Self::with(bytes, ImageKind::Raster))
+    }
+
+    /// The image `bytes` hold, an SVG drawn. Drawing can take as long as the
+    /// SVG is complex, so this runs only off the deck's loop.
+    pub fn parse(bytes: Vec<u8>) -> Self {
+        // A raster image's signature decides, so a PNG never reaches the SVG
+        // parser.
+        Self::raster(bytes).unwrap_or_else(|bytes| {
+            let kind = match crate::render::draw_svg(&bytes) {
+                Ok(drawn) => ImageKind::Svg(drawn),
+                Err(reason) => ImageKind::Unreadable(reason),
+            };
+            Self::with(bytes, kind)
+        })
+    }
+
+    fn with(bytes: Vec<u8>, kind: ImageKind) -> Self {
         let mut hasher = DefaultHasher::new();
         bytes.hash(&mut hasher);
         Self {
             hash: hasher.finish(),
             bytes: bytes.into(),
+            kind,
         }
     }
 
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    pub fn kind(&self) -> &ImageKind {
+        &self.kind
+    }
+
+    /// Why the image can't be drawn, when it can't be.
+    pub fn trouble(&self) -> Option<&str> {
+        match &self.kind {
+            ImageKind::Unreadable(reason) => Some(reason),
+            _ => None,
+        }
     }
 }
 
@@ -299,31 +351,37 @@ fn load_action(folder: &Path, declared: &ManifestAction) -> Action {
     }
 }
 
-/// The image a manifest names: a path inside the plugin's folder, usually
-/// without its extension, which is then looked for as `@2x.png` and `.png`,
-/// as OpenDeck does.
+/// The image a manifest or `setImage` names: a path inside the plugin's
+/// folder, usually without its extension, which is then looked for as
+/// `.svg`, `@2x.png` and `.png`, as OpenDeck does. It reads files, so it runs
+/// off the deck's loop.
 fn read_image(folder: &Path, path: &str) -> Option<Image> {
     if !inside(path) {
         return None;
     }
     let lower = path.to_lowercase();
-    let candidates = if [".png", ".jpg", ".jpeg"]
+    let candidates = if [".png", ".jpg", ".jpeg", ".svg"]
         .iter()
         .any(|end| lower.ends_with(end))
     {
         vec![folder.join(path)]
     } else {
         vec![
+            folder.join(format!("{path}.svg")),
             folder.join(format!("{path}@2x.png")),
             folder.join(format!("{path}.png")),
         ]
     };
     candidates.into_iter().find_map(|candidate| {
-        let size = fs::metadata(&candidate).ok()?.len();
-        if size > MAX_IMAGE as u64 {
-            return None;
-        }
-        fs::read(candidate).ok().map(Image::new)
+        // Read with a cap, not after checking the size: a pipe, or a link to
+        // a device, has no size.
+        let mut bytes = Vec::new();
+        fs::File::open(candidate)
+            .ok()?
+            .take(MAX_IMAGE as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= MAX_IMAGE).then(|| Image::parse(bytes))
     })
 }
 
@@ -915,6 +973,28 @@ mod tests {
             none.get("com.example.net.clients"),
             Some(Lookup::Missing)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_image_path_without_an_extension_is_an_svg_first() -> Result<()> {
+        let plugins = Folder::new("svg")?;
+        let folder = &plugins.0;
+        fs::create_dir_all(folder.join("imgs"))?;
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"/>"#;
+        let png = b"\x89PNG\r\n\x1a\n";
+        fs::write(folder.join("imgs/both.svg"), svg)?;
+        fs::write(folder.join("imgs/both.png"), png)?;
+        fs::write(folder.join("imgs/only@2x.png"), png)?;
+        let read = |path: &str| read_image(folder, path).map(|image| image.bytes().to_vec());
+        assert_eq!(read("imgs/both"), Some(svg.to_vec()));
+        assert!(
+            read_image(folder, "imgs/both")
+                .is_some_and(|image| matches!(image.kind(), ImageKind::Svg(_)))
+        );
+        assert_eq!(read("imgs/only"), Some(png.to_vec()));
+        assert_eq!(read("imgs/both.svg"), Some(svg.to_vec()));
+        assert_eq!(read("imgs/both.png"), Some(png.to_vec()));
         Ok(())
     }
 

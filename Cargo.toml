@@ -29,6 +29,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 # Waits on the T3 Code socket until data, a deadline or a key press: kqueue,
 # epoll or IOCP.
 polling = "3"
+# SVG key images from plugins (ADR 0006 decision 5), with their text in the
+# embedded Inter. GPUI already builds it.
+resvg = { version = "0.45", default-features = false, features = ["text"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }

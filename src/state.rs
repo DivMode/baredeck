@@ -899,13 +899,14 @@ pub struct PluginFace {
 }
 
 /// What a running plugin's key shows: the image and title of its state, as
-/// the manifest gives them or the plugin set them, and an alert while one is
-/// shown.
+/// the manifest gives them or the plugin set them, an alert while one is
+/// shown, and whether the plugin asked the key to blink (`setAttention`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Shown {
     pub image: Option<crate::plugin::Image>,
     pub title: Option<String>,
     pub alert: Option<Alert>,
+    pub attention: bool,
 }
 
 /// `showOk` and `showAlert`.
@@ -1036,6 +1037,9 @@ impl Face {
         match self {
             Self::Count(Count::Needs, count) | Self::Overview { needs: count, .. } => *count > 0,
             Self::Urgent(Some((_, _, waiting))) => *waiting,
+            Self::Plugin(PluginFace {
+                shown: Some(shown), ..
+            }) => shown.attention,
             _ => false,
         }
     }
