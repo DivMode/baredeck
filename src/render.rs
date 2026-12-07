@@ -7,10 +7,16 @@ mod controls;
 
 use anyhow::{Result, anyhow};
 use elgato_streamdeck::{images::convert_image, info::Kind};
-use fontdue::{Font, FontSettings};
 use image::{DynamicImage, ImageBuffer};
 use resvg::usvg::{self, fontdb};
-use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
+use skrifa::{
+    FontRef, GlyphId, MetadataProvider, OutlineGlyphCollection,
+    charmap::Charmap,
+    instance::{LocationRef, Size},
+    metrics::GlyphMetrics,
+    outline::{DrawSettings, OutlinePen},
+};
+use tiny_skia::{Color, ColorU8, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 use crate::{
     config::{Count, Provider},
@@ -32,8 +38,14 @@ const VIOLET: Rgb = [211, 173, 255];
 const MINT: Rgb = [126, 228, 202];
 const RED: Rgb = [255, 129, 137];
 
+/// The embedded Inter, read in place from its bytes: a glyph's outline is
+/// read only while it is drawn.
 pub struct Renderer {
-    font: Font,
+    charmap: Charmap<'static>,
+    /// Advances in font units.
+    metrics: GlyphMetrics<'static>,
+    outlines: OutlineGlyphCollection<'static>,
+    units_per_em: u16,
 }
 
 /// Which of a blinking key's two images to draw.
@@ -63,9 +75,15 @@ enum Flash {
 
 impl Renderer {
     pub fn new() -> Result<Self> {
-        let font = Font::from_bytes(INTER, FontSettings::default())
-            .map_err(|error| anyhow!("load embedded Inter: {error}"))?;
-        Ok(Self { font })
+        let font = FontRef::new(INTER).map_err(|error| anyhow!("load embedded Inter: {error}"))?;
+        Ok(Self {
+            charmap: font.charmap(),
+            metrics: font.glyph_metrics(Size::unscaled(), LocationRef::default()),
+            outlines: font.outline_glyphs(),
+            units_per_em: font
+                .metrics(Size::unscaled(), LocationRef::default())
+                .units_per_em,
+        })
     }
 
     pub fn jpeg(&self, face: &Face, phase: Phase) -> Result<Vec<u8>> {
@@ -397,9 +415,19 @@ impl Renderer {
         rectangle(tile, 2.0, 2.0, 68.0, height, accent);
     }
 
+    /// The font's glyph for `ch`, or its missing-glyph box when it has none.
+    fn glyph(&self, ch: char) -> GlyphId {
+        self.charmap.map(ch).unwrap_or(GlyphId::NOTDEF)
+    }
+
+    /// How far a glyph moves the pen at `size` pixels to the em.
+    fn advance(&self, glyph: GlyphId, size: f32) -> f32 {
+        size / f32::from(self.units_per_em) * self.metrics.advance_width(glyph).unwrap_or(0.0)
+    }
+
     fn width(&self, text: &str, size: f32) -> f32 {
         text.chars()
-            .map(|ch| self.font.metrics(ch, size).advance_width)
+            .map(|ch| self.advance(self.glyph(ch), size))
             .sum()
     }
 
@@ -425,41 +453,33 @@ impl Renderer {
         )]
         let baseline = (baseline as f32 * scale) as i32;
         let mut pen = x as f32 * scale - self.width(text, size) / 2.0;
-        let width = tile.width() as i32;
-        let height = tile.height() as i32;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "glyph sizes and pixel coordinates in a key tile fit in i32; only \
-                      coordinates checked to be inside the tile become indices; a blend of \
-                      two bytes rounds to at most 255"
-        )]
+        let mut paint = Paint::default();
+        paint.set_color(color(rgb));
+        // Font units to pixels, y up to y down.
+        let em = size / f32::from(self.units_per_em);
         for ch in text.chars() {
-            let (glyph, mask) = self.font.rasterize(ch, size);
-            let left = pen.round() as i32 + glyph.xmin;
-            let top = baseline - glyph.ymin - glyph.height as i32;
-            for (row, bits) in mask.chunks(glyph.width.max(1)).enumerate() {
-                for (column, &alpha) in bits.iter().enumerate() {
-                    let (x, y) = (left + column as i32, top + row as i32);
-                    if alpha == 0 || !(0..width).contains(&x) || !(0..height).contains(&y) {
-                        continue;
-                    }
-                    let pixel = &mut tile.pixels_mut()[y as usize * width as usize + x as usize];
-                    let mix = |ink: u8, background: u8| {
-                        let alpha = u16::from(alpha);
-                        ((u16::from(ink) * alpha + u16::from(background) * (255 - alpha) + 127)
-                            / 255) as u8
-                    };
-                    *pixel = ColorU8::from_rgba(
-                        mix(rgb[0], pixel.red()),
-                        mix(rgb[1], pixel.green()),
-                        mix(rgb[2], pixel.blue()),
-                        255,
+            let glyph = self.glyph(ch);
+            let mut outline = Outline(PathBuilder::new());
+            // Each glyph is filled on its own, over the glyphs before it. A
+            // glyph with no outline, such as a space, only moves the pen.
+            if let Some(drawn) = self.outlines.get(glyph)
+                && drawn
+                    .draw(
+                        DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                        &mut outline,
                     )
-                    .premultiply();
-                }
+                    .is_ok()
+                && let Some(path) = outline.0.finish()
+            {
+                tile.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::from_row(em, 0.0, 0.0, -em, pen.round(), baseline as f32),
+                    None,
+                );
             }
-            pen += glyph.advance_width;
+            pen += self.advance(glyph, size);
         }
     }
 
@@ -472,7 +492,7 @@ impl Renderer {
             let mut end = rest.len();
             let mut width = 0.0;
             for (index, ch) in rest.char_indices() {
-                width += self.font.metrics(ch, FONT).advance_width;
+                width += self.advance(self.glyph(ch), FONT);
                 if width > WIDTH {
                     end = index;
                     break;
@@ -495,6 +515,31 @@ impl Renderer {
             self.text(tile, &line, FONT, (36, baseline + row * 12), WIDTH, TEXT);
             rest = rest[end..].trim_start();
         }
+    }
+}
+
+/// A glyph's outline in font units, as tiny-skia draws it.
+struct Outline(PathBuilder);
+
+impl OutlinePen for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.quad_to(x1, y1, x, y);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.cubic_to(x1, y1, x2, y2, x, y);
+    }
+
+    fn close(&mut self) {
+        self.0.close();
     }
 }
 
