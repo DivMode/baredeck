@@ -254,11 +254,13 @@ fn read_plugin(uuid: &str, folder: &Path) -> Result<Plugin> {
 /// target, then the code path for this system, then `CodePath`.
 fn program(manifest: &Manifest, folder: &Path) -> Result<PathBuf, String> {
     if !manifest.os.iter().any(|os| os.platform == PLATFORM) {
-        return Err(if manifest.os.iter().any(|os| os.platform == "windows") {
-            "it only runs on Windows".to_owned()
-        } else {
-            "it does not run on this system".to_owned()
-        });
+        return Err(
+            if manifest.os.iter().all(|os| os.platform == "windows") && !manifest.os.is_empty() {
+                "it only runs on Windows".to_owned()
+            } else {
+                "it does not run on this system".to_owned()
+            },
+        );
     }
     let path = TARGET
         .and_then(|target| manifest.code_paths.as_ref()?.get(target))
@@ -359,14 +361,16 @@ pub fn trouble(action: &str, lookup: &Lookup) -> Option<String> {
     }
 }
 
-type Found = (BTreeSet<String>, BTreeMap<String, Lookup>);
+/// A lookup's result, numbered so a later lookup's result wins.
+type Found = (u64, BTreeMap<String, Lookup>);
 
 /// The deck's plugin lookups. It reads the plugins folder on a blocking
-/// thread when the set of actions the deck names changes, and never
-/// otherwise.
+/// thread each time the deck's config changes while it has plugin keys, and
+/// never otherwise.
 pub struct Finder {
     directory: Result<PathBuf, String>,
-    wanted: BTreeSet<String>,
+    /// The number of the latest lookup.
+    latest: u64,
     lookups: BTreeMap<String, Lookup>,
     send: mpsc::UnboundedSender<Found>,
     found: mpsc::UnboundedReceiver<Found>,
@@ -377,25 +381,26 @@ impl Finder {
         let (send, found) = mpsc::unbounded_channel();
         Self {
             directory: directory.map_err(|error| format!("{error:#}")),
-            wanted: BTreeSet::new(),
+            latest: 0,
             lookups: BTreeMap::new(),
             send,
             found,
         }
     }
 
-    /// Looks for the plugins behind `keys` when they name other actions than
-    /// last time. `found` reports the result.
+    /// Looks for the plugins behind `keys` again, unless they have none: the
+    /// deck calls it when its config changes, so a plugin installed by hand
+    /// shows once deck.toml changes. `found` reports the result; until then
+    /// keys keep what the last lookup found.
     pub fn want(&mut self, keys: &[Key; KEYS]) {
         let wanted = actions(keys);
-        if wanted == self.wanted {
-            return;
-        }
         self.lookups.retain(|action, _| wanted.contains(action));
-        self.wanted = wanted.clone();
+        // A lookup still under way is stale from now on.
+        self.latest += 1;
         if wanted.is_empty() {
             return;
         }
+        let number = self.latest;
         let directory = self.directory.clone();
         let send = self.send.clone();
         tokio::task::spawn_blocking(move || {
@@ -412,7 +417,7 @@ impl Finder {
                     })
                     .collect(),
             };
-            let _ = send.send((wanted, found));
+            let _ = send.send((number, found));
         });
     }
 
@@ -420,12 +425,20 @@ impl Finder {
     /// later `want` made stale. Cancel-safe.
     pub async fn found(&mut self) {
         loop {
-            let Some((wanted, found)) = self.found.recv().await else {
+            let Some((number, found)) = self.found.recv().await else {
                 return std::future::pending().await;
             };
-            if wanted == self.wanted {
+            if number == self.latest {
+                // Each reason is logged when it first appears, not at every
+                // lookup.
                 for (action, lookup) in &found {
-                    if let Some(trouble) = trouble(action, lookup) {
+                    let before = self
+                        .lookups
+                        .get(action)
+                        .and_then(|old| trouble(action, old));
+                    if let Some(trouble) = trouble(action, lookup)
+                        && Some(&trouble) != before.as_ref()
+                    {
                         eprintln!("{trouble}");
                     }
                 }
@@ -706,6 +719,40 @@ mod tests {
             looked.is_err(),
             "a lookup ran for a deck with no plugin keys"
         );
+        // A deck whose last plugin key goes stops looking too.
+        let mut with_plugin = keys.clone();
+        with_plugin[1] = plugin_key("com.example.net.clients");
+        finder.want(&with_plugin);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        finder.want(&keys);
+        let looked = tokio::time::timeout(Duration::from_millis(200), finder.found()).await;
+        assert!(
+            looked.is_err(),
+            "a lookup ran after the last plugin key went"
+        );
+        assert!(finder.faces(&keys).iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plugin_installed_by_hand_shows_once_the_deck_changes() -> Result<()> {
+        let plugins = Folder::new("by-hand")?;
+        let mut finder = Finder::new(Ok(plugins.0.clone()));
+        let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
+        keys[2] = plugin_key("com.example.net.clients");
+        finder.want(&keys);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        let note = |finder: &Finder| finder.faces(&keys)[2].as_ref().map(|face| face.note);
+        assert_eq!(note(&finder), Some(PluginNote::NotInstalled));
+        plugins.plugin(
+            "com.example.net",
+            &manifest(&[("com.example.net.clients", "Clients")], &ALL, "bin/net"),
+            &["bin/net"],
+        )?;
+        // deck.toml changed elsewhere; the plugin keys are the same.
+        finder.want(&keys);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        assert_eq!(note(&finder), Some(PluginNote::NotRunning));
         Ok(())
     }
 }
