@@ -92,7 +92,7 @@ impl DeckFile {
             path: path.to_owned(),
             text,
             saved: Edits {
-                keys: config.keys,
+                keys: config.keys.clone(),
                 brightness: config.brightness,
                 // As written: `config.origin` is the address it names.
                 origin: document
@@ -368,6 +368,47 @@ mod tests {
         }
         fs::create_dir_all(&directory)?;
         Ok(directory)
+    }
+
+    #[test]
+    fn a_plugin_key_and_its_settings_survive_saving_other_edits() -> Result<()> {
+        let directory = scratch("plugin-key")?;
+        let path = directory.join("deck.toml");
+        let plugin = r#"{ type = "plugin", action = "com.example.net.clients", settings = { site = "default", limit = 5, tags = ["a", "b"], view = { compact = true } } }"#;
+        let original = EXAMPLE
+            .replace("/path/to/t3-token", "token")
+            .replace(r#"{ type = "empty" }"#, plugin);
+        ensure!(original.contains(plugin), "the example has an empty key");
+        fs::write(&path, &original)?;
+
+        let mut deck = DeckFile::load(&path)?;
+        let index = deck
+            .saved
+            .keys
+            .iter()
+            .position(|key| matches!(key, Key::Plugin { .. }))
+            .context("the plugin key loads")?;
+        let Key::Plugin { action, settings } = &deck.saved.keys[index] else {
+            unreachable!("found above");
+        };
+        assert_eq!(action, "com.example.net.clients");
+        assert_eq!(
+            serde_json::Value::Object(settings.clone()),
+            serde_json::json!({ "site": "default", "limit": 5, "tags": ["a", "b"], "view": { "compact": true } })
+        );
+        let mut edits = deck.saved.clone();
+        edits.brightness = 35;
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            original.replace("brightness = 60", "brightness = 35")
+        );
+        assert_eq!(
+            format!("{:?}", Config::load(&path)?.keys),
+            format!("{:?}", edits.keys)
+        );
+        Ok(())
     }
 
     #[test]

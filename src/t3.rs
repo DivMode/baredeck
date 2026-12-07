@@ -242,7 +242,7 @@ pub fn subscriptions(config: &Config) -> (bool, bool) {
     let show_controls = config
         .keys
         .iter()
-        .any(|key| Control::for_key(*key).is_some());
+        .any(|key| Control::for_key(key).is_some());
     (show_limits, show_controls)
 }
 

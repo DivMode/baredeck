@@ -65,8 +65,9 @@ pub const KINDS: [Kind; 11] = [
 ];
 
 /// The position of `key`'s type in `KINDS`. The match has no wildcard, so a
-/// new key type does not compile until it has a place in the picker.
-pub fn kind_of(key: Key) -> usize {
+/// new key type does not compile until it has a place in the picker. A
+/// plugin key has none (`KINDS.len()`): the picker can't make one yet.
+pub fn kind_of(key: &Key) -> usize {
     match key {
         Key::Count { .. } => 0,
         Key::MostUrgent => 1,
@@ -79,12 +80,13 @@ pub fn kind_of(key: Key) -> usize {
         Key::Send { .. } => 8,
         Key::Plan => 9,
         Key::Empty => 10,
+        Key::Plugin { .. } => KINDS.len(),
     }
 }
 
 /// The parameter a key type takes: its label and the choices, each with the
 /// key it makes.
-pub fn parameter(key: Key) -> Option<(&'static str, Vec<(&'static str, Key)>)> {
+pub fn parameter(key: &Key) -> Option<(&'static str, Vec<(&'static str, Key)>)> {
     match key {
         Key::Count { .. } => Some((
             "Which threads",
@@ -123,13 +125,13 @@ pub fn parameter(key: Key) -> Option<(&'static str, Vec<(&'static str, Key)>)> {
 
 /// The key's name, what it shows, and what pressing it does.
 pub struct About {
-    pub name: &'static str,
-    pub shows: &'static str,
-    pub press: &'static str,
+    pub name: String,
+    pub shows: String,
+    pub press: String,
 }
 
-pub fn about(key: Key) -> About {
-    let (name, shows, press) = match key {
+pub fn about(key: &Key) -> About {
+    let (name, shows, press) = match *key {
         Key::Count { state } => {
             let (name, shows) = match state {
                 Count::Working => (
@@ -203,6 +205,21 @@ pub fn about(key: Key) -> About {
             "Switches the thread between Build and Plan, when its provider supports planning.",
         ),
         Key::Empty => ("Empty", "A dark key.", "Pressing it does nothing."),
+        Key::Plugin { ref action, .. } => {
+            return About {
+                name: "Plugin action".to_owned(),
+                shows: format!(
+                    "What the plugin action {action} shows. Plugins are programs installed in the plugins folder beside the default deck.toml. This key's settings are edited in deck.toml."
+                ),
+                press:
+                    "Pressing it does nothing yet: this version of BareDeck does not run plugins."
+                        .to_owned(),
+            };
+        }
     };
-    About { name, shows, press }
+    About {
+        name: name.to_owned(),
+        shows: shows.to_owned(),
+        press: press.to_owned(),
+    }
 }

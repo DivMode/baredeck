@@ -10,7 +10,7 @@ use tiny_skia::{Color, ColorU8, Paint, Pixmap, Rect, Transform};
 
 use crate::{
     config::{Count, Provider},
-    state::{Attention, Face, Trouble},
+    state::{Attention, Face, PluginNote, Trouble},
 };
 
 const SIZE: u32 = 72;
@@ -85,6 +85,17 @@ impl Renderer {
             Face::Control(control) => self.control(&mut tile, control),
             Face::ControlResult(label) => self.control_result(&mut tile, label),
             Face::ControlReview(review) => self.control_review(&mut tile, review),
+            Face::Plugin(plugin) => {
+                let (note, accent) = match plugin.note {
+                    PluginNote::Finding => ("PLUGIN", MUTED),
+                    PluginNote::NotInstalled => ("NOT INSTALLED", AMBER),
+                    PluginNote::CannotRun => ("CAN’T RUN", RED),
+                    PluginNote::NotRunning => ("NOT RUNNING", MUTED),
+                };
+                self.panel(&mut tile, accent, false);
+                self.title(&mut tile, &plugin.name, 28);
+                self.text(&mut tile, note, 9.0, (36, 62), 64.0, accent);
+            }
             Face::Working { working, waiting } if *waiting > 0 => {
                 self.panel(&mut tile, BLUE, false);
                 self.text(&mut tile, &working.to_string(), 32.0, (36, 34), 61.0, TEXT);

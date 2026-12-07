@@ -1,0 +1,758 @@
+//! Plugins (ADR 0006): OpenAction `.sdPlugin` folders in
+//! `~/.config/baredeck/plugins`, each a native program. This part finds the
+//! plugin behind each plugin key and reads its manifest. It reads only the
+//! manifests of plugins whose actions the deck names, on a blocking thread,
+//! and only when that set of actions changes, so a deck with no plugin keys
+//! never touches the folder.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs, io,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use crate::{
+    config::{KEYS, Key},
+    state::{PluginFace, PluginNote},
+};
+
+/// Where plugins are installed: beside the default deck.toml, whichever deck
+/// file is open.
+pub fn directory() -> Result<PathBuf> {
+    Ok(crate::window::default_config()?.with_file_name("plugins"))
+}
+
+/// An installed plugin, as its manifest describes it.
+#[derive(Debug)]
+pub struct Plugin {
+    pub uuid: String,
+    pub name: String,
+    /// The program BareDeck runs, inside `folder`, or why it can't run this
+    /// plugin on this system.
+    pub program: Result<PathBuf, String>,
+    /// Each action's UUID and its name.
+    pub actions: BTreeMap<String, String>,
+}
+
+/// What a plugin key's action turned out to be.
+#[derive(Clone, Debug)]
+pub enum Lookup {
+    Found {
+        plugin: Arc<Plugin>,
+        name: String,
+    },
+    /// No installed plugin declares the action.
+    Missing,
+    /// The plugin the action belongs to has a manifest that can't be used.
+    Broken {
+        plugin: String,
+        reason: String,
+    },
+}
+
+/// The actions `keys` name, each once.
+pub fn actions<'a>(keys: impl IntoIterator<Item = &'a Key>) -> BTreeSet<String> {
+    keys.into_iter()
+        .filter_map(|key| match key {
+            Key::Plugin { action, .. } => Some(action.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Finds the plugin behind each of `actions` in `directory`. By Elgato's
+/// naming rule an action's UUID starts with its plugin's UUID, so only the
+/// folders named that way are read; the others are read only for an action
+/// none of those declares.
+pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lookup> {
+    let folders = match folders(directory) {
+        Ok(folders) => folders,
+        Err(error) => {
+            let reason = format!("{:#}", error.context("read the plugins folder"));
+            return actions
+                .iter()
+                .map(|action| {
+                    let lookup = Lookup::Broken {
+                        plugin: String::new(),
+                        reason: reason.clone(),
+                    };
+                    (action.clone(), lookup)
+                })
+                .collect();
+        }
+    };
+    let mut read: BTreeMap<&str, Result<Arc<Plugin>, String>> = BTreeMap::new();
+    let mut manifest = |uuid: &str| {
+        read.entry(folders.get_key_value(uuid).expect("a listed folder").0)
+            .or_insert_with(|| {
+                read_plugin(uuid, &folders[uuid])
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .clone()
+    };
+    actions
+        .iter()
+        .map(|action| {
+            let mut named: Vec<&String> = folders
+                .keys()
+                .filter(|uuid| {
+                    action
+                        .strip_prefix(uuid.as_str())
+                        .is_some_and(|rest| rest.starts_with('.'))
+                })
+                .collect();
+            // The most specific plugin first.
+            named.sort_by_key(|uuid| std::cmp::Reverse(uuid.len()));
+            let others = folders.keys().filter(|uuid| !named.contains(uuid));
+            let mut broken = None;
+            for (uuid, by_name) in named
+                .iter()
+                .map(|uuid| (*uuid, true))
+                .chain(others.map(|uuid| (uuid, false)))
+            {
+                match manifest(uuid) {
+                    Ok(plugin) => {
+                        if let Some(name) = plugin.actions.get(action) {
+                            let name = name.clone();
+                            return (action.clone(), Lookup::Found { plugin, name });
+                        }
+                    }
+                    Err(reason) if by_name && broken.is_none() => {
+                        broken = Some(Lookup::Broken {
+                            plugin: uuid.clone(),
+                            reason,
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+            (action.clone(), broken.unwrap_or(Lookup::Missing))
+        })
+        .collect()
+}
+
+/// The plugin folders in `directory`, by plugin UUID. A missing folder has
+/// no plugins.
+fn folders(directory: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut folders = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(uuid) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".sdPlugin"))
+        {
+            folders.insert(uuid.to_owned(), entry.path());
+        }
+    }
+    Ok(folders)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Manifest {
+    name: String,
+    actions: Vec<ManifestAction>,
+    #[serde(rename = "OS")]
+    os: Vec<Os>,
+    code_path: Option<String>,
+    code_paths: Option<BTreeMap<String, String>>,
+    code_path_mac: Option<String>,
+    code_path_win: Option<String>,
+    code_path_lin: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ManifestAction {
+    #[serde(rename = "UUID")]
+    uuid: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Os {
+    platform: String,
+}
+
+/// The name a manifest's `OS` list gives this system.
+const PLATFORM: &str = if cfg!(target_os = "macos") {
+    "mac"
+} else if cfg!(windows) {
+    "windows"
+} else {
+    "linux"
+};
+
+/// This build's target, as a manifest's `CodePaths` names it.
+const TARGET: Option<&str> = if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+    Some("aarch64-apple-darwin")
+} else if cfg!(all(target_arch = "x86_64", target_os = "macos")) {
+    Some("x86_64-apple-darwin")
+} else if cfg!(all(target_arch = "x86_64", windows)) {
+    Some("x86_64-pc-windows-msvc")
+} else if cfg!(all(target_arch = "aarch64", windows)) {
+    Some("aarch64-pc-windows-msvc")
+} else if cfg!(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    target_env = "gnu"
+)) {
+    Some("x86_64-unknown-linux-gnu")
+} else if cfg!(all(
+    target_arch = "aarch64",
+    target_os = "linux",
+    target_env = "gnu"
+)) {
+    Some("aarch64-unknown-linux-gnu")
+} else {
+    None
+};
+
+/// Reads the plugin in `folder`: its `manifest.json`, with
+/// `manifest.<os>.json` laid over it when there is one.
+fn read_plugin(uuid: &str, folder: &Path) -> Result<Plugin> {
+    let text = fs::read_to_string(folder.join("manifest.json")).context("read manifest.json")?;
+    let mut value: Value =
+        serde_json::from_str(text.trim_start_matches('\u{feff}')).context("parse manifest.json")?;
+    let overlay = format!("manifest.{}.json", env::consts::OS);
+    match fs::read(folder.join(&overlay)) {
+        Ok(bytes) => merge(
+            &mut value,
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {overlay}"))?,
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).with_context(|| format!("read {overlay}")),
+    }
+    let manifest: Manifest = serde_json::from_value(value).context("parse manifest.json")?;
+    Ok(Plugin {
+        uuid: uuid.to_owned(),
+        program: program(&manifest, folder),
+        name: manifest.name,
+        actions: manifest
+            .actions
+            .into_iter()
+            .map(|action| (action.uuid, action.name))
+            .collect(),
+    })
+}
+
+/// The program to run, chosen as OpenDeck chooses it: `CodePaths` for this
+/// target, then the code path for this system, then `CodePath`.
+fn program(manifest: &Manifest, folder: &Path) -> Result<PathBuf, String> {
+    if !manifest.os.iter().any(|os| os.platform == PLATFORM) {
+        return Err(
+            if manifest.os.iter().all(|os| os.platform == "windows") && !manifest.os.is_empty() {
+                "it only runs on Windows".to_owned()
+            } else {
+                "it does not run on this system".to_owned()
+            },
+        );
+    }
+    let path = TARGET
+        .and_then(|target| manifest.code_paths.as_ref()?.get(target))
+        .or(match PLATFORM {
+            "mac" => manifest.code_path_mac.as_ref(),
+            "windows" => manifest.code_path_win.as_ref(),
+            _ => manifest.code_path_lin.as_ref(),
+        })
+        .or(manifest.code_path.as_ref())
+        .ok_or("its manifest names no program for this system")?;
+    let lower = path.to_lowercase();
+    if [".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        return Err("it is a JavaScript plugin, which needs Node.js".to_owned());
+    }
+    if [".html", ".htm", ".xhtml"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
+        return Err("it is a web page plugin, which needs a web view".to_owned());
+    }
+    let inside = Path::new(path)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    if !inside {
+        return Err(format!("its program {path} is outside the plugin's folder"));
+    }
+    let program = folder.join(path);
+    if !program.is_file() {
+        return Err(format!("its program {path} is missing"));
+    }
+    Ok(program)
+}
+
+/// Lays `patch` over `target` as a JSON merge patch (RFC 7396), as OpenDeck
+/// lays `manifest.<os>.json` over `manifest.json`.
+fn merge(target: &mut Value, patch: Value) {
+    let Value::Object(patch) = patch else {
+        *target = patch;
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(serde_json::Map::new());
+    }
+    let Value::Object(target) = target else {
+        unreachable!("made an object above")
+    };
+    for (name, value) in patch {
+        if value.is_null() {
+            target.remove(&name);
+        } else {
+            merge(target.entry(name).or_insert(Value::Null), value);
+        }
+    }
+}
+
+/// What a plugin key shows while its plugin gives it nothing to show.
+pub fn face(action: &str, lookup: Option<&Lookup>) -> PluginFace {
+    let short = || action.rsplit('.').next().unwrap_or(action).to_owned();
+    let (name, note) = match lookup {
+        None => (short(), PluginNote::Finding),
+        Some(Lookup::Missing) => (short(), PluginNote::NotInstalled),
+        Some(Lookup::Broken { .. }) => (short(), PluginNote::CannotRun),
+        Some(Lookup::Found { plugin, name }) => (
+            name.clone(),
+            if plugin.program.is_ok() {
+                PluginNote::NotRunning
+            } else {
+                PluginNote::CannotRun
+            },
+        ),
+    };
+    PluginFace {
+        action: action.to_owned(),
+        name,
+        note,
+    }
+}
+
+/// Why `lookup` leaves its key unable to run, for the log.
+pub fn trouble(action: &str, lookup: &Lookup) -> Option<String> {
+    match lookup {
+        Lookup::Found { plugin, .. } => plugin.program.as_ref().err().map(|reason| {
+            format!(
+                "The plugin {} ({}) for {action} can't run: {reason}.",
+                plugin.name, plugin.uuid
+            )
+        }),
+        Lookup::Missing => Some(format!("No installed plugin has the action {action}.")),
+        Lookup::Broken { plugin, reason } if plugin.is_empty() => Some(format!(
+            "Could not look for the plugin of {action}: {reason}."
+        )),
+        Lookup::Broken { plugin, reason } => Some(format!(
+            "The plugin {plugin} for {action} can't be used: {reason}."
+        )),
+    }
+}
+
+/// A lookup's result, numbered so a later lookup's result wins.
+type Found = (u64, BTreeMap<String, Lookup>);
+
+/// The deck's plugin lookups. It reads the plugins folder on a blocking
+/// thread each time the deck's config changes while it has plugin keys, and
+/// never otherwise.
+pub struct Finder {
+    directory: Result<PathBuf, String>,
+    /// The number of the latest lookup.
+    latest: u64,
+    lookups: BTreeMap<String, Lookup>,
+    send: mpsc::UnboundedSender<Found>,
+    found: mpsc::UnboundedReceiver<Found>,
+}
+
+impl Finder {
+    pub fn new(directory: Result<PathBuf>) -> Self {
+        let (send, found) = mpsc::unbounded_channel();
+        Self {
+            directory: directory.map_err(|error| format!("{error:#}")),
+            latest: 0,
+            lookups: BTreeMap::new(),
+            send,
+            found,
+        }
+    }
+
+    /// Looks for the plugins behind `keys` again, unless they have none: the
+    /// deck calls it when its config changes, so a plugin installed by hand
+    /// shows once deck.toml changes. `found` reports the result; until then
+    /// keys keep what the last lookup found.
+    pub fn want(&mut self, keys: &[Key; KEYS]) {
+        let wanted = actions(keys);
+        self.lookups.retain(|action, _| wanted.contains(action));
+        // A lookup still under way is stale from now on.
+        self.latest += 1;
+        if wanted.is_empty() {
+            return;
+        }
+        let number = self.latest;
+        let directory = self.directory.clone();
+        let send = self.send.clone();
+        tokio::task::spawn_blocking(move || {
+            let found = match &directory {
+                Ok(directory) => find(directory, &wanted),
+                Err(reason) => wanted
+                    .iter()
+                    .map(|action| {
+                        let lookup = Lookup::Broken {
+                            plugin: String::new(),
+                            reason: reason.clone(),
+                        };
+                        (action.clone(), lookup)
+                    })
+                    .collect(),
+            };
+            let _ = send.send((number, found));
+        });
+    }
+
+    /// Waits for the lookup of the actions wanted now, skipping any that a
+    /// later `want` made stale. Cancel-safe.
+    pub async fn found(&mut self) {
+        loop {
+            let Some((number, found)) = self.found.recv().await else {
+                return std::future::pending().await;
+            };
+            if number == self.latest {
+                // Each reason is logged when it first appears, not at every
+                // lookup.
+                for (action, lookup) in &found {
+                    let before = self
+                        .lookups
+                        .get(action)
+                        .and_then(|old| trouble(action, old));
+                    if let Some(trouble) = trouble(action, lookup)
+                        && Some(&trouble) != before.as_ref()
+                    {
+                        eprintln!("{trouble}");
+                    }
+                }
+                self.lookups = found;
+                return;
+            }
+        }
+    }
+
+    /// What each of `keys` shows from its plugin; `None` for other keys.
+    pub fn faces(&self, keys: &[Key; KEYS]) -> [Option<PluginFace>; KEYS] {
+        std::array::from_fn(|index| match &keys[index] {
+            Key::Plugin { action, .. } => Some(face(action, self.lookups.get(action))),
+            _ => None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use anyhow::bail;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Result<Self> {
+            let path =
+                env::temp_dir().join(format!("baredeck-plugins-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+
+        /// Installs a plugin folder with `manifest` and the given files.
+        fn plugin(&self, uuid: &str, manifest: &str, files: &[&str]) -> Result<PathBuf> {
+            let folder = self.0.join(format!("{uuid}.sdPlugin"));
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join("manifest.json"), manifest)?;
+            for file in files {
+                let path = folder.join(file);
+                fs::create_dir_all(path.parent().expect("inside the folder"))?;
+                fs::write(path, "")?;
+            }
+            Ok(folder)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest(actions: &[(&str, &str)], os: &[&str], code: &str) -> String {
+        serde_json::json!({
+            "Name": "Example",
+            "Version": "1.2.0",
+            "Author": "Someone",
+            "Icon": "icon",
+            "Actions": actions
+                .iter()
+                .map(|(uuid, name)| serde_json::json!({ "UUID": uuid, "Name": name, "States": [{ "Image": "state" }] }))
+                .collect::<Vec<_>>(),
+            "OS": os
+                .iter()
+                .map(|platform| serde_json::json!({ "Platform": platform, "MinimumVersion": "10" }))
+                .collect::<Vec<_>>(),
+            "CodePath": code,
+            "SDKVersion": 2,
+        })
+        .to_string()
+    }
+
+    fn wanted(actions: &[&str]) -> BTreeSet<String> {
+        actions.iter().map(|action| (*action).to_owned()).collect()
+    }
+
+    const ALL: [&str; 3] = ["mac", "windows", "linux"];
+
+    #[test]
+    fn an_action_is_found_in_the_plugin_named_for_it() -> Result<()> {
+        let plugins = Folder::new("found")?;
+        let folder = plugins.plugin(
+            "com.example.net",
+            &manifest(&[("com.example.net.clients", "Clients")], &ALL, "bin/net"),
+            &["bin/net"],
+        )?;
+        let found = find(&plugins.0, &wanted(&["com.example.net.clients"]));
+        let Some(Lookup::Found { plugin, name }) = found.get("com.example.net.clients") else {
+            bail!("not found: {found:?}");
+        };
+        assert_eq!(name, "Clients");
+        assert_eq!(plugin.uuid, "com.example.net");
+        assert_eq!(
+            plugin.program.as_deref().ok(),
+            Some(&*folder.join("bin/net"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_system_manifest_overrides_the_common_one() -> Result<()> {
+        let plugins = Folder::new("overlay")?;
+        let folder = plugins.plugin(
+            "com.example.net",
+            &manifest(&[("com.example.net.clients", "Clients")], &ALL, "net.js"),
+            &[],
+        )?;
+        fs::write(
+            folder.join(format!("manifest.{}.json", env::consts::OS)),
+            r#"{ "CodePath": "native/net" }"#,
+        )?;
+        fs::create_dir_all(folder.join("native"))?;
+        fs::write(folder.join("native/net"), "")?;
+        let found = find(&plugins.0, &wanted(&["com.example.net.clients"]));
+        let Some(Lookup::Found { plugin, .. }) = found.get("com.example.net.clients") else {
+            bail!("not found: {found:?}");
+        };
+        assert_eq!(
+            plugin.program.as_deref().ok(),
+            Some(&*folder.join("native/net"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_plugin_baredeck_cannot_run_says_why() -> Result<()> {
+        let plugins = Folder::new("cannot")?;
+        let cases = [
+            ("com.example.node", &ALL[..], "plugin.js", "Node.js"),
+            ("com.example.web", &ALL[..], "index.html", "web view"),
+            (
+                "com.example.win",
+                &["windows"][..],
+                "plugin.exe",
+                "only runs on Windows",
+            ),
+            (
+                "com.example.away",
+                &ALL[..],
+                "../escape",
+                "outside the plugin's folder",
+            ),
+            ("com.example.gone", &ALL[..], "bin/missing", "missing"),
+        ];
+        for (uuid, os, code, reason) in cases {
+            let action = format!("{uuid}.go");
+            plugins.plugin(
+                uuid,
+                &manifest(&[(&action, "Go")], os, code),
+                &["plugin.exe"],
+            )?;
+            let found = find(&plugins.0, &wanted(&[&action]));
+            let Some(Lookup::Found { plugin, .. }) = found.get(&action) else {
+                bail!("{uuid} not found: {found:?}");
+            };
+            // A Windows-only plugin runs on Windows.
+            if cfg!(windows) && uuid == "com.example.win" {
+                continue;
+            }
+            let error = plugin.program.as_ref().expect_err(uuid);
+            assert!(error.contains(reason), "{uuid}: {error}");
+            assert_eq!(
+                face(&action, found.get(&action)).note,
+                PluginNote::CannotRun
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_broken_plugins_are_told_apart() -> Result<()> {
+        let plugins = Folder::new("missing")?;
+        plugins.plugin("com.example.bad", "{ not json", &[])?;
+        // Another plugin declares an action outside its own name.
+        plugins.plugin(
+            "org.other",
+            &manifest(&[("com.example.odd.thing", "Odd")], &ALL, "bin/other"),
+            &["bin/other"],
+        )?;
+        let found = find(
+            &plugins.0,
+            &wanted(&[
+                "com.example.bad.go",
+                "com.example.none.go",
+                "com.example.odd.thing",
+            ]),
+        );
+        assert!(matches!(
+            found.get("com.example.bad.go"),
+            Some(Lookup::Broken { plugin, reason }) if plugin == "com.example.bad" && reason.contains("parse manifest.json")
+        ));
+        assert!(matches!(
+            found.get("com.example.none.go"),
+            Some(Lookup::Missing)
+        ));
+        assert!(matches!(
+            found.get("com.example.odd.thing"),
+            Some(Lookup::Found { plugin, .. }) if plugin.uuid == "org.other"
+        ));
+        // No plugins folder at all: nothing is installed.
+        let none = find(
+            &plugins.0.join("absent"),
+            &wanted(&["com.example.net.clients"]),
+        );
+        assert!(matches!(
+            none.get("com.example.net.clients"),
+            Some(Lookup::Missing)
+        ));
+        Ok(())
+    }
+
+    fn plugin_key(action: &str) -> Key {
+        Key::Plugin {
+            action: action.to_owned(),
+            settings: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_deck_gets_the_lookup_for_the_keys_it_shows_now() -> Result<()> {
+        let plugins = Folder::new("finder")?;
+        plugins.plugin(
+            "com.example.net",
+            &manifest(
+                &[
+                    ("com.example.net.clients", "Clients"),
+                    ("com.example.net.speed", "Speed"),
+                ],
+                &ALL,
+                "bin/net",
+            ),
+            &["bin/net"],
+        )?;
+        let mut finder = Finder::new(Ok(plugins.0.clone()));
+        let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
+        keys[3] = plugin_key("com.example.net.clients");
+        finder.want(&keys);
+        assert_eq!(
+            finder.faces(&keys)[3].as_ref().map(|face| face.note),
+            Some(PluginNote::Finding)
+        );
+        // The key changes before the first lookup is in: only the second
+        // one counts.
+        keys[3] = plugin_key("com.example.net.speed");
+        finder.want(&keys);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        let face = finder.faces(&keys)[3].clone().context("a plugin face")?;
+        assert_eq!(
+            (face.name.as_str(), face.note),
+            ("Speed", PluginNote::NotRunning)
+        );
+        assert!(finder.faces(&keys)[0].is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_deck_without_plugin_keys_never_looks_for_plugins() -> Result<()> {
+        // A folder that would fail to read, so any lookup would report.
+        let plugins = Folder::new("none")?;
+        let unreadable = plugins.0.join("deck.toml");
+        fs::write(&unreadable, "")?;
+        let mut finder = Finder::new(Ok(unreadable));
+        let keys: [Key; KEYS] = std::array::from_fn(|index| {
+            if index == 0 {
+                Key::Overview
+            } else {
+                Key::Empty
+            }
+        });
+        finder.want(&keys);
+        finder.want(&keys);
+        let looked = tokio::time::timeout(Duration::from_millis(200), finder.found()).await;
+        assert!(
+            looked.is_err(),
+            "a lookup ran for a deck with no plugin keys"
+        );
+        // A deck whose last plugin key goes stops looking too.
+        let mut with_plugin = keys.clone();
+        with_plugin[1] = plugin_key("com.example.net.clients");
+        finder.want(&with_plugin);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        finder.want(&keys);
+        let looked = tokio::time::timeout(Duration::from_millis(200), finder.found()).await;
+        assert!(
+            looked.is_err(),
+            "a lookup ran after the last plugin key went"
+        );
+        assert!(finder.faces(&keys).iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plugin_installed_by_hand_shows_once_the_deck_changes() -> Result<()> {
+        let plugins = Folder::new("by-hand")?;
+        let mut finder = Finder::new(Ok(plugins.0.clone()));
+        let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
+        keys[2] = plugin_key("com.example.net.clients");
+        finder.want(&keys);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        let note = |finder: &Finder| finder.faces(&keys)[2].as_ref().map(|face| face.note);
+        assert_eq!(note(&finder), Some(PluginNote::NotInstalled));
+        plugins.plugin(
+            "com.example.net",
+            &manifest(&[("com.example.net.clients", "Clients")], &ALL, "bin/net"),
+            &["bin/net"],
+        )?;
+        // deck.toml changed elsewhere; the plugin keys are the same.
+        finder.want(&keys);
+        tokio::time::timeout(Duration::from_secs(10), finder.found()).await?;
+        assert_eq!(note(&finder), Some(PluginNote::NotRunning));
+        Ok(())
+    }
+}

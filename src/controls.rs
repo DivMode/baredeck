@@ -39,8 +39,8 @@ pub enum Control {
 }
 
 impl Control {
-    pub fn for_key(key: Key) -> Option<Self> {
-        Some(match key {
+    pub fn for_key(key: &Key) -> Option<Self> {
+        Some(match *key {
             Key::New => Self::New,
             Key::Model => Self::Model,
             Key::Effort => Self::Effort,
