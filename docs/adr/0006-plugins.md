@@ -108,10 +108,12 @@ There were four ways to add integrations without growing the core:
      first, and reads other folders only for an action none of those
      declares. Plugins are looked for again each time the deck is given a
      config while it has plugin keys: at start, when deck.toml is read
-     changed or becomes writable or read-only, and on each window edit,
-     Save or Reload. One copied in by hand appears after the next of these
-     or a restart. Installing (decision 9) and the window's plugin
-     list, still to come, will also start a lookup.
+     changed or becomes writable or read-only, on each window edit, Save or
+     Reload, and each time the window's plugin list is shown afresh: when
+     Plugin is picked for a key, when a plugin key is selected, and when the
+     window opens on one. One copied in by hand appears, in the list and on
+     its keys, after the next of these or a restart. Installing (decision 9)
+     will also start a lookup.
    - Amended: a program path that leaves the plugin folder (`..` or an
      absolute path) is refused, as is a missing program. Both show as CAN'T
      RUN, with the reason logged.
@@ -367,11 +369,12 @@ There were four ways to add integrations without growing the core:
   On acceptance, step 2 is built in part: plugin keys, manifests, running
   plugins, the protocol's events and commands, saved settings, the face
   caps and the logs (#43, #45, #46); since then, SVG images, image files in
-  `setImage` and `setAttention`, and the Settings screen's list of the
-  plugins the deck uses, with each running plugin's cost (decision 11).
+  `setImage` and `setAttention`, the Settings screen's list of the
+  plugins the deck uses, with each running plugin's cost (decision 11), and
+  making plugin keys in the window, from a list of every installed plugin's
+  actions, with a key's settings shown read-only (decisions 1 and 6).
   Still to come within it:
-  - making plugin keys in the window, and `baredeck.json` fields
-    (decision 6);
+  - `baredeck.json` fields (decision 6);
   - installing from GitHub (decision 9);
   - shipping first-party plugins in release archives, the Homebrew formula
     and `BareDeck.app`, and the app installing the bundled ones

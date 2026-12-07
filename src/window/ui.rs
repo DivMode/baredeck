@@ -17,12 +17,12 @@ use crate::{
     config::{Config, ConfigFile, FileState, KEYS, Key, Reading, loopback_origin},
     deck::{self, Command},
     plugin::{
-        Condition,
+        self, Condition,
         cost::{self, Usage},
     },
     render::{PREVIEW_SCALE, Phase, Renderer},
     service::{self, LoginItem, StartAtLogin},
-    state::Face,
+    state::{Face, PluginNote},
     t3,
 };
 use anyhow::Result;
@@ -98,6 +98,16 @@ pub struct AppView {
     /// Reads `costs` every `COST_INTERVAL`, only while the window is open
     /// and a plugin runs (ADR 0006 decision 11).
     measuring: Option<Task<()>>,
+    /// The installed plugins, or why they can't be listed, read for the key
+    /// panel's plugin list; `None` until then, and again once the window
+    /// closes (ADR 0006 decision 1).
+    installed: Option<Result<Vec<plugin::Installed>, String>>,
+    /// Reads `installed` in the background, each time the plugin list is
+    /// shown afresh while the window is open.
+    listing: Option<Task<()>>,
+    /// Plugin was picked for the selected key, which is not a plugin key
+    /// yet: the panel lists the plugins' actions to choose from.
+    picking_plugin: bool,
     /// Why there is no deck, when it stopped or could not start.
     deck_error: Option<String>,
     /// The error that stops this deck's token reaching T3 Code, if any; the
@@ -125,12 +135,15 @@ pub struct AppView {
 }
 
 /// What the app does outside itself: start the deck, which opens the Stream
-/// Deck and connects to T3 Code, and make the login item match
-/// `start_at_login`. Tests give their own, as neither can run there.
+/// Deck and connects to T3 Code, make the login item match
+/// `start_at_login`, and list the plugins installed in `plugins`. Tests give
+/// their own, as none of these can run there.
 pub struct Effects {
     start_deck: Box<dyn Fn(Config) -> Result<deck::Running>>,
     /// Runs in the background, so it is shared with that task.
     apply_login: Arc<ApplyLogin>,
+    /// The plugins folder, the one the deck uses, or why it is unknown.
+    plugins: Result<PathBuf, String>,
 }
 
 /// `service::apply`: the program, the deck file and `start_at_login`.
@@ -141,6 +154,7 @@ impl Effects {
         Self {
             start_deck: Box::new(deck::Running::start),
             apply_login: Arc::new(service::apply),
+            plugins: plugin::directory().map_err(|error| format!("{error:#}")),
         }
     }
 }
@@ -251,6 +265,9 @@ impl AppView {
             _following: None,
             costs: HashMap::new(),
             measuring: None,
+            installed: None,
+            listing: None,
+            picking_plugin: false,
             deck_error: None,
             token_problem: None,
             settings: None,
@@ -305,6 +322,7 @@ impl AppView {
         self.window = window.window_handle().downcast::<Self>();
         self.refresh_images(Some(window), cx);
         self.measure(cx);
+        self.list_plugins(cx);
     }
 
     /// The window closed; the deck, the icon and unsaved edits stay.
@@ -312,6 +330,100 @@ impl AppView {
         self.window = None;
         self.refresh_images(None, cx);
         self.measure(cx);
+        self.installed = None;
+        self.listing = None;
+    }
+
+    /// Whether the key panel shows the plugin list: the selected key is a
+    /// plugin key, or Plugin was picked for it.
+    fn shows_plugins(&self) -> bool {
+        let Screen::Deck(deck) = &self.screen else {
+            return false;
+        };
+        deck.selected.is_some_and(|index| {
+            self.picking_plugin || matches!(deck.edits.keys[index], Key::Plugin { .. })
+        })
+    }
+
+    /// Reads every installed plugin's manifest again, in the background, for
+    /// the plugin list, when the window is open and shows it; the list keeps
+    /// what it showed until then. The deck looks its keys' plugins up again
+    /// too, so a plugin copied in by hand works on its keys once it is listed
+    /// here.
+    fn list_plugins(&mut self, cx: &mut Context<Self>) {
+        if self.window.is_none() || !self.shows_plugins() {
+            return;
+        }
+        let directory = self.effects.plugins.clone();
+        self.listing = Some(cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move {
+                    plugin::installed(&directory?)
+                        .map_err(|error| format!("{:#}", error.context("read the plugins folder")))
+                })
+                .await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "this fails only once the view is gone, leaving nothing to update"
+            )]
+            let _ = this.update(cx, |app, cx| {
+                app.installed = Some(read);
+                cx.notify();
+            });
+        }));
+        if let (Some(running), Some(config)) = (&self.deck, self.edited_config()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a deck that stopped already says so in the status line"
+            )]
+            let _ = running.commands.send(Command::Use(Box::new(config)));
+        }
+    }
+
+    /// Plugin, in the selected key's type picker: lists the plugins' actions,
+    /// one of which makes the key a plugin key.
+    fn pick_plugin(&mut self, cx: &mut Context<Self>) {
+        self.picking_plugin = true;
+        self.list_plugins(cx);
+        cx.notify();
+    }
+
+    /// What is known of the plugin action of the key at `index`: from the
+    /// plugin list when it has the action, and otherwise from what the deck
+    /// found, which also knows a plugin whose manifest can't be used.
+    fn offer(&self, index: usize, action: &str) -> keys::Offer<'_> {
+        let listed = match &self.installed {
+            Some(Ok(installed)) => installed.iter().find_map(|plugin| {
+                let offered = plugin
+                    .actions
+                    .iter()
+                    .find(|offered| offered.uuid == action)?;
+                Some(keys::Offer::Found {
+                    plugin: Some(&plugin.name),
+                    action: &offered.name,
+                    tooltip: offered.tooltip.as_deref(),
+                })
+            }),
+            _ => None,
+        };
+        if let Some(listed) = listed {
+            return listed;
+        }
+        let Some(face) = self.state.plugins[index]
+            .as_ref()
+            .filter(|face| face.action == action)
+        else {
+            return keys::Offer::Unknown;
+        };
+        match face.note {
+            PluginNote::Finding => keys::Offer::Unknown,
+            PluginNote::NotInstalled => keys::Offer::Missing,
+            _ => keys::Offer::Found {
+                plugin: None,
+                action: &face.name,
+                tooltip: None,
+            },
+        }
     }
 
     /// The process IDs of the plugins whose programs run, connected or not.
@@ -478,6 +590,10 @@ impl AppView {
         };
         self.show_origin(cx);
         self.use_edits(cx);
+        // The selected key may have become a plugin key in the file.
+        if self.installed.is_none() && self.listing.is_none() {
+            self.list_plugins(cx);
+        }
         self.show_icon();
         if matches!(self.screen, Screen::Deck(_)) {
             self.apply_login(cx);
@@ -490,18 +606,9 @@ impl AppView {
     /// the deck the first time. A deck file that can't be read leaves the
     /// deck showing the last one that could.
     fn use_edits(&mut self, cx: &mut Context<Self>) {
-        let Screen::Deck(screen) = &self.screen else {
+        let Some(config) = self.edited_config() else {
             self.show_status();
             return;
-        };
-        // The address takes effect once saved: an address being typed, such
-        // as :80 on the way to :8080, would otherwise get the token.
-        let origin = screen.file.config.origin.clone();
-        let config = Config {
-            keys: screen.edits.keys.clone(),
-            brightness: screen.edits.brightness,
-            origin,
-            ..screen.file.config.clone()
         };
         if let Some(running) = &self.deck
             && running
@@ -520,6 +627,22 @@ impl AppView {
             Err(error) => self.deck_error = Some(format!("{error:#}")),
         }
         self.show_status();
+    }
+
+    /// The deck file with its unsaved edits, as the deck shows it.
+    fn edited_config(&self) -> Option<Config> {
+        let Screen::Deck(screen) = &self.screen else {
+            return None;
+        };
+        // The address takes effect once saved: an address being typed, such
+        // as :80 on the way to :8080, would otherwise get the token.
+        let origin = screen.file.config.origin.clone();
+        Some(Config {
+            keys: screen.edits.keys.clone(),
+            brightness: screen.edits.brightness,
+            origin,
+            ..screen.file.config.clone()
+        })
     }
 
     /// Follows the deck's state until its thread ends.
@@ -793,6 +916,8 @@ impl AppView {
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(deck) = self.deck() {
             deck.selected = (deck.selected != Some(index)).then_some(index);
+            self.picking_plugin = false;
+            self.list_plugins(cx);
             cx.notify();
         }
     }
@@ -1388,6 +1513,7 @@ impl AppView {
                 line = line.child(
                     div()
                         .id(("key", index))
+                        .debug_selector(move || format!("key {}", index + 1))
                         .p(px(3.))
                         .rounded(px(17.))
                         .border_2()
@@ -1778,6 +1904,95 @@ impl AppView {
             .child(self.render_status())
     }
 
+    /// The installed plugins and their actions, for the key at `index`, whose
+    /// action is `current` when it is a plugin key. Choosing an action is an
+    /// edit like any other, which Save writes.
+    fn render_plugin_list(
+        &self,
+        index: usize,
+        current: Option<&str>,
+        editing: Availability,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(label("Plugin action"));
+        let installed = match &self.installed {
+            None => return list.child(text(13., MUTED).child("Reading the installed plugins…")),
+            Some(Err(error)) => {
+                return list.child(
+                    text(13., RED)
+                        .line_height(relative(1.5))
+                        .child(format!("Could not list the plugins: {error}.")),
+                );
+            }
+            Some(Ok(installed)) => installed,
+        };
+        if installed.is_empty() {
+            let folder = match &self.effects.plugins {
+                Ok(folder) => folder.display().to_string(),
+                Err(_) => "the plugins folder beside the default deck.toml".to_owned(),
+            };
+            return list.child(text(13., MUTED).line_height(relative(1.5)).child(format!(
+                "No plugins are installed. A plugin is a .sdPlugin folder; put it in {folder}."
+            )));
+        }
+        let mut position = 0;
+        for plugin in installed {
+            let runs = plugin.cannot_run.is_none();
+            let availability = if editing == Availability::Enabled && runs {
+                Availability::Enabled
+            } else {
+                Availability::Disabled
+            };
+            let mut actions = div().flex().flex_wrap().gap(px(6.));
+            for offered in plugin.actions.iter().filter(|offered| offered.for_keys) {
+                let chosen = current == Some(offered.uuid.as_str());
+                let pick = if chosen { Pick::Chosen } else { Pick::Other };
+                let selector = offered.uuid.clone();
+                let mut pill = pill(("action", position), &offered.name, pick, availability)
+                    .debug_selector(|| selector);
+                position += 1;
+                if availability == Availability::Enabled && !chosen {
+                    // Another action's settings mean nothing to this one, so
+                    // the key starts without any.
+                    let key = Key::Plugin {
+                        action: offered.uuid.clone(),
+                        settings: serde_json::Map::new(),
+                    };
+                    pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                        app.picking_plugin = false;
+                        app.edit(window, cx, |edits| edits.keys[index] = key.clone())
+                    }));
+                }
+                actions = actions.child(pill);
+            }
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        text(14., if runs { TEXT } else { MUTED })
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(plugin.name.clone()),
+                    )
+                    .children(plugin.cannot_run.as_ref().map(|reason| {
+                        text(13., RED)
+                            .line_height(relative(1.5))
+                            .child(format!("Can't run: {reason}."))
+                    }))
+                    .when(
+                        plugin.actions.iter().any(|offered| offered.for_keys),
+                        |this| this.child(actions),
+                    ),
+            );
+        }
+        list.child(text(13., MUTED).child("Plugins run as you, with your access."))
+    }
+
     fn render_panel(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("panel")
@@ -1799,30 +2014,86 @@ impl AppView {
                 ));
         };
         let key = deck.edits.keys[index].clone();
-        let about = keys::about(&key);
+        let action = match &key {
+            Key::Plugin { action, .. } => Some(action.as_str()),
+            _ => None,
+        };
+        let offer = action.map_or(keys::Offer::Unknown, |action| self.offer(index, action));
+        let plugin_name = match offer {
+            keys::Offer::Found { plugin, .. } => plugin.map(str::to_owned),
+            _ => None,
+        };
+        let about = keys::about(&key, offer);
         let enabled = deck.writable;
         let availability = if enabled {
             Availability::Enabled
         } else {
             Availability::Disabled
         };
-        let kind = keys::kind_of(&key);
+        let kind = if self.picking_plugin {
+            keys::PLUGIN
+        } else {
+            keys::kind_of(&key)
+        };
         let mut kinds = div().flex().flex_wrap().gap(px(6.));
         for (position, choice) in keys::KINDS.iter().enumerate() {
             let chosen = position == kind;
             let pick = if chosen { Pick::Chosen } else { Pick::Other };
-            let mut pill = pill(("kind", position), choice.name, pick, availability);
-            if enabled && !chosen {
+            let name = choice.name;
+            let mut pill = pill(("kind", position), name, pick, availability)
+                .debug_selector(move || name.into());
+            if enabled && position == keys::kind_of(&key) && self.picking_plugin {
+                // Back from the plugin list to the key's own type, as it is.
+                pill = pill.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
+                    app.picking_plugin = false;
+                    cx.notify();
+                }));
+            } else if enabled && !chosen {
                 let key = choice.key.clone();
                 pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                    app.picking_plugin = false;
                     app.edit(window, cx, |edits| edits.keys[index] = key.clone())
                 }));
             }
             kinds = kinds.child(pill);
         }
-        if kind == keys::KINDS.len() {
-            kinds = kinds.child(pill(("kind", kind), "Plugin", Pick::Chosen, availability));
+        let chosen = kind == keys::PLUGIN;
+        let pick = if chosen { Pick::Chosen } else { Pick::Other };
+        let mut plugin_pill = pill(("kind", keys::PLUGIN), "Plugin", pick, availability)
+            .debug_selector(|| "Plugin".into());
+        if enabled && !chosen {
+            plugin_pill =
+                plugin_pill.on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.pick_plugin(cx)));
         }
+        kinds = kinds.child(plugin_pill);
+        // A plugin key's settings, read-only until its plugin describes
+        // them (ADR 0006 decision 6).
+        let settings = match &key {
+            Key::Plugin { settings, .. } => {
+                let mut lines = div().flex().flex_col().gap(px(2.));
+                for (name, value) in settings {
+                    lines = lines.child(text(13., TEXT).child(format!("{name}: {value}")));
+                }
+                let note = if settings.is_empty() {
+                    "None in deck.toml. A plugin key's settings are edited in deck.toml for now."
+                } else {
+                    "Edited in deck.toml for now."
+                };
+                Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(label("Settings"))
+                        .child(lines)
+                        .child(text(13., MUTED).child(note)),
+                )
+            }
+            _ => None,
+        };
+        let plugins = self
+            .shows_plugins()
+            .then(|| self.render_plugin_list(index, action, availability, cx));
         let parameter = keys::parameter(&key).map(|(name, choices)| {
             let mut row = div().flex().flex_wrap().gap(px(6.));
             for (position, (choice, value)) in choices.into_iter().enumerate() {
@@ -1855,6 +2126,7 @@ impl AppView {
                     .font_weight(FontWeight::BOLD)
                     .child(about.name),
             )
+            .children(plugin_name.map(|name| text(14., MUTED).child(name)))
             .child(
                 text(14., TEXT)
                     .line_height(relative(1.5))
@@ -1872,6 +2144,7 @@ impl AppView {
                             .child(about.press),
                     ),
             )
+            .children(settings)
             .child(div().h(px(1.)).bg(rgb(EDGE)))
             .child(
                 div()
@@ -1881,7 +2154,10 @@ impl AppView {
                     .child(label("Key type"))
                     .child(kinds),
             )
-            .children(parameter)
+            .children(plugins)
+            // The key's own parameter goes while a plugin action is picked in
+            // its place.
+            .children(parameter.filter(|_| !self.picking_plugin))
             .when(!enabled, |this| {
                 this.child(
                     text(13., MUTED)
@@ -1968,7 +2244,8 @@ mod tests {
 
     /// BareDeck's window on GPUI's test platform, showing the deck at `path`
     /// once the `deck.toml` thread has read it, with a fake deck and login
-    /// item, then its Settings screen, reached by clicking Settings.
+    /// item and the plugins folder beside `path`, then its Settings screen,
+    /// reached by clicking Settings.
     fn open<'a>(
         cx: &'a mut TestAppContext,
         path: &Path,
@@ -2006,6 +2283,9 @@ mod tests {
                 *asked.lock().expect("count the login item") += 1;
                 Ok(LoginItem::Off)
             }),
+            // Beside the scratch deck, as the real one is beside the default
+            // deck.toml.
+            plugins: Ok(path.with_file_name("plugins")),
         };
         let deck_path = path.to_owned();
         let (app, cx) = cx.add_window_view(|_, cx| {
@@ -2184,5 +2464,71 @@ mod tests {
 
         app.update(cx, |app, cx| app.detach(cx));
         assert_eq!(measuring(&app, pid, cx), (false, None));
+    }
+
+    #[gpui::test]
+    fn a_key_made_a_plugin_key_in_the_window_is_saved(cx: &mut TestAppContext) {
+        let path = scratch_deck("plugin-key", None);
+        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
+        fs::write(folder.join("bin/net"), "").expect("write the plugin's program");
+        let manifest = serde_json::json!({
+            "Name": "Network",
+            "Version": "1.0.0",
+            "OS": [{ "Platform": crate::plugin::PLATFORM }],
+            "CodePath": "bin/net",
+            "Actions": [{ "UUID": "com.example.net.clients", "Name": "Clients" }],
+        });
+        fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
+        let (app, cx, _) = open(cx, &path);
+        click("back", cx);
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+
+        // Looking at the plugins and going back to the key's own type leaves
+        // the key as it was: still the count of threads that need you.
+        let needs = Key::Count {
+            state: crate::config::Count::Needs,
+        };
+        click("key 2", cx);
+        click("Plugin", cx);
+        assert!(cx.debug_bounds("com.example.net.clients").is_some());
+        click("Thread count", cx);
+        assert!(app.read_with(cx, |app, _| !app.shows_plugins()
+            && matches!(
+                &app.screen,
+                Screen::Deck(deck) if same_key(&deck.edits.keys[1], &needs)
+            )));
+
+        click("key 1", cx);
+        assert!(!app.read_with(cx, |app, _| app.shows_plugins()));
+        click("Plugin", cx);
+        click("com.example.net.clients", cx);
+        let wanted = Key::Plugin {
+            action: "com.example.net.clients".into(),
+            settings: serde_json::Map::new(),
+        };
+        // An edit, not saved yet.
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.screen,
+            Screen::Deck(deck) if same_key(&deck.edits.keys[0], &wanted)
+        )));
+        assert!(!same_key(
+            &DeckFile::load(&path).expect("load the deck").saved.keys[0],
+            &wanted
+        ));
+
+        click("save", cx);
+        let text = fs::read_to_string(&path).expect("read the deck");
+        assert!(
+            text.contains(r#"{ type = "plugin", action = "com.example.net.clients" }"#),
+            "{text}"
+        );
+        let saved = DeckFile::load(&path).expect("load the saved deck");
+        assert!(
+            same_key(&saved.saved.keys[0], &wanted),
+            "{:?}",
+            saved.saved.keys[0]
+        );
     }
 }
