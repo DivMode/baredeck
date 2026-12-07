@@ -68,7 +68,9 @@ steps 2 and 3 for you.
      `brew install --cask divmode/tap/baredeck`. This puts `BareDeck.app` in
      Applications and the `baredeck` command on your PATH. The app is not
      notarized, so allow its first launch once in System Settings, Privacy &
-     Security, "Open Anyway"; `brew upgrade` keeps that approval, quits the
+     Security, "Open Anyway"
+     ([Apple's instructions](https://support.apple.com/en-us/102445));
+     `brew upgrade` keeps that approval, quits the
      running BareDeck and opens the new one. Installed with the formula before
      0.6.1? Switch once: quit BareDeck, delete any copy you made in
      `~/Applications`, run `brew uninstall --formula baredeck`, install the
