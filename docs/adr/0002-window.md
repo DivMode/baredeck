@@ -18,6 +18,9 @@
   decision 2.
 - Amended: 2026-12-06, the Settings screen writes `origin` (ADR 0005):
   decision 5.
+- Amended: 2026-12-06, plugins (ADR 0006): decision 2's "no workspace". The
+  repository is a Cargo workspace so first-party plugins build beside the
+  host, which is still one binary with no library target.
 
 ## Context
 

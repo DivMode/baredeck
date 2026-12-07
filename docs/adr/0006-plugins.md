@@ -1,11 +1,14 @@
 # ADR 0006: Plugins, as native programs that speak OpenAction
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-06
-- Supersedes, once accepted: ADR 0001 decision 4 (integrations are Rust
-  modules in this repository) and its consequence "Every new kind of key is
-  Rust code in this repository"; ADR 0002 decision 2's "no workspace"
-  (decision 7 below).
+- Accepted: 2026-12-06, once the plugin host (#43, #45, #46) and a real
+  plugin, UniFi (#47), were built and measured against decision 11. The
+  implementation's amendments are folded into decisions 1, 3, 4, 7 and 11,
+  each marked "Amended".
+- Supersedes: ADR 0001 decision 4 (integrations are Rust modules in this
+  repository) and its consequence "Every new kind of key is Rust code in this
+  repository"; ADR 0002 decision 2's "no workspace" (decision 7 below).
 
 ## Context
 
@@ -84,18 +87,38 @@ There were four ways to add integrations without growing the core:
    - BareDeck reads the folders in `~/.config/baredeck/plugins/` on every
      system, whichever deck file is open. That is the folder beside the
      default deck.toml (`window::default_config`).
-   - It reads them on a background thread, never on the main thread
-     (ADR 0004 decision 1).
-   - It reads only the manifests of plugins whose actions deck.toml names,
-     and only when deck.toml changes. The full list of installed plugins is
-     read only while the window shows it or an install runs. The 500 ms
-     reread of deck.toml never touches `plugins/`.
+   - It reads them on a background thread, never on the deck's loop or the
+     window's thread (ADR 0004 decision 1); only the `preview` command reads
+     them directly.
+   - It reads the manifests of the plugins deck.toml's actions name, falling
+     back to the other folders only as the amendment below describes, each
+     time the deck is given a config (decision 1's amendment). Apart from
+     that fallback, every installed plugin's manifest is read only while the
+     window shows the list or an install runs. The 500 ms reread of
+     deck.toml touches `plugins/` only when it finds the file changed or
+     newly writable or read-only.
    - A `manifest.<os>.json` overrides fields in `manifest.json`.
    - The program is chosen the way OpenDeck chooses it. BareDeck does not run
      `.js` or `.html` code paths, and does not run Windows-only plugins under
      Wine. ADR 0001 decision 5 still applies: a Node bridge may come later as
      an opt-in extra.
    - The window lists any plugin it cannot run, with the reason.
+   - Amended: a key finds its plugin by Elgato's naming rule. BareDeck reads
+     the folders whose plugin UUID prefixes the action UUID, longest prefix
+     first, and reads other folders only for an action none of those
+     declares. Plugins are looked for again each time the deck is given a
+     config while it has plugin keys: at start, when deck.toml is read
+     changed or becomes writable or read-only, and on each window edit,
+     Save or Reload. One copied in by hand appears after the next of these
+     or a restart. Installing (decision 9) and the window's plugin
+     list, still to come, will also start a lookup.
+   - Amended: a program path that leaves the plugin folder (`..` or an
+     absolute path) is refused, as is a missing program. Both show as CAN'T
+     RUN, with the reason logged.
+   - Amended: each time BareDeck starts a plugin whose program has no
+     executable bit, it adds 0755 to the program's mode, as archives often
+     drop the bit (decision 9). So it also fixes a hand-copied plugin's
+     program that lacks it.
 
 2. **The protocol is OpenAction's, on a loopback WebSocket.** The
    registration arguments, events and commands are the same, so a plugin
@@ -119,8 +142,12 @@ There were four ways to add integrations without growing the core:
    - A plugin that exits is started again after 1 s, then 2 s, and so on up
      to 30 s. Meanwhile its keys show that the plugin is not running.
    - A deck with no plugin keys starts no plugins and opens no socket.
-   - Starting and stopping plugins never redraws a key by itself. A key is
-     drawn only when what it shows changes (ADR 0001 decision 2).
+   - Starting and stopping a plugin redraws only that plugin's keys, to show
+     that it is starting or not running. A key is drawn only when what it
+     shows changes (ADR 0001 decision 2).
+   - Amended: a plugin's output goes to `plugin-state/<uuid>.log`, appended
+     across runs, and started over when the plugin next starts once it is
+     past 1 MB.
 
 4. **deck.toml says what the user chose. A separate state file holds what
    plugins write.**
@@ -139,10 +166,21 @@ There were four ways to add integrations without growing the core:
      file that is then renamed into place, so a stalled `open()`
      (ADR 0004 decision 1) never freezes the keys.
    - A plugin receives the state file's values with deck.toml's values laid
-     over them. Where both name a field, deck.toml wins and BareDeck logs
-     that once.
-   - This keeps ADR 0001 decision 3 and ADR 0002 decisions 6 and 9 as they
-     are:
+     over them. Where both name a field with different values, deck.toml
+     wins and BareDeck logs it once.
+   - Amended: a state file BareDeck cannot read, such as one whose
+     permissions forbid it, is never written over; what the plugin saves
+     meanwhile is dropped once the file can be read again. A damaged file is
+     replaced on the next save. A save the disk refuses is retried after
+     1 s, doubling to 60 s. The deck file in a key's lookup is its absolute
+     path, worked out without touching the file system. Reading the state
+     file has no time limit yet, so on a stalled volume the plugin does not
+     start until the read returns; that read gets a time limit, as
+     ADR 0004 asks, next.
+   - The state file is the one mutable settings store, an exception to
+     ADR 0001 decision 3: it holds only what plugins write, which deck.toml
+     must not (below), and the user's choices stay declarative in deck.toml.
+   - This keeps ADR 0002 decisions 6 and 9 as they are:
      - deck.toml changes only when the user changes it;
      - Save never meets a file that a plugin changed underneath it;
      - a deck read-only in the Nix store still works.
@@ -169,7 +207,8 @@ There were four ways to add integrations without growing the core:
      and JPEG with `image` as today, and SVG with `resvg`, which is given
      BareDeck's embedded font. Any other format shows as "unsupported image"
      until a real plugin needs it.
-   - Each distinct image is encoded once to the device's JPEG and cached.
+   - Each face is encoded to the device's JPEG once and kept while it is on
+     the deck.
    - `showAlert` and `showOk` are drawn by BareDeck.
    - New dependencies: `resvg`, a base64 decoder, and tokio's `net` and
      `process` features.
@@ -195,6 +234,11 @@ There were four ways to add integrations without growing the core:
      `.sdPlugin` folder.
    - The host stays one binary with no library target. The workspace exists
      only so the plugins build and release with it.
+   - Amended: the lint floor is the workspace's (`[workspace.lints]`), and
+     `just check` and CI lint, test and check licences across the workspace.
+     A first-party plugin that needs a secret reads it from a file it is
+     given, with a size cap and a time limit, since `open()` can stall
+     (ADR 0004).
    - Release archives and the Homebrew formula carry the plugins. The app
      copies them into the plugins folder when the bundled version is newer.
      On macOS they ship in `BareDeck.app/Contents/Resources/plugins`.
@@ -251,10 +295,15 @@ There were four ways to add integrations without growing the core:
       - With plugins running, the host does nothing while nothing changes.
         The socket is event-driven, and BareDeck never polls a plugin.
       - A first-party plugin stays under 10 MB and uses no measurable CPU
-        while idle. It wakes only for its own source: UniFi's event stream,
-        or a Grafana poll at most once every 30 s by default.
+        while idle. It wakes only for its own source, and only while one of
+        its keys is on the deck. Amended: UniFi's Integration API has no
+        push channel an API key can open, so the UniFi plugin polls only the
+        feeds its visible keys show: clients every 15 s, throughput every
+        5 s, the device list and the gateway's statistics every 30 s, and a
+        failed request again after 5 s, doubling to 60 s. Grafana will poll
+        at most once every 30 s by default.
     - **BareDeck protects the deck from any plugin.**
-      - A face identical to the one shown is dropped before it is decoded.
+      - A face identical to the one shown is dropped before it is drawn.
       - A key is redrawn at most 10 times a second, and the whole deck at
         most 30 key images a second. Faster updates are coalesced, so only
         the newest face for each key is drawn. Keys still waiting are served
@@ -263,6 +312,9 @@ There were four ways to add integrations without growing the core:
         which also handles button presses. This cap keeps that loop free
         however a plugin behaves.
       - A message over 4 MB, or an image over 1 MB, is refused and logged.
+        Amended: a message over 4 MB closes the plugin's connection, which
+        counts as the plugin stopping, so it is started again with the
+        usual backoff. A manifest state image over 1 MB is skipped.
     - **The cost is visible.** While the window is open, its plugin list
       shows each running plugin's memory and CPU, so a heavy third-party
       plugin can be seen and removed. The figures come from the system's
@@ -280,9 +332,17 @@ There were four ways to add integrations without growing the core:
 
 - An integration no longer changes the core. Anyone can ship one, and the
   same program runs on OpenDeck.
-- Each running plugin is one more process. Decision 11's budget, under
-  10 MB, is checked with a real native plugin before this ADR is accepted. A
-  deck with no plugin keys costs what it costs today.
+- Each running plugin is one more process. A deck with no plugin keys costs
+  what it costs today. Measured on acceptance, with BareDeck hidden and its
+  USB access denied, over 60 s:
+  - no plugin keys: 0.13–0.14 s of CPU, 20–22 MB, 8 threads and no socket,
+    the same as before the plugin host;
+  - one `openaction` 2.8.0 plugin running adds a loopback listener and one
+    connection to BareDeck, which runs the host on the deck's existing
+    thread; the plugin itself used 0.00 s of CPU and 3.2 MB;
+  - the UniFi plugin polling a console (a fake one, over real TLS) used at
+    most 10 ms of CPU a minute and a 2.6 MB footprint, whether the console
+    answered or not.
 - Anyone can publish a plugin from their own GitHub repository, and anyone
   can install it by its URL. BareDeck hosts no one else's code.
 - Native OpenAction plugins written for OpenDeck run without their HTML
@@ -300,3 +360,18 @@ There were four ways to add integrations without growing the core:
 
   T3 Code goes last because it is the largest move, and because the
   T3 Code Settings screen is still being changed.
+
+  On acceptance, step 2 is built in part: plugin keys, manifests, running
+  plugins, the protocol's events and commands, saved settings, the face
+  caps and the logs (#43, #45, #46). Still to come within it:
+  - SVG, in `setImage` data URLs and as manifest state images, image file
+    paths in `setImage`, and `setAttention` (decisions 5 and 6);
+  - a time limit on reading the state file (decision 4's amendment);
+  - the window's plugin list with each plugin's cost, making plugin keys in
+    the window, and `baredeck.json` fields (decisions 6 and 11);
+  - installing from GitHub (decision 9);
+  - shipping first-party plugins in release archives, the Homebrew formula
+    and `BareDeck.app`, and the app installing the bundled ones
+    (decision 7).
+
+  Step 3, UniFi, is built (#47).
