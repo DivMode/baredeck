@@ -39,6 +39,9 @@ pub enum Command {
     /// Connect to T3 Code again now, with the token file as it is, rather
     /// than when the next retry is due.
     Reconnect,
+    /// Stop the plugin with this UUID and start it again now, rather than
+    /// after the pause that follows a stop.
+    Restart(String),
     /// Clear every key, turn the brightness to 0 and stop.
     Quit,
 }
@@ -229,6 +232,10 @@ pub async fn run(
                         Some((controller, _)) => controller.update(None, Instant::now()),
                         None => Ok(()),
                     }
+                }
+                Some(Command::Restart(uuid)) => {
+                    plugins.restart(&uuid);
+                    Ok(())
                 }
                 Some(Command::Quit) | None => {
                     if let Some((controller, _)) = device.as_mut()

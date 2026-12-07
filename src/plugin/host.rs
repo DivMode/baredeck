@@ -8,7 +8,8 @@
 //! register, once. A plugin that stops is started again after 1 s, 2 s, and
 //! so on up to 30 s; one whose keys have all gone is told so and stopped.
 //! One whose program a lookup finds replaced, as an update replaces it, is
-//! stopped, and the new program started at once.
+//! stopped, and the new program started at once; so is one whose Restart is
+//! pressed in the window.
 //!
 //! What plugins show reaches the deck through `faces`, at most 10 times a
 //! second for a key and 30 key faces a second for the deck. Faster updates
@@ -122,6 +123,10 @@ enum Order {
         index: usize,
         press: Press,
     },
+    /// The window's Restart for plugin `uuid`.
+    Restart {
+        uuid: String,
+    },
 }
 
 impl Host {
@@ -171,6 +176,18 @@ impl Host {
         )]
         let _ = self.orders.send(Order::Press { index, press });
     }
+
+    /// Stops plugin `uuid` and starts it again at once, without the pause
+    /// after a stop. A plugin the host does not run is left alone.
+    pub fn restart(&self, uuid: &str) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only once the host task has stopped, which it reported then"
+        )]
+        let _ = self.orders.send(Order::Restart {
+            uuid: uuid.to_owned(),
+        });
+    }
 }
 
 async fn run(
@@ -195,6 +212,9 @@ async fn run(
                     host.show(*slots, globals, Instant::now());
                 }
                 Some(Order::Press { index, press }) => host.press(index, press),
+                Some(Order::Restart { uuid }) => {
+                    host.restart(&uuid, "was restarted from the window", Instant::now());
+                }
                 None => break,
             },
             accepted = listener.accept() => match accepted {
@@ -573,8 +593,14 @@ struct State {
     plugins: HashMap<String, Running>,
     /// Plugins whose start, which reads files and can block for as long as
     /// a stalled volume does (ADR 0004), has not returned. Each is started
-    /// again only once it has, so a stuck start holds one thread.
+    /// again only once it has, so a stuck start holds one thread. Also the
+    /// plugins with a copy `retiring`.
     starting: HashSet<String>,
+    /// Copies told to stop before they registered, by plugin, with their
+    /// run. Such a copy may still register before it goes, and would pass
+    /// for the copy started next, so its plugin stays in `starting` until it
+    /// has exited.
+    retiring: HashMap<String, u64>,
     globals: BTreeMap<String, Map<String, Value>>,
     next: u64,
     limiter: Limiter,
@@ -598,6 +624,7 @@ impl State {
             keys: Default::default(),
             plugins: HashMap::new(),
             starting: HashSet::new(),
+            retiring: HashMap::new(),
             globals: BTreeMap::new(),
             next: 0,
             limiter: Limiter::default(),
@@ -740,7 +767,7 @@ impl State {
                     let replaced = replaced(&running.plugin, &plugin);
                     running.plugin = plugin;
                     if replaced {
-                        self.restart(&uuid, now);
+                        self.restart(&uuid, "was replaced on disk", now);
                     }
                 }
                 None => {
@@ -840,6 +867,24 @@ impl State {
         });
     }
 
+    /// Sends `Event::Exited` for run `run` of plugin `uuid` once its program
+    /// has exited.
+    fn watch(&self, uuid: String, run: u64, exited: oneshot::Receiver<()>) {
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "an error means the watcher ended without a send; either way the program is gone"
+            )]
+            let _ = exited.await;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the send fails only once the host has stopped, and then nothing waits for the plugin"
+            )]
+            let _ = events.send(Event::Exited { uuid, run });
+        });
+    }
+
     /// Plugin `uuid` stopped or must stop: it is started again after a
     /// pause that doubles with each stop in a row.
     fn down(&mut self, uuid: &str, why: &str, now: Instant) {
@@ -871,13 +916,21 @@ impl State {
         self.forget_run(uuid);
     }
 
-    /// Plugin `uuid`'s program was replaced on disk, as an update replaces
-    /// it: the copy running is stopped, and the new one started at once.
-    fn restart(&mut self, uuid: &str, now: Instant) {
+    /// Stops plugin `uuid`, running, starting or paused, and starts it again
+    /// at once with no pause to come: its program was replaced on disk, as an
+    /// update replaces it, or the window's Restart was pressed. `why` says
+    /// which, for the log.
+    fn restart(&mut self, uuid: &str, why: &str, now: Instant) {
         let run = self.number();
         let Some(running) = self.plugins.get_mut(uuid) else {
             return;
         };
+        // A copy started and not yet registered: the new one starts once it
+        // has gone.
+        if matches!(running.phase, Phase::Starting { .. }) && running.stop.is_some() {
+            self.retiring.insert(uuid.to_owned(), running.run);
+            self.starting.insert(uuid.to_owned());
+        }
         if let Some(stop) = running.stop.take() {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -892,7 +945,7 @@ impl State {
         running.run = run;
         running.phase = Phase::Paused { until: now };
         eprintln!(
-            "The plugin {} was replaced on disk; BareDeck starts version {}.",
+            "The plugin {} {why}; BareDeck starts version {}.",
             running.plugin.name, running.plugin.version
         );
         self.forget_run(uuid);
@@ -995,12 +1048,16 @@ impl State {
                     .filter(|running| running.run == run)
                 else {
                     // Its keys went, or it was restarted, while it started.
+                    // Stopped before it registered, it is retiring.
                     if let Ok(process) = result {
                         #[expect(
                             clippy::let_underscore_must_use,
                             reason = "the send fails only when the program has already exited"
                         )]
                         let _ = process.stop.send(());
+                        self.retiring.insert(uuid.clone(), run);
+                        self.starting.insert(uuid.clone());
+                        self.watch(uuid, run, process.exited);
                     }
                     return;
                 };
@@ -1008,25 +1065,17 @@ impl State {
                     Ok(Process { exited, stop, pid }) => {
                         running.stop = Some(stop);
                         running.pid = pid;
-                        let events = self.events.clone();
-                        tokio::spawn(async move {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "an error means the watcher ended without a send; either way the program is gone"
-                            )]
-                            let _ = exited.await;
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "the send fails only once the host has stopped, and then nothing waits for the plugin"
-                            )]
-                            let _ = events.send(Event::Exited { uuid, run });
-                        });
+                        self.watch(uuid, run, exited);
                     }
                     Err(reason) => self.down(&uuid, &format!("it could not start: {reason}"), now),
                 }
             }
             Event::Exited { uuid, run } => {
-                if self
+                if self.retiring.get(&uuid) == Some(&run) {
+                    // Gone without a stop counted: the next copy may start.
+                    self.retiring.remove(&uuid);
+                    self.starting.remove(&uuid);
+                } else if self
                     .plugins
                     .get(&uuid)
                     .is_some_and(|running| running.run == run)
@@ -1645,6 +1694,15 @@ mod tests {
     /// A launcher whose programs connect and register as the plugin, then
     /// hand their socket to the test.
     fn fakes() -> (Launcher, mpsc::UnboundedReceiver<Fake>) {
+        held_fakes(None)
+    }
+
+    /// `fakes`, whose programs, with `held`, each hand the test a sender
+    /// there once started and connect only when it is sent or dropped: a
+    /// program slow to register.
+    fn held_fakes(
+        held: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    ) -> (Launcher, mpsc::UnboundedReceiver<Fake>) {
         let (send, received) = mpsc::unbounded_channel();
         let launcher: Launcher = Arc::new(move |plugin: &Plugin, port: u16, info: &str| {
             let (exit, exited_by_test) = oneshot::channel::<()>();
@@ -1653,7 +1711,21 @@ mod tests {
             let info: Value = serde_json::from_str(info)?;
             let uuid = plugin.uuid.clone();
             let send = send.clone();
+            let held = held.clone();
             tokio::spawn(async move {
+                if let Some(held) = held {
+                    let (go, wait) = oneshot::channel();
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "a test that stopped listening lets the program connect at once"
+                    )]
+                    let _ = held.send(go);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "the test sends or drops go; both mean connect"
+                    )]
+                    let _ = wait.await;
+                }
                 let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}"))
                     .await
                     .expect("connect to the host");
@@ -2243,6 +2315,177 @@ mod tests {
         assert_eq!(next(&mut new).await?["event"], "willAppear");
         face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
         drop((exit, new_exit));
+        Ok(())
+    }
+
+    /// Restart, pressed while a plugin waits out its pause after stopping,
+    /// starts it at once, and its next stop pauses for the first pause
+    /// again, not the longer one its stops so far had earned.
+    #[tokio::test]
+    async fn a_restart_starts_a_paused_plugin_at_once_and_forgets_its_stops() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher, store()?);
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+            Path::new(DECK),
+        );
+        // Two stops in a row: the next start is 2 s away.
+        let first = launched(&mut fakes).await?;
+        face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
+        drop(first.exit);
+        face(&mut host, 3, |face| face.note == PluginNote::NotRunning).await?;
+        let second = launched(&mut fakes).await?;
+        face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
+        drop(second.exit);
+        face(&mut host, 3, |face| face.note == PluginNote::NotRunning).await?;
+        let paused = Instant::now();
+        host.restart("com.example.net");
+        let fake = launched(&mut fakes).await?;
+        let waited = paused.elapsed();
+        assert!(waited < Duration::from_millis(1500), "{waited:?}");
+
+        // A stop now pauses 1 s, as a first stop does; without the restart
+        // it would be the third in a row, 4 s.
+        face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
+        let exited = Instant::now();
+        drop(fake.exit);
+        face(&mut host, 3, |face| face.note == PluginNote::NotRunning).await?;
+        let _again = launched(&mut fakes).await?;
+        let pause = exited.elapsed();
+        assert!(
+            pause >= Duration::from_millis(900) && pause < Duration::from_millis(3000),
+            "{pause:?}"
+        );
+        Ok(())
+    }
+
+    /// Restart, pressed while a plugin runs: the old copy's exit, which
+    /// comes once the new copy has connected, is of a run that is over and
+    /// does not stop the new one.
+    #[tokio::test]
+    async fn an_old_copys_late_exit_leaves_the_restarted_plugin_running() -> Result<()> {
+        let (launcher, mut fakes) = fakes();
+        let mut host = Host::with_launcher(launcher, store()?);
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+            Path::new(DECK),
+        );
+        let Fake {
+            mut socket, exit, ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+        assert_eq!(next(&mut socket).await?["event"], "willAppear");
+
+        host.restart("com.example.net");
+        let Fake {
+            socket: mut new,
+            exit: new_exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut new).await?["event"], "deviceDidConnect");
+        assert_eq!(next(&mut new).await?["event"], "willAppear");
+        face(&mut host, 3, |face| face.note == PluginNote::Running).await?;
+
+        // The old copy exits, as told.
+        drop(exit);
+        let stopped_new = time::timeout(
+            Duration::from_millis(500),
+            face(&mut host, 3, |face| face.note != PluginNote::Running),
+        )
+        .await;
+        assert!(
+            stopped_new.is_err(),
+            "the old copy's exit stopped the new one"
+        );
+        drop(new_exit);
+        Ok(())
+    }
+
+    /// Restart, pressed while a plugin is starting and has not registered,
+    /// as a second press of Restart is: the old copy, told to stop, may
+    /// still register before it goes. It is refused; the new copy starts
+    /// once it has gone, and is the one that drives the keys, with no stop
+    /// counted.
+    #[tokio::test]
+    async fn a_restart_while_starting_refuses_the_old_copy_and_counts_no_stop() -> Result<()> {
+        let (hold, mut held) = mpsc::unbounded_channel();
+        let (launcher, mut fakes) = held_fakes(Some(hold));
+        let mut host = Host::with_launcher(launcher, store()?);
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+            Path::new(DECK),
+        );
+        async fn started(
+            held: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+        ) -> Result<oneshot::Sender<()>> {
+            time::timeout(WAIT, held.recv())
+                .await
+                .context("the plugin was not started")?
+                .context("the launcher went away")
+        }
+        let old = started(&mut held).await?;
+        // Its start has returned: BareDeck has its process.
+        let starting = example(Condition::Starting {
+            pid: Some(FAKE_PID),
+        });
+        listed(&mut host, |list| list == [starting.clone()]).await?;
+
+        host.restart("com.example.net");
+        listed(&mut host, |list| list != [starting.clone()]).await?;
+        // The old copy registers before it goes.
+        old.send(()).map_err(|()| anyhow!("the old copy went"))?;
+        let Fake {
+            socket: mut old,
+            stopped,
+            exit,
+            ..
+        } = launched(&mut fakes).await?;
+        let answer = time::timeout(WAIT, old.next()).await?;
+        assert!(
+            matches!(answer, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "the old copy was accepted: {answer:?}"
+        );
+        time::timeout(WAIT, stopped)
+            .await
+            .context("the old copy was not stopped")?
+            .ok();
+        drop(exit);
+
+        // The new copy, started once the old one has gone, drives the keys.
+        started(&mut held)
+            .await?
+            .send(())
+            .map_err(|()| anyhow!("the new copy went"))?;
+        let Fake {
+            socket: mut new,
+            exit: new_exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut new).await?["event"], "deviceDidConnect");
+        let context = next(&mut new).await?["context"]
+            .as_str()
+            .context("a context")?
+            .to_owned();
+        send(
+            &mut new,
+            json!({ "event": "setTitle", "context": context, "payload": { "title": "new" } }),
+        )
+        .await?;
+        face(&mut host, 3, |face| title(face) == Some("new")).await?;
+
+        // No stop was counted: a stop now pauses 1 s, as a first does, not
+        // the 2 s of a second.
+        let exited = Instant::now();
+        drop(new_exit);
+        let _again = started(&mut held).await?;
+        let pause = exited.elapsed();
+        assert!(
+            pause >= Duration::from_millis(900) && pause < Duration::from_millis(1900),
+            "{pause:?}"
+        );
         Ok(())
     }
 

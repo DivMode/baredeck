@@ -144,6 +144,9 @@ There were four ways to add integrations without growing the core:
      `willDisappear`.
    - A plugin that exits is started again after 1 s, then 2 s, and so on up
      to 30 s. Meanwhile its keys show that the plugin is not running.
+     Amended: the window's plugin list has a Restart for each plugin
+     BareDeck can run, which stops it and starts it again at once, with no
+     pause and its count of stops cleared.
    - A deck with no plugin keys starts no plugins and opens no socket.
    - Starting and stopping a plugin redraws only that plugin's keys, to show
      that it is starting or not running. A key is drawn only when what it

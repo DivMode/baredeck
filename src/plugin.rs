@@ -819,6 +819,14 @@ impl Plugins {
             host.press(index, press);
         }
     }
+
+    /// The window's Restart: plugin `uuid` is stopped and started again at
+    /// once. A plugin no host runs, as one BareDeck can't run, is left alone.
+    pub fn restart(&self, uuid: &str) {
+        if let Some(host) = &self.host {
+            host.restart(uuid);
+        }
+    }
 }
 
 /// Waits until the host changes a face or its list of plugins.

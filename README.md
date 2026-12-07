@@ -437,7 +437,9 @@ under the UUID it was started with. A plugin that exits is started again after
 `plugin-state/<uuid>.log` beside the plugins folder. The Settings screen's
 Plugins section lists the plugins the deck uses, whether each is running, and
 each running one's memory and CPU, read every 2 seconds only while the window
-is open. It also installs and updates plugins from GitHub (see
+is open; each plugin BareDeck can run has a Restart, which stops it and starts
+it again at once, without the pause after a stop. It also installs and
+updates plugins from GitHub (see
 [Installing and updating plugins](#installing-and-updating-plugins)). A
 plugin whose program is replaced on disk, as an update replaces it, is
 stopped and its new program started the next time BareDeck looks plugins up.
