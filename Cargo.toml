@@ -16,7 +16,6 @@ anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 elgato-streamdeck = "0.14"
-fontdue = "0.9"
 # The plugin host's async WebSocket reads and writes; tokio-tungstenite already
 # depends on it.
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -34,6 +33,8 @@ polling = "3"
 resvg = { version = "0.45", default-features = false, features = ["text"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+# Key text: Inter's glyph outlines, read only as drawn. GPUI uses it on Linux.
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 # Plugins (ADR 0006): their loopback WebSocket and their processes.
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
