@@ -1,8 +1,11 @@
 //! Installing and updating a plugin from a GitHub release (ADR 0006
 //! decision 9): `baredeck plugin install github.com/<owner>/<repo>[@<tag>]`
-//! and `baredeck plugin update <plugin uuid>`. Both run in the command's own
-//! process and never in the running app, which touches the network for
-//! plugins only when one of them is run.
+//! and `baredeck plugin update <plugin uuid>`, which run in the command's
+//! own process, and the same from the window's Settings screen, which runs
+//! each step on a thread of its own, only while the user installs. Both
+//! take every step from here: `parse` or `recorded`, then `look_up`, then
+//! `Offer::write` once the user confirms. The app touches the network for
+//! plugins only when the user asks it to.
 //!
 //! The release's archive is checked from its list of entries, and its
 //! manifest read in memory, before anything is written. Once the user
@@ -37,10 +40,11 @@ const MAX_UNPACKED: u64 = 256 * 1024 * 1024;
 const MAX_MANIFEST: u64 = 1024 * 1024;
 
 /// The record, in an installed plugin's folder, of the release it came from.
-const SOURCE: &str = "baredeck-source.json";
+pub(super) const SOURCE: &str = "baredeck-source.json";
 
-/// Said before every install (ADR 0006 decision 10).
-const TRUST: &str = "A plugin is a program. It runs as you, with your access to your files, \
+/// Said before every install, by the command and the window (ADR 0006
+/// decision 10).
+pub const TRUST: &str = "A plugin is a program. It runs as you, with your access to your files, \
 your network and your other programs, as it would under OpenDeck or Elgato's app. \
 Install it only if you trust where it comes from.";
 
@@ -50,26 +54,21 @@ pub fn install(argument: &str) -> Result<()> {
     let (repository, tag) = parse(argument)?;
     let directory = super::directory()?;
     must_ask()?;
-    let agent = agent();
-    let release = release(&agent, &repository, tag.as_deref())?;
-    let asset = choose_asset(&release)?;
-    let mut checked = check(download(&agent, asset)?)?;
-    let target = directory.join(checked.folder());
-    ensure!(
-        !exists(&target)?,
-        "{} is already installed, in {}. To install this release over it, run `baredeck plugin update {}`.",
-        checked.uuid,
-        target.display(),
-        checked.uuid
-    );
-    show(&repository, &release, asset, &checked, &target, None);
+    let mut offer = look_up(
+        &GitHub::for_terminal(),
+        &directory,
+        repository,
+        tag.as_deref(),
+        None,
+    )?;
+    offer.must_be_new()?;
+    show(&offer);
     if !confirmed()? {
         println!("Not installed.");
         return Ok(());
     }
-    let source = Source::new(&repository, &release, asset);
-    let installed = put(&directory, &mut checked, &source, Kind::Install)?;
-    done(&checked, &installed, Kind::Install);
+    let installed = offer.write(Kind::Install)?;
+    done(&offer, &installed, Kind::Install);
     Ok(())
 }
 
@@ -77,6 +76,29 @@ pub fn install(argument: &str) -> Result<()> {
 /// the plugin `uuid` was installed from, once the user confirms.
 pub fn update(uuid: &str) -> Result<()> {
     let directory = super::directory()?;
+    let repository = recorded(&directory, uuid)?;
+    must_ask()?;
+    let mut offer = look_up(
+        &GitHub::for_terminal(),
+        &directory,
+        repository,
+        None,
+        Some(uuid),
+    )?;
+    show(&offer);
+    if !confirmed()? {
+        println!("Not updated.");
+        return Ok(());
+    }
+    let installed = offer.write(Kind::Update)?;
+    done(&offer, &installed, Kind::Update);
+    Ok(())
+}
+
+/// The repository that the plugin `uuid`, in the plugins folder `directory`,
+/// was installed from, as its `baredeck-source.json` records it. Refuses a
+/// plugin that isn't installed, or wasn't installed from GitHub.
+pub fn recorded(directory: &Path, uuid: &str) -> Result<Repository> {
     let folder = directory.join(format!("{uuid}.sdPlugin"));
     ensure!(
         exists(&folder)?,
@@ -97,35 +119,190 @@ pub fn update(uuid: &str) -> Result<()> {
     };
     let (repository, _) = parse(&recorded.repository)
         .with_context(|| format!("the repository recorded in {SOURCE}"))?;
-    let now = match read_plugin(uuid, &folder) {
-        Ok(plugin) => plugin.version,
-        Err(error) => format!("unknown ({error:#})"),
-    };
-    must_ask()?;
-    let agent = agent();
-    let release = release(&agent, &repository, None)?;
-    let asset = choose_asset(&release)?;
-    let mut checked = check(download(&agent, asset)?)?;
-    ensure!(
-        checked.uuid == uuid,
-        "The latest release of {} holds the plugin {}, not {uuid}, so it can't update {uuid}.",
-        repository.id(),
-        checked.uuid
-    );
-    show(&repository, &release, asset, &checked, &folder, Some(&now));
-    if !confirmed()? {
-        println!("Not updated.");
-        return Ok(());
+    Ok(repository)
+}
+
+/// Looks up the latest release of `repository`, or the one tagged `tag`,
+/// downloads its asset and checks the archive, writing nothing. With
+/// `replacing`, the release must hold that plugin, as an update's must. The
+/// offer knows whether the plugin is in the plugins folder `directory`
+/// already, and its version there.
+pub fn look_up(
+    fetch: &dyn Fetch,
+    directory: &Path,
+    repository: Repository,
+    tag: Option<&str>,
+    replacing: Option<&str>,
+) -> Result<Offer> {
+    let release = fetch.release(&repository, tag)?;
+    let asset = choose_asset(&release)?.clone();
+    let checked = check(fetch.download(&asset)?)?;
+    if let Some(uuid) = replacing {
+        ensure!(
+            checked.uuid == uuid,
+            "The latest release of {} holds the plugin {}, not {uuid}, so it can't update {uuid}.",
+            repository.id(),
+            checked.uuid
+        );
     }
-    let source = Source::new(&repository, &release, asset);
-    let installed = put(&directory, &mut checked, &source, Kind::Update)?;
-    done(&checked, &installed, Kind::Update);
-    Ok(())
+    let target = directory.join(checked.folder());
+    let installed = if exists(&target)? {
+        // A link is a plugin someone put there on purpose, such as a build
+        // they work on; BareDeck replaces only folders, as it leaves a
+        // linked bundled plugin alone.
+        ensure!(
+            !fs::symlink_metadata(&target)
+                .with_context(|| format!("look at {}", target.display()))?
+                .file_type()
+                .is_symlink(),
+            "{} is a link, which BareDeck doesn't replace. To install this release, remove the link first.",
+            target.display()
+        );
+        Some(Present {
+            version: match read_plugin(&checked.uuid, &target) {
+                Ok(plugin) => plugin.version,
+                Err(error) => format!("unknown ({error:#})"),
+            },
+            // An unreadable record counts as none, which the window warns of.
+            from: fs::read(target.join(SOURCE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Source>(&bytes).ok())
+                .map(|source| source.repository),
+        })
+    } else {
+        None
+    };
+    Ok(Offer {
+        repository,
+        release,
+        asset,
+        checked,
+        directory: directory.to_owned(),
+        installed,
+    })
+}
+
+/// A release that passed the checks, to install once the user confirms.
+pub struct Offer {
+    repository: Repository,
+    release: Release,
+    asset: Asset,
+    checked: Checked,
+    /// The plugins folder it goes into.
+    directory: PathBuf,
+    /// The copy installed now, when the plugin is installed already.
+    installed: Option<Present>,
+}
+
+/// The copy of a plugin installed already.
+struct Present {
+    version: String,
+    /// The repository its `baredeck-source.json` names; `None` for a copy
+    /// not installed from GitHub, such as a bundled one or one copied in.
+    from: Option<String>,
+}
+
+impl Offer {
+    /// An update when the plugin is installed already, or else an install.
+    pub fn kind(&self) -> Kind {
+        if self.installed.is_some() {
+            Kind::Update
+        } else {
+            Kind::Install
+        }
+    }
+
+    /// Refuses, as `install` does, a plugin that is installed already.
+    fn must_be_new(&self) -> Result<()> {
+        ensure!(
+            self.installed.is_none(),
+            "{} is already installed, in {}. To install this release over it, run `baredeck plugin update {}`.",
+            self.checked.uuid,
+            self.target().display(),
+            self.checked.uuid
+        );
+        Ok(())
+    }
+
+    /// The plugin's folder once installed.
+    fn target(&self) -> PathBuf {
+        self.directory.join(self.checked.folder())
+    }
+
+    /// What will be installed, as the confirmation shows it: the repository,
+    /// the release and its file, the plugin's name, UUID and version, the
+    /// version installed now when there is one, and the program it will
+    /// run. Text from the archive is escaped (`shown`).
+    pub fn facts(&self) -> Vec<(&'static str, String)> {
+        let mut facts = vec![
+            ("Repository", self.repository.id()),
+            (
+                "Release",
+                format!("{} ({})", self.release.tag_name, self.asset.name),
+            ),
+            ("Plugin", shown(&self.checked.name)),
+            ("UUID", shown(&self.checked.uuid)),
+            ("Version", shown(&self.checked.version)),
+        ];
+        if let Some(present) = &self.installed {
+            facts.push(("Installed", shown(&present.version)));
+            facts.push((
+                "Installed from",
+                present
+                    .from
+                    .as_deref()
+                    .map_or_else(|| "not from GitHub".to_owned(), shown),
+            ));
+        }
+        let program = self
+            .checked
+            .program
+            .split('/')
+            .fold(self.target(), |path, part| path.join(part));
+        facts.push(("Program", shown(&program.display().to_string())));
+        facts
+    }
+
+    /// Where the installed copy came from, when that isn't the repository
+    /// looked up. Updating then hands another source's program the
+    /// plugin's settings, keys among them, so the window warns of it.
+    /// `baredeck plugin update` never meets this: it looks up the recorded
+    /// repository, and `install` refuses an installed plugin.
+    pub fn other_source(&self) -> Option<String> {
+        let present = self.installed.as_ref()?;
+        match present.from.as_deref() {
+            // GitHub's owner and repository names ignore case.
+            Some(from) if from.eq_ignore_ascii_case(&self.repository.id()) => None,
+            Some(from) => Some(shown(from)),
+            None => Some("somewhere other than GitHub".to_owned()),
+        }
+    }
+
+    /// Installs it, as a new plugin or over the installed one (`put`), and
+    /// returns its folder.
+    pub fn write(&mut self, kind: Kind) -> Result<PathBuf> {
+        let source = Source::new(&self.repository, &self.release, &self.asset);
+        put(&self.directory, &mut self.checked, &source, kind)
+    }
+
+    /// Says what was installed, once `write` put it in `installed`.
+    pub fn outcome(&self, installed: &Path, kind: Kind) -> String {
+        format!(
+            "{} {} {} in {}.",
+            match kind {
+                Kind::Install => "Installed",
+                Kind::Update => "Updated",
+            },
+            shown(&self.checked.name),
+            shown(&self.checked.version),
+            installed.display()
+        )
+    }
 }
 
 /// A GitHub repository.
 #[derive(Debug, PartialEq, Eq)]
-struct Repository {
+pub struct Repository {
     owner: String,
     name: String,
 }
@@ -140,7 +317,7 @@ impl Repository {
 /// The repository, and the release tag when one is named, in `argument`:
 /// `github.com/<owner>/<repo>`, which may start with `https://` and end
 /// with `.git` or `/`, then `@<tag>`.
-fn parse(argument: &str) -> Result<(Repository, Option<String>)> {
+pub fn parse(argument: &str) -> Result<(Repository, Option<String>)> {
     let refuse = || {
         anyhow!(
             "{argument:?} is not a GitHub repository. Give it as github.com/<owner>/<repo>, \
@@ -184,14 +361,14 @@ fn parse(argument: &str) -> Result<(Repository, Option<String>)> {
 
 /// A release, as GitHub's API describes it.
 #[derive(Debug, Deserialize)]
-struct Release {
+pub struct Release {
     tag_name: String,
     assets: Vec<Asset>,
 }
 
 /// A file attached to a release.
-#[derive(Debug, Deserialize)]
-struct Asset {
+#[derive(Clone, Debug, Deserialize)]
+pub struct Asset {
     name: String,
     browser_download_url: String,
     size: u64,
@@ -227,6 +404,80 @@ fn choose_asset(release: &Release) -> Result<&Asset> {
             names.join(", ")
         }
     )
+}
+
+/// Where releases and their files come from: GitHub, or a test's own.
+pub trait Fetch: Send + Sync {
+    /// The repository's latest release, or the one tagged `tag`.
+    fn release(&self, repository: &Repository, tag: Option<&str>) -> Result<Release>;
+    /// The asset's bytes.
+    fn download(&self, asset: &Asset) -> Result<Vec<u8>>;
+}
+
+/// GitHub's API and downloads, over HTTPS. It holds nothing between
+/// requests: each makes its own client.
+pub struct GitHub {
+    /// Says on standard output when it downloads, as the command does.
+    terminal: bool,
+}
+
+impl GitHub {
+    /// For the window, which says nothing on standard output.
+    pub fn for_app() -> Self {
+        Self { terminal: false }
+    }
+
+    /// For `baredeck plugin`.
+    fn for_terminal() -> Self {
+        Self { terminal: true }
+    }
+}
+
+impl Fetch for GitHub {
+    fn release(&self, repository: &Repository, tag: Option<&str>) -> Result<Release> {
+        release(&agent(), repository, tag)
+    }
+
+    /// The asset's bytes, up to `MAX_DOWNLOAD`.
+    fn download(&self, asset: &Asset) -> Result<Vec<u8>> {
+        let too_big = || {
+            anyhow!(
+                "{} is larger than {} MB, the most BareDeck downloads for a plugin.",
+                asset.name,
+                MAX_DOWNLOAD / 1024 / 1024
+            )
+        };
+        if asset.size > MAX_DOWNLOAD {
+            return Err(too_big());
+        }
+        if self.terminal {
+            println!("Downloading {}…", asset.name);
+        }
+        let mut response = agent()
+            .get(&asset.browser_download_url)
+            .call()
+            .map_err(no_answer)?;
+        match response.status().as_u16() {
+            200 => {}
+            status @ (403 | 429) => bail!(refused(status, &response)),
+            status => bail!(
+                "GitHub answered HTTP {status} when asked for {}.",
+                asset.name
+            ),
+        }
+        let mut bytes = Vec::new();
+        // Stop one byte past the cap, whatever the asset's listed size said.
+        response
+            .body_mut()
+            .as_reader()
+            .take(MAX_DOWNLOAD + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("download {}", asset.name))?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_DOWNLOAD {
+            return Err(too_big());
+        }
+        Ok(bytes)
+    }
 }
 
 /// The HTTPS client for GitHub. It sends BareDeck's name and version, and
@@ -282,45 +533,6 @@ fn release(agent: &ureq::Agent, repository: &Repository, tag: Option<&str>) -> R
         .read_to_vec()
         .map_err(|error| anyhow!("Could not read GitHub's answer: {error}"))?;
     serde_json::from_slice(&body).context("GitHub's answer doesn't describe a release")
-}
-
-/// The asset's bytes, up to `MAX_DOWNLOAD`.
-fn download(agent: &ureq::Agent, asset: &Asset) -> Result<Vec<u8>> {
-    let too_big = || {
-        anyhow!(
-            "{} is larger than {} MB, the most BareDeck downloads for a plugin.",
-            asset.name,
-            MAX_DOWNLOAD / 1024 / 1024
-        )
-    };
-    if asset.size > MAX_DOWNLOAD {
-        return Err(too_big());
-    }
-    println!("Downloading {}…", asset.name);
-    let mut response = agent
-        .get(&asset.browser_download_url)
-        .call()
-        .map_err(no_answer)?;
-    match response.status().as_u16() {
-        200 => {}
-        status @ (403 | 429) => bail!(refused(status, &response)),
-        status => bail!(
-            "GitHub answered HTTP {status} when asked for {}.",
-            asset.name
-        ),
-    }
-    let mut bytes = Vec::new();
-    // Stop one byte past the cap, whatever the asset's listed size said.
-    response
-        .body_mut()
-        .as_reader()
-        .take(MAX_DOWNLOAD + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("download {}", asset.name))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_DOWNLOAD {
-        return Err(too_big());
-    }
-    Ok(bytes)
 }
 
 /// Why a request didn't reach GitHub or get an answer.
@@ -573,36 +785,12 @@ fn read_entry(archive: &mut ZipArchive<Cursor<Vec<u8>>>, index: usize) -> Result
     Ok(bytes)
 }
 
-/// Shows what will be installed in `target` and says that a plugin runs as
-/// the user. `now` is the version installed now, for an update.
-fn show(
-    repository: &Repository,
-    release: &Release,
-    asset: &Asset,
-    checked: &Checked,
-    target: &Path,
-    now: Option<&str>,
-) {
+/// Shows what will be installed and says that a plugin runs as the user.
+fn show(offer: &Offer) {
     println!();
-    println!("Repository:  {}", repository.id());
-    println!("Release:     {} ({})", release.tag_name, asset.name);
-    println!("Plugin:      {}", shown(&checked.name));
-    println!("UUID:        {}", shown(&checked.uuid));
-    println!("Version:     {}", shown(&checked.version));
-    if let Some(now) = now {
-        println!("Installed:   {}", shown(now));
+    for (name, value) in offer.facts() {
+        println!("{:<16}{value}", format!("{name}:"));
     }
-    println!(
-        "Program:     {}",
-        shown(
-            &checked
-                .program
-                .split('/')
-                .fold(target.to_path_buf(), |path, part| path.join(part))
-                .display()
-                .to_string()
-        )
-    );
     println!();
     println!("{TRUST}");
     println!();
@@ -645,17 +833,8 @@ fn shown(text: &str) -> String {
 }
 
 /// Says where the plugin went and when BareDeck uses it.
-fn done(checked: &Checked, installed: &Path, kind: Kind) {
-    println!(
-        "{} {} {} in {}.",
-        match kind {
-            Kind::Install => "Installed",
-            Kind::Update => "Updated",
-        },
-        shown(&checked.name),
-        shown(&checked.version),
-        installed.display()
-    );
+fn done(offer: &Offer, installed: &Path, kind: Kind) {
+    println!("{}", offer.outcome(installed, kind));
     match kind {
         Kind::Install => println!(
             "A running BareDeck uses it for keys that name its actions the next time it looks \
@@ -694,7 +873,7 @@ impl Source {
 
 /// Whether this installs a new plugin or replaces an installed one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Kind {
+pub enum Kind {
     Install,
     Update,
 }
@@ -937,5 +1116,6 @@ fn utc(seconds: u64) -> String {
     )
 }
 
+// The window's tests build archives and releases with its helpers.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

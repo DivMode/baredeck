@@ -44,6 +44,9 @@ use super::{
 // A plugin key's settings as its plugin's `baredeck.json` describes them. A
 // child of this module, so it shares the panel's state and drawing.
 mod fields;
+// Installing and updating plugins from GitHub, in the Settings screen's
+// Plugins section.
+mod install;
 
 const KEY: f32 = 108.;
 const GAP: f32 = 14.;
@@ -88,6 +91,10 @@ pub struct AppView {
     page: Page,
     /// The custom address field on the Settings screen.
     origin_field: Entity<TextInput>,
+    /// The repository to install a plugin from, on the Settings screen.
+    install_field: Entity<TextInput>,
+    /// What installing or updating a plugin from GitHub is doing.
+    install: install::Install,
     renderer: Renderer,
     images: [Option<(Face, Arc<RenderImage>)>; KEYS],
     /// The window while it is open.
@@ -103,8 +110,8 @@ pub struct AppView {
     /// and a plugin runs (ADR 0006 decision 11).
     measuring: Option<Task<()>>,
     /// The installed plugins, or why they can't be listed, read for the key
-    /// panel's plugin list; `None` until then, and again once the window
-    /// closes (ADR 0006 decision 1).
+    /// panel's plugin list and the Settings screen's updates; `None` until
+    /// then, and again once the window closes (ADR 0006 decision 1).
     installed: Option<Result<Vec<plugin::Installed>, String>>,
     /// Reads `installed` in the background, each time the plugin list is
     /// shown afresh while the window is open.
@@ -144,14 +151,17 @@ pub struct AppView {
 
 /// What the app does outside itself: start the deck, which opens the Stream
 /// Deck and connects to T3 Code, make the login item match
-/// `start_at_login`, and list the plugins installed in `plugins`. Tests give
-/// their own, as none of these can run there.
+/// `start_at_login`, list the plugins installed in `plugins`, and fetch
+/// plugin releases from GitHub. Tests give their own, as none of these can
+/// run there.
 pub struct Effects {
     start_deck: Box<dyn Fn(Config) -> Result<deck::Running>>,
     /// Runs in the background, so it is shared with that task.
     apply_login: Arc<ApplyLogin>,
     /// The plugins folder, the one the deck uses, or why it is unknown.
     plugins: Result<PathBuf, String>,
+    /// Used only on an install's own thread, so it is shared with it.
+    fetch: Arc<dyn plugin::install::Fetch>,
 }
 
 /// `service::apply`: the program, the deck file and `start_at_login`.
@@ -163,6 +173,7 @@ impl Effects {
             start_deck: Box::new(deck::Running::start),
             apply_login: Arc::new(service::apply),
             plugins: plugin::directory().map_err(|error| format!("{error:#}")),
+            fetch: Arc::new(plugin::install::GitHub::for_app()),
         }
     }
 }
@@ -257,9 +268,12 @@ impl AppView {
             app.origin_typed(typed, cx);
         })
         .detach();
+        let install_field = cx.new(|cx| TextInput::new("github.com/<owner>/<repo>", cx));
         let mut app = Self {
             page: Page::Deck,
             origin_field,
+            install_field,
+            install: install::Install::Idle,
             reading: None,
             waiting: false,
             pending: None,
@@ -341,6 +355,7 @@ impl AppView {
         self.measure(cx);
         self.installed = None;
         self.listing = None;
+        self.forget_install();
         self.show_fields(cx);
     }
 
@@ -355,13 +370,19 @@ impl AppView {
         })
     }
 
+    /// Whether the open window lists the installed plugins: the key panel's
+    /// list, or the Settings screen's, which offers to update them.
+    fn lists_plugins(&self) -> bool {
+        self.window.is_some() && (self.page == Page::Settings || self.shows_plugins())
+    }
+
     /// Reads every installed plugin's manifest again, in the background, for
-    /// the plugin list, when the window is open and shows it; the list keeps
-    /// what it showed until then. The deck looks its keys' plugins up again
-    /// too, so a plugin copied in by hand works on its keys once it is listed
-    /// here.
+    /// the plugin lists, when the window is open and shows one; the lists
+    /// keep what they showed until then. The deck looks its keys' plugins up
+    /// again too, so a plugin copied in by hand works on its keys once it is
+    /// listed here.
     fn list_plugins(&mut self, cx: &mut Context<Self>) {
-        if self.window.is_none() || !self.shows_plugins() {
+        if !self.lists_plugins() {
             return;
         }
         let directory = self.effects.plugins.clone();
@@ -383,12 +404,30 @@ impl AppView {
                 cx.notify();
             });
         }));
+        self.find_plugins_again();
+    }
+
+    /// Has the deck look its keys' plugins up again, as it does when given
+    /// a config.
+    fn find_plugins_again(&self) {
         if let (Some(running), Some(config)) = (&self.deck, self.edited_config()) {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "a deck that stopped already says so in the status line"
             )]
             let _ = running.commands.send(Command::Use(Box::new(config)));
+        }
+    }
+
+    /// A plugin was installed or updated here: the lists shown read the
+    /// plugins again, and the deck looks its keys' plugins up again, window
+    /// open or not, so its keys use the new plugin and the host starts an
+    /// updated one's new program (`host::replaced`).
+    fn plugins_changed(&mut self, cx: &mut Context<Self>) {
+        if self.lists_plugins() {
+            self.list_plugins(cx);
+        } else {
+            self.find_plugins_again();
         }
     }
 
@@ -1382,6 +1421,7 @@ impl Render for AppView {
             Page::Deck => title_button("settings", "Settings").on_click(cx.listener(
                 |app, _: &ClickEvent, _, cx| {
                     app.page = Page::Settings;
+                    app.list_plugins(cx);
                     cx.notify();
                 },
             )),
@@ -1601,8 +1641,8 @@ impl AppView {
             .child(self.render_status())
     }
 
-    /// The Settings screen: T3 Code, startup and the Stream Deck. Each
-    /// control edits deck.toml (ADR 0005).
+    /// The Settings screen: T3 Code, startup, the Stream Deck and plugins.
+    /// Each control but the plugins' edits deck.toml (ADR 0005).
     fn render_settings(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = deck.writable;
         let availability = if enabled {
@@ -1856,9 +1896,9 @@ impl AppView {
                 ),
         );
 
-        // The plugins the deck uses, and what each running one costs. A deck
-        // with no plugin keys has no such section.
-        let plugins = (!self.state.in_use.is_empty()).then(|| {
+        // The plugins the deck uses, and what each running one costs, for a
+        // deck with plugin keys; then installing from GitHub.
+        let in_use = (!self.state.in_use.is_empty()).then(|| {
             let mut rows = div()
                 .flex()
                 .flex_col()
@@ -1885,13 +1925,19 @@ impl AppView {
                         .child(text(13., color).flex_1().min_w(px(0.)).child(doing)),
                 );
             }
-            section(
-                "Plugins",
-                rows.child(text(13., MUTED).child(
-                    "Plugins run as you, with your access. Their memory and CPU are read every 2 s while this window is open.",
-                )),
-            )
+            rows.child(text(13., MUTED).child(
+                "Plugins run as you, with your access. Their memory and CPU are read every 2 s while this window is open.",
+            ))
         });
+        let plugins = section(
+            "Plugins",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(18.))
+                .children(in_use)
+                .child(self.render_install(cx)),
+        );
 
         div()
             .flex_1()
@@ -1918,7 +1964,7 @@ impl AppView {
                             .child(t3_section)
                             .child(startup)
                             .child(stream_deck)
-                            .children(plugins)
+                            .child(plugins)
                             .child(self.render_actions(deck, cx)),
                     ),
             )
@@ -2171,7 +2217,10 @@ mod tests {
     use std::{
         cell::RefCell,
         fs,
-        sync::Mutex,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -2180,6 +2229,7 @@ mod tests {
     use tokio::sync::{mpsc, watch};
 
     use super::*;
+    use crate::plugin::install::tests::{Entry, archive, good, release_of};
 
     /// The deck the app starts in a test, which has no thread: what it was
     /// told, and its state sender, kept so the app keeps following it.
@@ -2258,11 +2308,25 @@ mod tests {
 
     /// BareDeck's window on GPUI's test platform, showing the deck at `path`
     /// once the `deck.toml` thread has read it, with a fake deck and login
-    /// item and the plugins folder beside `path`, then its Settings screen,
-    /// reached by clicking Settings.
+    /// item, the plugins folder beside `path` and GitHub releases from a
+    /// test (`open_with`), then its Settings screen, reached by clicking
+    /// Settings.
     fn open<'a>(
         cx: &'a mut TestAppContext,
         path: &Path,
+    ) -> (
+        Entity<AppView>,
+        &'a mut VisualTestContext,
+        Rc<RefCell<FakeDeck>>,
+    ) {
+        open_with(cx, path, Arc::new(Releases::new(Vec::new())))
+    }
+
+    /// `open`, with GitHub's releases from `releases`.
+    fn open_with<'a>(
+        cx: &'a mut TestAppContext,
+        path: &Path,
+        releases: Arc<Releases>,
     ) -> (
         Entity<AppView>,
         &'a mut VisualTestContext,
@@ -2301,6 +2365,7 @@ mod tests {
             // Beside the scratch deck, as the real one is beside the default
             // deck.toml.
             plugins: Ok(path.with_file_name("plugins")),
+            fetch: releases,
         };
         let deck_path = path.to_owned();
         let (app, cx) = cx.add_window_view(|_, cx| {
@@ -2667,5 +2732,411 @@ mod tests {
             fake.borrow_mut().plugins()["com.example.net"].get("console"),
             Some(&serde_json::json!("https://10.0.0.1"))
         );
+    }
+
+    /// GitHub as a test plays it: every repository's release holds one
+    /// plugin file, `archive`. Downloads wait while the test holds `held`.
+    struct Releases {
+        archive: Mutex<Vec<u8>>,
+        /// How many releases were asked for.
+        asked: AtomicUsize,
+        held: Mutex<()>,
+    }
+
+    impl Releases {
+        fn new(archive: Vec<u8>) -> Self {
+            Self {
+                archive: Mutex::new(archive),
+                asked: AtomicUsize::new(0),
+                held: Mutex::new(()),
+            }
+        }
+
+        fn hold(&self, archive: Vec<u8>) {
+            *self.archive.lock().expect("the archive") = archive;
+        }
+    }
+
+    impl plugin::install::Fetch for Releases {
+        fn release(
+            &self,
+            _: &plugin::install::Repository,
+            _: Option<&str>,
+        ) -> Result<plugin::install::Release> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            release_of(&["net.streamDeckPlugin"])
+        }
+
+        fn download(&self, _: &plugin::install::Asset) -> Result<Vec<u8>> {
+            drop(self.held.lock().expect("wait for the test"));
+            Ok(self.archive.lock().expect("the archive").clone())
+        }
+    }
+
+    /// Waits, in real time, until the install's thread has finished its
+    /// step and the window has its result.
+    fn step(app: &Entity<AppView>, cx: &mut VisualTestContext) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.read_with(cx, |app, _| {
+            matches!(app.install, install::Install::Working(_))
+        }) {
+            assert!(Instant::now() < deadline, "the install's step never ended");
+            thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+    }
+
+    /// What the plugins folder beside the deck at `path` holds.
+    fn plugins_folder(path: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(path.with_file_name("plugins")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| {
+                entry
+                    .expect("read the plugins folder")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// What the window shows of the release it looked up, and whether it
+    /// offers Update rather than Install; `None` when it shows none.
+    fn offered(
+        app: &Entity<AppView>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(Vec<(&'static str, String)>, plugin::install::Kind)> {
+        app.read_with(cx, |app, _| match &app.install {
+            install::Install::Confirm(offer) => Some((offer.facts(), offer.kind())),
+            _ => None,
+        })
+    }
+
+    /// Where the installed copy came from, when the release shown would
+    /// replace one from another source.
+    fn other_source(app: &Entity<AppView>, cx: &mut VisualTestContext) -> Option<String> {
+        app.read_with(cx, |app, _| match &app.install {
+            install::Install::Confirm(offer) => offer.other_source(),
+            _ => None,
+        })
+    }
+
+    /// What the install is doing, in words, and what it says.
+    fn doing(app: &Entity<AppView>, cx: &mut VisualTestContext) -> String {
+        app.read_with(cx, |app, _| match &app.install {
+            install::Install::Idle => "idle".to_owned(),
+            install::Install::Working(doing) => format!("working: {doing}"),
+            install::Install::Confirm(_) => "confirm".to_owned(),
+            install::Install::Failed(error) => format!("failed: {error}"),
+            install::Install::Done(said) => format!("done: {said}"),
+        })
+    }
+
+    /// The fact named `name` that the window shows.
+    fn fact(facts: &[(&str, String)], name: &str) -> Option<String> {
+        facts
+            .iter()
+            .find(|(fact, _)| *fact == name)
+            .map(|(_, value)| value.clone())
+    }
+
+    /// The window, attached so that it lists the installed plugins, on the
+    /// deck at `path`, with GitHub's releases holding `archive`.
+    fn open_to_install<'a>(
+        cx: &'a mut TestAppContext,
+        path: &Path,
+        archive: Vec<u8>,
+    ) -> (
+        Entity<AppView>,
+        &'a mut VisualTestContext,
+        Rc<RefCell<FakeDeck>>,
+        Arc<Releases>,
+    ) {
+        let releases = Arc::new(Releases::new(archive));
+        let (app, cx, fake) = open_with(cx, path, Arc::clone(&releases));
+        // Tall enough to show the whole Settings screen, which otherwise
+        // scrolls, with a release's confirmation in it.
+        cx.simulate_resize(gpui::size(px(1200.), px(2400.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        (app, cx, fake, releases)
+    }
+
+    /// Types `repository` into the install field and clicks Look up.
+    fn look_up(repository: &str, cx: &mut VisualTestContext) {
+        click("install field", cx);
+        cx.simulate_input(repository);
+        click("look up", cx);
+    }
+
+    #[gpui::test]
+    fn a_plugin_looked_up_in_the_window_is_installed_once_confirmed(cx: &mut TestAppContext) {
+        let path = scratch_deck("install", None);
+        let (app, cx, fake, _) = open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
+
+        look_up("github.com/example/net", cx);
+        step(&app, cx);
+        let (facts, kind) = offered(&app, cx).expect("the release is shown");
+        assert_eq!(kind, plugin::install::Kind::Install);
+        let shown = |name| fact(&facts, name);
+        assert_eq!(
+            shown("Repository").as_deref(),
+            Some("github.com/example/net")
+        );
+        assert_eq!(
+            shown("Release").as_deref(),
+            Some("v1.2.0 (net.streamDeckPlugin)")
+        );
+        assert_eq!(shown("Plugin").as_deref(), Some("Network"));
+        assert_eq!(shown("UUID").as_deref(), Some("com.example.net"));
+        assert_eq!(shown("Version").as_deref(), Some("1.2.0"));
+        assert_eq!(shown("Installed"), None);
+        let folder = path
+            .with_file_name("plugins")
+            .join("com.example.net.sdPlugin");
+        assert_eq!(
+            shown("Program"),
+            Some(folder.join("bin").join("net").display().to_string())
+        );
+        // Shown, not installed.
+        assert_eq!(plugins_folder(&path), Vec::<String>::new());
+        let used = fake.borrow_mut().origins().len();
+
+        click("install", cx);
+        step(&app, cx);
+        let done = doing(&app, cx);
+        assert!(
+            done.starts_with("done: Installed Network 1.2.0 in "),
+            "{done}"
+        );
+        assert_eq!(plugins_folder(&path), ["com.example.net.sdPlugin"]);
+        assert!(folder.join("baredeck-source.json").is_file());
+        // The window lists it, to update, and the deck looks its keys'
+        // plugins up again, without restarting BareDeck.
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.installed,
+            Some(Ok(installed)) if installed.iter().any(|plugin| plugin.uuid == "com.example.net" && plugin.source)
+        )));
+        assert!(cx.debug_bounds("update com.example.net").is_some());
+        assert!(fake.borrow_mut().origins().len() > used);
+    }
+
+    #[gpui::test]
+    fn cancel_and_a_refused_archive_write_nothing(cx: &mut TestAppContext) {
+        let path = scratch_deck("install-cancel", None);
+        let (app, cx, _, releases) =
+            open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
+
+        look_up("github.com/example/net", cx);
+        step(&app, cx);
+        assert_eq!(doing(&app, cx), "confirm");
+        click("cancel install", cx);
+        assert_eq!(doing(&app, cx), "idle");
+        assert_eq!(plugins_folder(&path), Vec::<String>::new());
+
+        // A file beside the plugin's folder: the command's own refusal, and
+        // nothing to confirm.
+        releases.hold(
+            archive(&[
+                ("com.example.net.sdPlugin/manifest.json", Entry::File(b"{}")),
+                ("evil", Entry::File(b"")),
+            ])
+            .expect("archive"),
+        );
+        click("look up", cx);
+        step(&app, cx);
+        assert_eq!(
+            doing(&app, cx),
+            "failed: The archive can't be installed: evil is outside the plugin's folder."
+        );
+        assert_eq!(plugins_folder(&path), Vec::<String>::new());
+    }
+
+    #[gpui::test]
+    fn a_lookup_under_way_is_not_started_again(cx: &mut TestAppContext) {
+        let path = scratch_deck("install-twice", None);
+        let (app, cx, _, releases) =
+            open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
+        let held = releases.held.lock().expect("hold the downloads");
+
+        look_up("github.com/example/net", cx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while releases.asked.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the release was not asked for");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Another repository, and Look up again, while the first downloads.
+        click("install field", cx);
+        cx.simulate_input("x");
+        click("look up", cx);
+        assert_eq!(
+            doing(&app, cx),
+            "working: Looking up github.com/example/net…"
+        );
+
+        drop(held);
+        step(&app, cx);
+        let (facts, _) = offered(&app, cx).expect("the first lookup's release is shown");
+        assert_eq!(
+            fact(&facts, "Repository").as_deref(),
+            Some("github.com/example/net")
+        );
+        assert_eq!(releases.asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn an_installed_plugin_is_offered_an_update_which_replaces_it(cx: &mut TestAppContext) {
+        let path = scratch_deck("install-update", None);
+        let (app, cx, fake, releases) =
+            open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
+        look_up("github.com/example/net", cx);
+        step(&app, cx);
+        click("install", cx);
+        step(&app, cx);
+        let done = doing(&app, cx);
+        assert!(done.starts_with("done: Installed"), "{done}");
+        releases.hold(good("1.3.0", &[]).expect("archive"));
+
+        // Looked up again, it is installed already: Update, not Install.
+        click("look up", cx);
+        step(&app, cx);
+        let (facts, kind) = offered(&app, cx).expect("the release is shown");
+        assert_eq!(kind, plugin::install::Kind::Update);
+        assert_eq!(fact(&facts, "Installed").as_deref(), Some("1.2.0"));
+        assert_eq!(
+            fact(&facts, "Installed from").as_deref(),
+            Some("github.com/example/net")
+        );
+        assert_eq!(other_source(&app, cx), None);
+        click("cancel install", cx);
+
+        // Update beside it: the latest release of where it came from.
+        click("update com.example.net", cx);
+        step(&app, cx);
+        let (facts, kind) = offered(&app, cx).expect("the update is shown");
+        assert_eq!(kind, plugin::install::Kind::Update);
+        assert_eq!(
+            (
+                fact(&facts, "Version").as_deref(),
+                fact(&facts, "Installed").as_deref()
+            ),
+            (Some("1.3.0"), Some("1.2.0"))
+        );
+        let folder = path
+            .with_file_name("plugins")
+            .join("com.example.net.sdPlugin");
+        assert!(
+            fs::read_to_string(folder.join("manifest.json"))
+                .expect("read the manifest")
+                .contains("\"1.2.0\"")
+        );
+        let used = fake.borrow_mut().origins().len();
+
+        click("install", cx);
+        step(&app, cx);
+        let done = doing(&app, cx);
+        assert!(
+            done.starts_with("done: Updated Network 1.3.0 in "),
+            "{done}"
+        );
+        assert!(
+            fs::read_to_string(folder.join("manifest.json"))
+                .expect("read the manifest")
+                .contains("\"1.3.0\"")
+        );
+        assert_eq!(plugins_folder(&path), ["com.example.net.sdPlugin"]);
+        // The deck looks its plugins up again, which has the host start the
+        // new version (`host::replaced`).
+        assert!(fake.borrow_mut().origins().len() > used);
+    }
+
+    #[gpui::test]
+    fn replacing_a_copy_from_elsewhere_is_warned_of_and_a_link_is_refused(cx: &mut TestAppContext) {
+        let path = scratch_deck("install-elsewhere", None);
+        let (app, cx, _, _) = open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
+        look_up("github.com/example/net", cx);
+        step(&app, cx);
+        click("install", cx);
+        step(&app, cx);
+        let folder = path
+            .with_file_name("plugins")
+            .join("com.example.net.sdPlugin");
+
+        // Another repository whose release holds the same plugin: it would
+        // get the plugin's keys, so the window says where the copy came from.
+        click("install field", cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("github.com/someone/fork");
+        click("look up", cx);
+        step(&app, cx);
+        assert_eq!(
+            other_source(&app, cx).as_deref(),
+            Some("github.com/example/net")
+        );
+        assert!(cx.debug_bounds("other source").is_some());
+
+        // A copy put there by hand, with no record of where it came from.
+        fs::remove_file(folder.join("baredeck-source.json")).expect("forget the source");
+        click("look up", cx);
+        step(&app, cx);
+        let (facts, _) = offered(&app, cx).expect("the release is shown");
+        assert_eq!(
+            fact(&facts, "Installed from").as_deref(),
+            Some("not from GitHub")
+        );
+        assert_eq!(
+            other_source(&app, cx).as_deref(),
+            Some("somewhere other than GitHub")
+        );
+        click("cancel install", cx);
+
+        // A link, such as to a build someone works on, is left alone.
+        #[cfg(unix)]
+        {
+            let build = path.with_file_name("build.sdPlugin");
+            fs::rename(&folder, &build).expect("move the plugin");
+            std::os::unix::fs::symlink(&build, &folder).expect("link the plugin");
+            click("look up", cx);
+            step(&app, cx);
+            assert_eq!(
+                doing(&app, cx),
+                format!(
+                    "failed: {} is a link, which BareDeck doesn't replace. To install this release, remove the link first.",
+                    folder.display()
+                )
+            );
+            assert!(
+                fs::symlink_metadata(&folder)
+                    .expect("the link")
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn closing_the_window_forgets_a_release_waiting_to_be_confirmed(cx: &mut TestAppContext) {
+        let path = scratch_deck("install-close", None);
+        let (app, cx, _, releases) =
+            open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
+        look_up("github.com/example/net", cx);
+        step(&app, cx);
+        assert_eq!(doing(&app, cx), "confirm");
+        app.update(cx, |app, cx| app.detach(cx));
+        assert_eq!(doing(&app, cx), "idle");
+
+        // A lookup that ends once the window has closed keeps nothing.
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        let held = releases.held.lock().expect("hold the downloads");
+        click("look up", cx);
+        app.update(cx, |app, cx| app.detach(cx));
+        drop(held);
+        step(&app, cx);
+        assert_eq!(doing(&app, cx), "idle");
+        assert_eq!(plugins_folder(&path), Vec::<String>::new());
     }
 }

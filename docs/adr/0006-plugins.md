@@ -110,10 +110,11 @@ There were four ways to add integrations without growing the core:
      config while it has plugin keys: at start, when deck.toml is read
      changed or becomes writable or read-only, on each window edit, Save or
      Reload, and each time the window's plugin list is shown afresh: when
-     Plugin is picked for a key, when a plugin key is selected, and when the
-     window opens on one. One copied in by hand appears, in the list and on
-     its keys, after the next of these or a restart. Installing (decision 9)
-     will also start a lookup.
+     Plugin is picked for a key, when a plugin key is selected, when the
+     Settings screen opens, and when the window opens on one of these. One
+     copied in by hand appears, in the list and on its keys, after the next
+     of these or a restart. Installing or updating in the window
+     (decision 9) also starts a lookup, whether the window is open or not.
    - Amended: a program path that leaves the plugin folder (`..` or an
      absolute path) is refused, as is a missing program. Both show as CAN'T
      RUN, with the reason logged.
@@ -378,6 +379,42 @@ There were four ways to add integrations without growing the core:
      keeps the default mode, and the program is always made 0755. TLS is
      ureq's `rustls` feature: rustls and ring, already in the tree through
      GPUI, with Mozilla's roots compiled in.
+   - Amended again: the window installs too, from the Settings screen's
+     Plugins section. It takes `github.com/<owner>/<repo>[@<tag>]`, and each
+     installed plugin with a `baredeck-source.json` has Update. Every step,
+     check and message is the command's own (`plugin::install`: `parse` or
+     `recorded`, `look_up`, `Offer::write`): the window shows the same facts
+     and trust statement, with Install or Update and Cancel, and shows a
+     failure, such as GitHub's rate limit or a refused archive, as the
+     command words it, in the section. The lookup and the install each run
+     on a thread of their own that the user's click starts and that ends
+     with the step, not on the window's thread, GPUI's background executor
+     or the deck's loop; while one runs, the section says so and neither
+     Look up nor Update can start another. Nothing is polled or downloaded
+     until the user asks, and no request carries more than BareDeck's name
+     and version. Looking up a plugin that is installed already offers Update
+     instead, which puts the release looked up in place of the installed
+     folder. Here the window differs from the command, whose `install`
+     refuses an installed plugin and whose `update` only takes the recorded
+     repository: the window can replace a copy from another source, such as
+     a bundled one with a fork's release, so its confirmation names the
+     source the installed copy came from (`Offer::other_source`) and warns,
+     when that isn't the repository looked up, that the release gets the
+     plugin's settings and keys. A folder that is a link is refused, by the
+     command too, as the bundled plugins leave one alone. Afterwards the
+     window reads its plugin lists again and the deck looks its keys'
+     plugins up again, so a new plugin works on its keys at once. The host
+     restarts a plugin that a lookup finds replaced: another version,
+     another program, or the program's file written since the host read
+     it. It stops the old copy and starts the new one at once, with no
+     pause, so a window update never leaves the deck running a program
+     whose files are gone. This also applies to an update from
+     the command line, from the running app's next lookup; the command
+     still says to reopen BareDeck, as it can't tell the app to look. On
+     Windows a running program and its working folder can't be moved, so
+     the window can't update a plugin a key is using, and says, as the
+     command does, to quit BareDeck first. Stopping the plugin before the
+     write would lift this; it waits until a Windows user needs it.
 
 10. **Plugins are trusted programs.** They run as the user, with the user's
     access, as they do under OpenDeck and Elgato's app. The window says so
@@ -467,11 +504,11 @@ There were four ways to add integrations without growing the core:
   plugins the deck uses, with each running plugin's cost (decision 11),
   making plugin keys in the window, from a list of every installed plugin's
   actions, with a key's settings shown read-only (decisions 1 and 6),
-  `baredeck.json` fields, without the `secret` type (decisions 4 and 6), and
-  installing and updating from GitHub on the command line (decision 9), and
+  `baredeck.json` fields, without the `secret` type (decisions 4 and 6),
+  installing and updating from GitHub on the command line and in the
+  window, which starts an updated plugin's new version (decision 9), and
   shipping the first-party plugins in the release archives and
   `BareDeck.app`, which the app installs when they are newer (decision 7).
-  Still to come within it:
-  - the window's install button (decision 9);
+  Nothing listed for it is still to come.
 
   Step 3, UniFi, is built (#47).

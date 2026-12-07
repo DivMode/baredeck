@@ -25,6 +25,7 @@ use std::{
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::Arc,
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result};
@@ -58,6 +59,10 @@ pub struct Plugin {
     /// The program BareDeck runs, inside `folder`, or why it can't run this
     /// plugin on this system.
     pub program: Result<PathBuf, String>,
+    /// When the program's file was last written, when the system says. An
+    /// update writes a new one, so the host tells the plugin it runs from
+    /// one put in its place (`host::replaced`).
+    pub written: Option<SystemTime>,
     actions: BTreeMap<String, ManifestAction>,
 }
 
@@ -310,6 +315,9 @@ pub struct Installed {
     /// Its settings as `baredeck.json` describes them, or why that file
     /// can't be used; `None` when it has none (ADR 0006 decision 6).
     pub fields: Option<Result<fields::Fields, String>>,
+    /// Whether its folder records the GitHub release it came from
+    /// (`baredeck-source.json`), so the window offers to update it.
+    pub source: bool,
 }
 
 /// One of an installed plugin's actions, as its manifest describes it.
@@ -332,39 +340,44 @@ pub struct Offered {
 pub fn installed(directory: &Path) -> Result<Vec<Installed>> {
     let mut installed: Vec<Installed> = folders(directory)?
         .into_iter()
-        .map(|(uuid, folder)| match read_plugin(&uuid, &folder) {
-            Ok(plugin) => {
-                let mut actions: Vec<Offered> = plugin
-                    .actions
-                    .values()
-                    .map(|action| Offered {
-                        uuid: action.uuid.clone(),
-                        name: action.name.clone(),
-                        tooltip: action.tooltip.clone().filter(|tooltip| !tooltip.is_empty()),
-                        // Not an action the plugin hides, nor one only for a
-                        // dial.
-                        for_keys: action.visible_in_actions_list
-                            && action.controllers.as_ref().is_none_or(|controllers| {
-                                controllers.iter().any(|controller| controller == "Keypad")
-                            }),
-                    })
-                    .collect();
-                actions.sort_by(|a, b| a.name.cmp(&b.name));
-                Installed {
-                    cannot_run: plugin.program.err(),
-                    name: plugin.name,
-                    actions,
-                    fields: fields::read(&folder),
-                    uuid,
+        .map(|(uuid, folder)| {
+            let source = folder.join(install::SOURCE).is_file();
+            match read_plugin(&uuid, &folder) {
+                Ok(plugin) => {
+                    let mut actions: Vec<Offered> = plugin
+                        .actions
+                        .values()
+                        .map(|action| Offered {
+                            uuid: action.uuid.clone(),
+                            name: action.name.clone(),
+                            tooltip: action.tooltip.clone().filter(|tooltip| !tooltip.is_empty()),
+                            // Not an action the plugin hides, nor one only for a
+                            // dial.
+                            for_keys: action.visible_in_actions_list
+                                && action.controllers.as_ref().is_none_or(|controllers| {
+                                    controllers.iter().any(|controller| controller == "Keypad")
+                                }),
+                        })
+                        .collect();
+                    actions.sort_by(|a, b| a.name.cmp(&b.name));
+                    Installed {
+                        cannot_run: plugin.program.err(),
+                        name: plugin.name,
+                        actions,
+                        fields: fields::read(&folder),
+                        source,
+                        uuid,
+                    }
                 }
+                Err(error) => Installed {
+                    name: format!("{uuid}.sdPlugin"),
+                    actions: Vec::new(),
+                    cannot_run: Some(format!("{error:#}")),
+                    fields: None,
+                    source,
+                    uuid,
+                },
             }
-            Err(error) => Installed {
-                name: format!("{uuid}.sdPlugin"),
-                actions: Vec::new(),
-                cannot_run: Some(format!("{error:#}")),
-                fields: None,
-                uuid,
-            },
         })
         .collect();
     installed.sort_by(|a, b| a.name.cmp(&b.name));
@@ -583,10 +596,16 @@ fn read_plugin(uuid: &str, folder: &Path) -> Result<Plugin> {
     };
     let manifest: Manifest = serde_json::from_value(merged_manifest(&text, overlay.as_deref())?)
         .context("parse manifest.json")?;
+    let program = program(&manifest, folder);
+    let written = program
+        .as_ref()
+        .ok()
+        .and_then(|path| fs::metadata(path).ok()?.modified().ok());
     Ok(Plugin {
         uuid: uuid.to_owned(),
         folder: folder.to_owned(),
-        program: program(&manifest, folder),
+        program,
+        written,
         name: manifest.name,
         version: manifest.version,
         actions: manifest

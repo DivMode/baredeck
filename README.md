@@ -434,7 +434,10 @@ under the UUID it was started with. A plugin that exits is started again after
 `plugin-state/<uuid>.log` beside the plugins folder. The Settings screen's
 Plugins section lists the plugins the deck uses, whether each is running, and
 each running one's memory and CPU, read every 2 seconds only while the window
-is open.
+is open. It also installs and updates plugins from GitHub (see
+[Installing and updating plugins](#installing-and-updating-plugins)). A
+plugin whose program is replaced on disk, as an update replaces it, is
+stopped and its new program started the next time BareDeck looks plugins up.
 
 The key shows the action's manifest image and title until the plugin sets its
 own with `setTitle`, `setImage` or `setState`; `showOk` and `showAlert` flash
@@ -521,11 +524,34 @@ its folder recording the repository, tag and file it came from, which
 whole folder, keeping nothing of the old one. A running BareDeck uses a
 newly installed plugin for keys that name its actions the next time it looks
 plugins up: when `deck.toml` changes, when you edit the deck in the window,
-or when the window shows its list of plugins. After an update, quit BareDeck
-and open it again, so the new version runs; on Windows, quit it before
-updating. Releases marked as pre-releases install only when named with
-`@<tag>`. BareDeck never checks for updates by
+or when the window shows its list of plugins. After an update from the
+command line, quit BareDeck and open it again, so the new version runs at
+once; on Windows, quit it before updating. Releases marked as pre-releases
+install only when named with `@<tag>`. BareDeck never checks for updates by
 itself.
+
+The window does the same from the Settings screen's Plugins section: type
+`github.com/<owner>/<repo>`, with `@<tag>` for one release, and click Look
+up. It checks the release exactly as the command does, then shows the same
+facts and the same warning, with Install and Cancel; nothing is written
+until you click Install. A failure, such as GitHub's limit on requests or an
+archive BareDeck refuses, shows there in the command's words. A plugin that
+is installed already is offered Update instead, which replaces it with the
+release you looked up. The confirmation then says where the installed copy
+came from, and warns in red when that isn't the repository you looked up,
+since the release would get the plugin's settings and any key in them. A
+plugin folder that is a link, such as to a build of your own, is never
+replaced. Each plugin with a `baredeck-source.json` has Update
+beside it, which looks up the latest release of the repository it came from,
+as `baredeck plugin update` does. The download and the install run on a
+thread of their own only while you wait for them; while one runs, the
+section says so and another can't start. Afterwards the deck uses the
+plugin at once, without restarting BareDeck. After an update, the deck
+stops the copy of the plugin it was running and starts the new version; it
+does the same, the next time it looks plugins up, for a plugin updated from
+the command line. On Windows a running plugin's folder can't be moved, so
+the window can't update a plugin that a key is using: quit BareDeck and run
+`baredeck plugin update`.
 
 #### UniFi plugin
 
