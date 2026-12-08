@@ -1270,6 +1270,11 @@ pub fn plugin_faces(count: usize) -> Result<Vec<Vec<u8>>> {
     let mut paths = fs::read_dir(&folder)
         .with_context(|| format!("read {}", folder.display()))?
         .map(|entry| Ok(entry?.path()))
+        .filter(|path| {
+            path.as_ref().map_or(true, |path: &std::path::PathBuf| {
+                path.extension().is_some_and(|ext| ext == "png")
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     paths.sort();
     let goldens = paths
@@ -1285,6 +1290,15 @@ pub fn plugin_faces(count: usize) -> Result<Vec<Vec<u8>>> {
         let decoded = image::load_from_memory_with_format(golden, image::ImageFormat::Png)?;
         anyhow::ensure!(decoded.dimensions() == (216, 216), "a golden isn't 216x216");
     }
+    // A face the same as the one before would change nothing, and its sample
+    // would time nothing.
+    anyhow::ensure!(
+        goldens
+            .iter()
+            .zip(goldens.iter().cycle().skip(1))
+            .all(|(face, next)| face != next),
+        "two goldens in a row are the same"
+    );
     Ok(goldens.iter().cycle().take(count).cloned().collect())
 }
 
@@ -1304,8 +1318,8 @@ pub fn report_latency(label: &str, samples: &mut [Duration]) {
 }
 
 /// Measures the time from `Controller::set_plugins` plus `update` until a
-/// changed 216x216 plugin PNG is downscaled, JPEG-encoded and written to the
-/// deck (ADR 0006 decision 11).
+/// changed 216x216 plugin PNG is downscaled, JPEG-encoded and handed to the
+/// deck (ADR 0006 decision 11). The USB transfer to a real deck isn't in it.
 ///
 /// Run with:
 /// `cargo test --release --locked -- --ignored --nocapture plugin_face_write_latency`
