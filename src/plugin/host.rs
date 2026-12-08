@@ -753,6 +753,12 @@ impl State {
         self.plugins.retain(|uuid, running| {
             let keep = wanted.contains_key(uuid);
             if !keep && let Some(stop) = running.stop.take() {
+                // A copy started and not yet registered: a new one starts
+                // once it has gone.
+                if matches!(running.phase, Phase::Starting { .. }) {
+                    self.retiring.insert(uuid.clone(), running.run);
+                    self.starting.insert(uuid.clone());
+                }
                 #[expect(
                     clippy::let_underscore_must_use,
                     reason = "the send fails only when the program has already exited"
@@ -1376,6 +1382,15 @@ impl State {
             if paused {
                 self.launch(&uuid, now);
             } else {
+                // A copy started and not yet registered: the next one starts
+                // once it has gone.
+                if let Some(running) = self.plugins.get(&uuid)
+                    && matches!(running.phase, Phase::Starting { .. })
+                    && running.stop.is_some()
+                {
+                    self.retiring.insert(uuid.clone(), running.run);
+                    self.starting.insert(uuid.clone());
+                }
                 self.down(&uuid, "it did not connect within 30 s", now);
             }
         }
@@ -2403,6 +2418,15 @@ mod tests {
         Ok(())
     }
 
+    async fn started(
+        held: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    ) -> Result<oneshot::Sender<()>> {
+        time::timeout(WAIT, held.recv())
+            .await
+            .context("the plugin was not started")?
+            .context("the launcher went away")
+    }
+
     /// Restart, pressed while a plugin is starting and has not registered,
     /// as a second press of Restart is: the old copy, told to stop, may
     /// still register before it goes. It is refused; the new copy starts
@@ -2418,14 +2442,6 @@ mod tests {
             BTreeMap::new(),
             Path::new(DECK),
         );
-        async fn started(
-            held: &mut mpsc::UnboundedReceiver<oneshot::Sender<()>>,
-        ) -> Result<oneshot::Sender<()>> {
-            time::timeout(WAIT, held.recv())
-                .await
-                .context("the plugin was not started")?
-                .context("the launcher went away")
-        }
         let old = started(&mut held).await?;
         // Its start has returned: BareDeck has its process.
         let starting = example(Condition::Starting {
@@ -2486,6 +2502,168 @@ mod tests {
             pause >= Duration::from_millis(900) && pause < Duration::from_millis(1900),
             "{pause:?}"
         );
+        Ok(())
+    }
+
+    /// A plugin whose keys go and return while it is starting and has not
+    /// registered: the old copy, told to stop, may still register before it
+    /// goes. It is refused; the new copy starts once it has gone, and is the
+    /// one that drives the keys, with no stop counted.
+    #[tokio::test]
+    async fn a_plugin_whose_keys_go_and_return_while_starting_refuses_the_old_copy() -> Result<()> {
+        let (hold, mut held) = mpsc::unbounded_channel();
+        let (launcher, mut fakes) = held_fakes(Some(hold));
+        let mut host = Host::with_launcher(launcher, store()?);
+        let deck = || keys(&[(3, slot("com.example.net.clients", json!({})))]);
+        host.show(deck(), BTreeMap::new(), Path::new(DECK));
+        let old = started(&mut held).await?;
+        // Its start has returned: BareDeck has its process.
+        let starting = example(Condition::Starting {
+            pid: Some(FAKE_PID),
+        });
+        listed(&mut host, |list| list == [starting.clone()]).await?;
+
+        host.show(Default::default(), BTreeMap::new(), Path::new(DECK));
+        listed(&mut host, <[InUse]>::is_empty).await?;
+        host.show(deck(), BTreeMap::new(), Path::new(DECK));
+        listed(&mut host, |list| !list.is_empty()).await?;
+        // The old copy registers before it goes.
+        old.send(()).map_err(|()| anyhow!("the old copy went"))?;
+        let Fake {
+            socket: mut old,
+            stopped,
+            exit,
+            ..
+        } = launched(&mut fakes).await?;
+        let answer = time::timeout(WAIT, old.next()).await?;
+        assert!(
+            matches!(answer, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "the old copy was accepted: {answer:?}"
+        );
+        time::timeout(WAIT, stopped)
+            .await
+            .context("the old copy was not stopped")?
+            .ok();
+        drop(exit);
+
+        // The new copy, started once the old one has gone, drives the keys.
+        started(&mut held)
+            .await?
+            .send(())
+            .map_err(|()| anyhow!("the new copy went"))?;
+        let Fake {
+            socket: mut new,
+            exit: new_exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut new).await?["event"], "deviceDidConnect");
+        let context = next(&mut new).await?["context"]
+            .as_str()
+            .context("a context")?
+            .to_owned();
+        send(
+            &mut new,
+            json!({ "event": "setTitle", "context": context, "payload": { "title": "new" } }),
+        )
+        .await?;
+        face(&mut host, 3, |face| title(face) == Some("new")).await?;
+
+        // No stop was counted: a stop now pauses 1 s, as a first does, not
+        // the 2 s of a second.
+        let exited = Instant::now();
+        drop(new_exit);
+        let _again = started(&mut held).await?;
+        let pause = exited.elapsed();
+        assert!(
+            pause >= Duration::from_millis(900) && pause < Duration::from_millis(1900),
+            "{pause:?}"
+        );
+        Ok(())
+    }
+
+    /// A copy that did not register within 30 s is told to stop, and may
+    /// still register during its stop grace, after the 1 s pause would
+    /// otherwise have started the next copy. It is refused; the new copy
+    /// starts once it has gone and drives the keys.
+    #[tokio::test]
+    async fn a_plugin_that_times_out_starting_is_refused_if_it_then_registers() -> Result<()> {
+        let (hold, mut held) = mpsc::unbounded_channel();
+        let (launcher, mut fakes) = held_fakes(Some(hold));
+        let mut host = Host::with_launcher(launcher, store()?);
+        host.show(
+            keys(&[(3, slot("com.example.net.clients", json!({})))]),
+            BTreeMap::new(),
+            Path::new(DECK),
+        );
+        let old = started(&mut held).await?;
+        // Its start has returned: BareDeck has its process.
+        let starting = example(Condition::Starting {
+            pid: Some(FAKE_PID),
+        });
+        listed(&mut host, |list| list == [starting.clone()]).await?;
+
+        // Past the 30 s registration timeout, then past the 1 s pause before
+        // the next start would otherwise run.
+        time::pause();
+        time::advance(REGISTER_WITHIN + Duration::from_secs(1)).await;
+        settle().await;
+        assert_eq!(*host.in_use.borrow(), [example(Condition::NotRunning)]);
+        time::advance(FIRST_PAUSE + Duration::from_secs(1)).await;
+        settle().await;
+        time::resume();
+
+        // The old copy registers before it goes.
+        old.send(()).map_err(|()| anyhow!("the old copy went"))?;
+        let Fake {
+            socket: mut old,
+            stopped,
+            exit,
+            ..
+        } = launched(&mut fakes).await?;
+        let answer = time::timeout(WAIT, old.next()).await?;
+        assert!(
+            matches!(answer, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "the old copy was accepted: {answer:?}"
+        );
+        time::timeout(WAIT, stopped)
+            .await
+            .context("the old copy was not stopped")?
+            .ok();
+        drop(exit);
+
+        // The new copy, started once the old one has gone, drives the keys.
+        started(&mut held)
+            .await?
+            .send(())
+            .map_err(|()| anyhow!("the new copy went"))?;
+        let Fake {
+            socket: mut new,
+            exit: new_exit,
+            ..
+        } = launched(&mut fakes).await?;
+        assert_eq!(next(&mut new).await?["event"], "deviceDidConnect");
+        let context = next(&mut new).await?["context"]
+            .as_str()
+            .context("a context")?
+            .to_owned();
+        send(
+            &mut new,
+            json!({ "event": "setTitle", "context": context, "payload": { "title": "new" } }),
+        )
+        .await?;
+        face(&mut host, 3, |face| title(face) == Some("new")).await?;
+
+        // Only the timeout counted as a stop, not the retiring copy's exit:
+        // a stop now is the second (2 s), not a third (4 s).
+        drop(new_exit);
+        listed(&mut host, |list| list == [example(Condition::NotRunning)]).await?;
+        time::pause();
+        time::advance(Duration::from_secs(3)).await;
+        settle().await;
+        let restarted = *host.in_use.borrow() != [example(Condition::NotRunning)];
+        time::resume();
+        assert!(restarted, "the retiring copy's exit counted as a stop");
+        let _again = started(&mut held).await?;
         Ok(())
     }
 
