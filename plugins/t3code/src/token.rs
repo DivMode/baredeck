@@ -318,3 +318,88 @@ fn write_token(t3: &Path, partial: &Path) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> Result<PathBuf> {
+        let directory = std::env::temp_dir().join(format!(
+            "baredeck-t3code-token-{name}-{}",
+            std::process::id()
+        ));
+        if directory.exists() {
+            fs::remove_dir_all(&directory)?;
+        }
+        fs::create_dir_all(&directory)?;
+        Ok(directory)
+    }
+
+    /// A stand-in for T3 Code's `t3` that prints a fake token.
+    #[cfg(unix)]
+    fn fake_t3(directory: &Path) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let t3 = directory.join("t3");
+        fs::write(&t3, "#!/bin/sh\nprintf 'fake-token-for-tests\\n'\n")?;
+        fs::set_permissions(&t3, fs::Permissions::from_mode(0o755))?;
+        Ok(t3)
+    }
+
+    /// A stand-in for T3 Code's `t3.cmd` that prints a fake token.
+    #[cfg(windows)]
+    fn fake_t3(directory: &Path) -> Result<PathBuf> {
+        let t3 = directory.join("t3.cmd");
+        fs::write(&t3, "@echo fake-token-for-tests\r\n")?;
+        Ok(t3)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_reader_rejects_a_publicly_readable_file() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = scratch("bearer")?;
+        let path = directory.join("token");
+        fs::write(&path, "synthetic-token\n")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        let public = read_token_file(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let private = read_token_file(&path);
+        fs::remove_file(&path)?;
+        let error = public.expect_err("publicly readable token file was accepted");
+        assert!(error.to_string().contains("0600"));
+        assert_eq!(private?, "synthetic-token");
+        Ok(())
+    }
+
+    #[test]
+    fn issued_token_is_private_to_its_owner() -> Result<()> {
+        let directory = scratch("token")?;
+        let t3 = fake_t3(&directory)?;
+        let token = directory.join("deck/token");
+        issue_token(&t3, &token)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&token)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(directory.join("deck"))?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert!(!directory.join("deck/token.new").exists());
+        // The plugin's own reader accepts it.
+        assert_eq!(read_token_file(&token)?, "fake-token-for-tests");
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_t3_asks_to_open_t3_code_and_writes_nothing() -> Result<()> {
+        let directory = scratch("no-t3")?;
+        let token = directory.join("token");
+        let error = issue_token(&directory.join("t3"), &token).unwrap_err();
+        assert_eq!(error.to_string(), NO_T3);
+        assert!(!token.exists());
+        Ok(())
+    }
+}

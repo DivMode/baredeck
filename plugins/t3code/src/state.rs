@@ -1027,3 +1027,491 @@ impl Face {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        protocol::{ConfigItem, Shell, ShellItem},
+        testing::read_recording,
+    };
+
+    const SNAPSHOT: &[u8] = include_bytes!("../tests/fixtures/snapshot.json");
+
+    #[test]
+    fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()> {
+        let (mut shell, mut server) = read_recording(SNAPSHOT)?;
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+        let (view, wake) = View::derive(&shell.threads, server.as_ref(), now);
+        assert!(wake == Stamp::from_iso("2026-12-03T13:15:00.000Z"));
+        assert_eq!(
+            (
+                view.working,
+                view.needs,
+                view.plan,
+                view.failed,
+                view.done_unseen
+            ),
+            (1, 3, 1, 1, 2)
+        );
+        assert_eq!(view.unread, 2);
+        assert_eq!(view.newest_unread.unwrap().id, "unseen");
+        assert_eq!(view.most_urgent.unwrap().id, "parent");
+        for (reading, expected) in [(view.codex_weekly, 63), (view.claude_weekly, 22)] {
+            let reading = reading.unwrap();
+            assert_eq!(reading.left, expected);
+            assert!(reading.reset_date.is_some());
+            assert!(!reading.stale);
+        }
+
+        let apply =
+            |shell: &mut Shell, item: &str| shell.apply(serde_json::from_str::<ShellItem>(item)?);
+        assert!(apply(
+            &mut shell,
+            r#"{"kind":"thread.removed","location":"active","sequence":83,"threadId":"child"}"#
+        )?);
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        let urgent = view.most_urgent.unwrap();
+        assert_eq!(urgent.id, "approval");
+        assert_eq!(urgent.state, Attention::Approval);
+        assert_eq!(view.needs, 2);
+        assert!(!apply(
+            &mut shell,
+            r#"{"kind":"thread.removed","location":"active","sequence":82,"threadId":"approval"}"#
+        )?);
+        assert!(!apply(
+            &mut shell,
+            r#"{"kind":"snapshot","snapshot":{"snapshotSequence":90,"threads":[]},"resolvedRepositoryIdentityRoots":[]}"#
+        )?);
+        assert!(shell.threads.contains_key("approval"));
+
+        let raw: Value = serde_json::from_slice(SNAPSHOT)?;
+        let mut late = raw["serverConfig"].clone();
+        late.as_object_mut().unwrap().remove("usageLimitSources");
+        let update = json!({"type":"snapshot","config":late});
+        assert!(serde_json::from_value::<ConfigItem>(update)?.apply(&mut server)?);
+        let expiry = Stamp::from_iso("2026-12-03T13:15:00.000Z").unwrap();
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), expiry);
+        let weekly = view.codex_weekly.unwrap();
+        assert_eq!(weekly.left, 63);
+        assert!(weekly.stale);
+        assert!(!view.claude_weekly.unwrap().stale);
+
+        let mut updated = raw["snapshot"]["threads"][6].clone();
+        updated["lastVisitedAt"] = Value::Null;
+        let changed =
+            json!({"kind":"thread.updated","location":"active","sequence":84,"thread":updated});
+        assert!(apply(&mut shell, &changed.to_string())?);
+        assert!(apply(
+            &mut shell,
+            r#"{"kind":"thread.removed","location":"active","sequence":85,"threadId":"approval"}"#
+        )?);
+        assert!(apply(
+            &mut shell,
+            r#"{"kind":"thread.removed","location":"active","sequence":86,"threadId":"answer"}"#
+        )?);
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        assert_eq!(view.most_urgent.unwrap().id, "failed");
+        assert_eq!(view.newest_unread.unwrap().id, "failed");
+        assert_eq!(view.done_unseen, 2);
+
+        let mut child = raw["snapshot"]["threads"][9].clone();
+        child["pendingRuntimeRequest"]["kind"] = "user_input".into();
+        let changed =
+            json!({"kind":"thread.updated","location":"active","sequence":87,"thread":child});
+        assert!(apply(&mut shell, &changed.to_string())?);
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        let urgent = view.most_urgent.as_ref().unwrap();
+        assert_eq!(urgent.id, "failed");
+        assert_eq!(urgent.state, Attention::Failed);
+        assert!(!Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert_eq!(view.needs, 0);
+
+        let mut card = raw["snapshot"]["threads"][9].clone();
+        card["pendingRuntimeRequest"]["kind"] = "user_input".into();
+        card["pendingRuntimeRequest"]["userOnly"] = true.into();
+        let changed =
+            json!({"kind":"thread.updated","location":"active","sequence":88,"thread":card});
+        assert!(apply(&mut shell, &changed.to_string())?);
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        assert_eq!(view.needs, 1);
+        assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
+        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+
+        // A fork owns its delegated question. Give its source a newer update
+        // so the source would win if both inherited the same urgency.
+        let mut source = raw["snapshot"]["threads"][5].clone();
+        source["updatedAt"] = "2026-11-23T19:00:00.000Z".into();
+        let mut fork = raw["snapshot"]["threads"][10].clone();
+        fork["lineage"]["parentThreadId"] = source["id"].clone();
+        fork["lineage"]["relationshipToParent"] = "fork".into();
+        for (sequence, thread) in [(89, source), (90, fork.clone())] {
+            let changed = json!({
+                "kind": "thread.updated", "location": "active", "sequence": sequence, "thread": thread
+            });
+            assert!(apply(&mut shell, &changed.to_string())?);
+        }
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        assert_eq!(view.needs, 1);
+        assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
+        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+
+        fork["settledOverride"] = "settled".into();
+        let changed = json!({
+            "kind": "thread.updated", "location": "active", "sequence": 91, "thread": fork
+        });
+        assert!(apply(&mut shell, &changed.to_string())?);
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        assert_eq!(view.needs, 1);
+        assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
+        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_running_thread_counts_as_working_not_one_t3_code_shows_waiting() -> Result<()> {
+        // As T3 Code showed them on 2026-12-06: one thread "Working", two
+        // "Waiting". One waits on its subagents; the other's run finished and it
+        // waits on an awaited background command, while `limitRecovery` still
+        // names a run a usage limit stopped hours earlier.
+        let recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let threads = &recorded["snapshot"]["threads"];
+        let running = threads[2].clone();
+        let mut subagents = threads[4].clone();
+        subagents["id"] = "subagents".into();
+        subagents["status"] = "waiting".into();
+        subagents["pendingBackgroundTasks"] = json!([
+            {"taskId": "audit", "kind": "subagent", "description": "Audit", "childThreadId": "audit"}
+        ]);
+        let mut command = threads[4].clone();
+        command["id"] = "command".into();
+        command["latestRunId"] = "run:65".into();
+        command["pendingBackgroundTasks"] = json!([
+            {"taskId": "release", "kind": "command", "description": "Run production release", "awaited": true}
+        ]);
+        command["limitRecovery"] = json!({
+            "runId": "run:56", "resetAt": "2026-12-03T06:00:00.000Z", "autoResume": true
+        });
+        // T3 Code's sidebar also shows "Waiting" for a run blocked on another thread.
+        let mut blocked = threads[2].clone();
+        blocked["id"] = "blocked".into();
+        blocked["blockedOnThreadWait"] = true.into();
+        let recording = json!({
+            "snapshotSequence": 82, "threads": [running, subagents, command, blocked]
+        });
+        let (shell, _) = read_recording(recording.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-12-03T13:00:00.000Z").unwrap();
+        let (view, _) = View::derive(&shell.threads, None, now);
+        assert_eq!(
+            (
+                view.working,
+                view.waiting,
+                view.needs,
+                view.plan,
+                view.failed,
+                view.done_unseen
+            ),
+            (1, 3, 0, 0, 0, 0)
+        );
+        let key = Key::Count(Count::Working);
+        assert_eq!(
+            Face::for_key("working", key, Ok(&view)),
+            Face::Working {
+                working: 1,
+                waiting: 3
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_new_question_wakes_a_snoozed_thread_early() -> Result<()> {
+        let recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let mut thread = recorded["snapshot"]["threads"][1].clone();
+        thread["snoozedAt"] = "2026-11-23T08:45:00.000Z".into();
+        thread["snoozedUntil"] = "2026-11-23T12:00:00.000Z".into();
+        let recording = json!({"snapshotSequence": 82, "threads": [thread]});
+        let (mut shell, _) = read_recording(recording.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-11-23T10:00:00.000Z").unwrap();
+        let deadline = Stamp::from_iso("2026-11-23T12:00:00.000Z").unwrap();
+
+        let (view, wake) = View::derive(&shell.threads, None, now);
+        assert_eq!(view.needs, 0);
+        assert!(view.most_urgent.is_none());
+        assert!(!Face::for_key("overview", Key::Overview, Ok(&view)).blinks());
+        assert!(wake == Some(deadline));
+        assert_eq!(View::derive(&shell.threads, None, deadline).0.needs, 1);
+
+        thread["pendingRuntimeRequest"]["createdAt"] = "2026-11-23T09:00:00.000Z".into();
+        let update = json!({
+            "kind": "thread.updated", "sequence": 83, "location": "active", "thread": thread
+        });
+        assert!(shell.apply(serde_json::from_value::<ShellItem>(update)?)?);
+        let (view, wake) = View::derive(&shell.threads, None, now);
+        assert_eq!(view.needs, 1);
+        assert_eq!(view.most_urgent.as_ref().unwrap().id, "answer");
+        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(wake.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_subagent_approval_stays_on_its_owner_even_when_settled() -> Result<()> {
+        let recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let threads = &recorded["snapshot"]["threads"];
+        // `parent` owns a subagent asking for approval, and is itself a fork of a
+        // newer thread. The fork's source cannot answer the approval.
+        let mut source = threads[5].clone();
+        source["updatedAt"] = "2026-12-03T13:00:00.000Z".into();
+        let mut owner = threads[10].clone();
+        owner["lineage"]["parentThreadId"] = source["id"].clone();
+        owner["lineage"]["relationshipToParent"] = "fork".into();
+        let child = threads[9].clone();
+        let recording = json!({
+            "snapshotSequence": 82, "threads": [source, owner.clone(), child]
+        });
+        let (mut shell, _) = read_recording(recording.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+
+        let (view, _) = View::derive(&shell.threads, None, now);
+        assert_eq!(view.needs, 1);
+        let urgent = view.most_urgent.as_ref().unwrap();
+        assert_eq!(
+            (urgent.id.as_str(), urgent.state),
+            ("parent", Attention::Approval)
+        );
+        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+
+        // Settling the owner does not stop its subagent, so the approval stays
+        // actionable there.
+        owner["settledOverride"] = "settled".into();
+        let update = json!({
+            "kind": "thread.updated", "sequence": 83, "location": "active", "thread": owner
+        });
+        assert!(shell.apply(serde_json::from_value::<ShellItem>(update)?)?);
+        let (view, _) = View::derive(&shell.threads, None, now);
+        assert_eq!(view.needs, 1);
+        let urgent = view.most_urgent.as_ref().unwrap();
+        assert_eq!(
+            (urgent.id.as_str(), urgent.state),
+            ("parent", Attention::Approval)
+        );
+        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        Ok(())
+    }
+
+    #[test]
+    fn a_subagent_approval_reaches_the_owner_through_a_side_chat() -> Result<()> {
+        let recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let threads = &recorded["snapshot"]["threads"];
+        let owner = threads[10].clone();
+        let mut side_chat = threads[5].clone();
+        side_chat["lineage"]["parentThreadId"] = owner["id"].clone();
+        side_chat["lineage"]["sideChat"] = true.into();
+        let mut child = threads[9].clone();
+        child["lineage"]["parentThreadId"] = side_chat["id"].clone();
+        let recording = json!({
+            "snapshotSequence": 82, "threads": [owner, side_chat, child]
+        });
+        let (shell, _) = read_recording(recording.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+
+        // T3 Code flags both the side chat and the thread that owns it.
+        let (view, _) = View::derive(&shell.threads, None, now);
+        assert_eq!(view.needs, 2);
+        assert_eq!(
+            view.most_urgent.as_ref().unwrap().state,
+            Attention::Approval
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_side_chats_own_approval_marks_its_parent() -> Result<()> {
+        let recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let threads = &recorded["snapshot"]["threads"];
+        let owner = threads[10].clone();
+        let mut side_chat = threads[0].clone();
+        side_chat["lineage"]["parentThreadId"] = owner["id"].clone();
+        side_chat["lineage"]["sideChat"] = true.into();
+        let recording = json!({"snapshotSequence": 82, "threads": [owner, side_chat]});
+        let (shell, _) = read_recording(recording.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+        assert_eq!(View::derive(&shell.threads, None, now).0.needs, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn pooled_codex_weekly_weighs_plans_and_ignores_accounts_without_a_weekly_window() -> Result<()>
+    {
+        let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let config = &mut recorded["serverConfig"];
+        // Native login (Pro 200, its hub duplicate reports 49% used) and a Plus
+        // account at 25%: T3 Code weighs them 20:1.
+        config["providers"][0]["auth"]["label"] = "ChatGPT Pro 200 Subscription".into();
+        let accounts = config["usageLimitSources"][0]["accounts"]
+            .as_array_mut()
+            .unwrap();
+        accounts[1]["plan"] = "ChatGPT Plus Subscription".into();
+        // A Free account reports a monthly window only, from long ago. It
+        // contributes nothing weekly, so it cannot make the weekly tile stale.
+        accounts.push(json!({
+            "id": "codex-hub-free", "driver": "codex", "email": "free@example.invalid",
+            "plan": "ChatGPT Free",
+            "usageLimits": {"checkedAt": "2026-12-03T10:00:00.000Z", "windows": [
+                {"id": "monthly", "kind": "monthly", "label": "Monthly", "usedPercent": 90,
+                 "resetsAt": "2026-12-20T12:00:00.000Z"}
+            ]}
+        }));
+        let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
+        let weekly = View::derive(&shell.threads, server.as_ref(), now)
+            .0
+            .codex_weekly
+            .unwrap();
+        // (49 × 20 + 25 × 1) / 21 = 47.9% used.
+        assert_eq!(weekly.left, 52);
+        assert!(!weekly.stale);
+        Ok(())
+    }
+
+    #[test]
+    fn weekly_keys_say_why_a_provider_is_not_current_in_priority_order() -> Result<()> {
+        const FRESH: &str = "2026-12-03T13:10:00.000Z";
+        // Every report in the fixture is over 15 minutes old by now.
+        const OLD: &str = "2026-12-03T14:00:00.000Z";
+        let view = |now: &str, edit: &dyn Fn(&mut Value)| -> Result<View> {
+            let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+            edit(&mut recorded["serverConfig"]);
+            let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+            let now = Stamp::from_iso(now).unwrap();
+            Ok(View::derive(&shell.threads, server.as_ref(), now).0)
+        };
+        let codex =
+            |view: &View| Face::for_key("weekly", Key::WeeklyLimit(Provider::Codex), Ok(view));
+        let percent = |view: &View| match codex(view) {
+            Face::Weekly(_, Some(Weekly { left, stale, .. })) => Some((left, stale)),
+            _ => None,
+        };
+        let no_hub = |config: &mut Value| {
+            config.as_object_mut().unwrap().remove("usageLimitSources");
+        };
+
+        // A fine provider shows its pooled percentage.
+        let fine = view(FRESH, &|_| {})?;
+        assert_eq!((fine.codex_trouble, fine.claude_trouble), (None, None));
+        assert_eq!(percent(&fine), Some((63, false)));
+
+        // Signed out, error and down show although a hub still reports fresh
+        // numbers: the owner cannot run that provider.
+        for (edit, expected) in [
+            (
+                &(|c: &mut Value| c["providers"][0]["auth"]["status"] = "unauthenticated".into())
+                    as &dyn Fn(&mut Value),
+                Trouble::SignedOut,
+            ),
+            (
+                &|c| c["providers"][0]["status"] = "error".into(),
+                Trouble::Error,
+            ),
+            (
+                &|c| c["providers"][0]["installed"] = false.into(),
+                Trouble::Down,
+            ),
+            (
+                &|c| c["providers"][0]["enabled"] = false.into(),
+                Trouble::Down,
+            ),
+            // The first matching status wins: signed out over error, and a
+            // provider that reports an error over one that is not installed.
+            (
+                &|c| {
+                    c["providers"][0]["auth"]["status"] = "unauthenticated".into();
+                    c["providers"][0]["status"] = "error".into();
+                },
+                Trouble::SignedOut,
+            ),
+            (
+                &|c| {
+                    c["providers"][0]["installed"] = false.into();
+                    c["providers"][0]["status"] = "error".into();
+                },
+                Trouble::Error,
+            ),
+        ] {
+            let shown = view(FRESH, edit)?;
+            assert_eq!(shown.codex_trouble, Some(expected));
+            assert_eq!(
+                codex(&shown),
+                Face::WeeklyTrouble(Provider::Codex, expected)
+            );
+            assert!(
+                shown.codex_weekly.is_some_and(|weekly| !weekly.stale),
+                "a fresh figure exists"
+            );
+            assert_eq!(shown.claude_trouble, None);
+        }
+
+        // One working instance is enough: Claude has two, and both must be signed out.
+        let one = view(FRESH, &|c| {
+            c["providers"][1]["auth"]["status"] = "unauthenticated".into()
+        })?;
+        assert_eq!(one.claude_trouble, None);
+        let both = view(FRESH, &|c| {
+            c["providers"][1]["auth"]["status"] = "unauthenticated".into();
+            c["providers"][2]["auth"]["status"] = "unauthenticated".into();
+        })?;
+        assert_eq!(both.claude_trouble, Some(Trouble::SignedOut));
+
+        // A failed or blocked limits read matters only when no fresh figure is left.
+        let probe_failed = |c: &mut Value| {
+            c["providers"][0]["usageLimits"] = json!({
+                "checkedAt": FRESH, "windows": [], "unavailable": {"reason": "probeFailed"}
+            })
+        };
+        let needs_access = |c: &mut Value| {
+            c["providers"][0]["usageLimits"] = json!({
+                "checkedAt": FRESH, "windows": [], "needsUsageAccess": true
+            })
+        };
+        let hub_error =
+            |c: &mut Value| c["usageLimitSources"][0]["error"] = "hub unreachable".into();
+        assert_eq!(view(FRESH, &probe_failed)?.codex_trouble, None);
+        assert_eq!(view(FRESH, &needs_access)?.codex_trouble, None);
+        assert_eq!(view(FRESH, &hub_error)?.codex_trouble, None);
+        let failed = view(FRESH, &|c| {
+            no_hub(c);
+            probe_failed(c);
+        })?;
+        assert_eq!(failed.codex_trouble, Some(Trouble::Error));
+        assert_eq!(percent(&failed), None);
+        let blocked = view(FRESH, &|c| {
+            no_hub(c);
+            needs_access(c);
+        })?;
+        assert_eq!(blocked.codex_trouble, Some(Trouble::NoAccess));
+        assert_eq!(view(OLD, &hub_error)?.codex_trouble, Some(Trouble::Error));
+        // A failed read outranks a blocked one. A disabled provider's old reports
+        // do not count, so it is down, not failing.
+        let both = |c: &mut Value| {
+            no_hub(c);
+            needs_access(c);
+            c["providers"][0]["usageLimits"]["unavailable"] = json!({"reason": "probeFailed"});
+        };
+        assert_eq!(view(FRESH, &both)?.codex_trouble, Some(Trouble::Error));
+        let down = view(FRESH, &|c| {
+            both(c);
+            c["providers"][0]["enabled"] = false.into();
+        })?;
+        assert_eq!(down.codex_trouble, Some(Trouble::Down));
+
+        // With nothing else wrong, an old figure is only stale: the percentage stays.
+        let stale = view(OLD, &|_| {})?;
+        assert_eq!(stale.codex_trouble, None);
+        assert_eq!(percent(&stale), Some((63, true)));
+        Ok(())
+    }
+}
