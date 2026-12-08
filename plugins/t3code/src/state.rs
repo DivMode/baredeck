@@ -903,12 +903,27 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
     }
 }
 
-/// What a key shows: the core's `state::Face` for the T3 Code keys.
+/// Why a key cannot show T3 Code right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Offline {
+    /// Connecting, or a failure without a face of its own.
+    Unknown,
+    /// No `origin` is set and T3 Code's runtime file is missing.
+    NotRunning,
+    /// T3 Code's `t3` command is not installed yet.
+    OpenT3Code,
+    /// T3 Code rejected the token, or the token file cannot be used.
+    BadToken,
+    /// The plugin's settings cannot be used.
+    Settings,
+}
+
+/// What a key shows: the core's `state::Face` for the T3 Code keys, plus why
+/// an offline key is offline.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Face {
-    /// Not connected to T3 Code, for whatever reason: not yet, no settings,
-    /// or T3 Code away. The plugin's log says why.
-    Offline,
+    /// Not connected to T3 Code. The plugin's log says why.
+    Offline(Offline),
     Working {
         working: usize,
         waiting: usize,
@@ -930,14 +945,15 @@ pub enum Face {
 }
 
 impl Face {
-    /// What the key `context`, a `key`, shows while T3 Code shows `view`.
-    pub fn for_key(context: &str, key: Key, view: Option<&View>) -> Self {
-        let Some(view) = view else {
-            return Self::Offline;
+    /// What the key `context`, a `key`, shows while T3 Code shows `state`.
+    pub fn for_key(context: &str, key: Key, state: Result<&View, Offline>) -> Self {
+        let view = match state {
+            Ok(view) => view,
+            Err(reason) => return Self::Offline(reason),
         };
         if let Some(control) = Control::for_key(key) {
             let Some(controls) = &view.controls else {
-                return Self::Offline;
+                return Self::Offline(Offline::Unknown);
             };
             // Only a send key reviews; a review left from a send key whose
             // settings changed is not another key's.

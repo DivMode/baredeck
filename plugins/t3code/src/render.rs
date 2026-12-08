@@ -15,7 +15,7 @@ use skrifa::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
-use crate::state::{Attention, Count, Face, Provider, Trouble};
+use crate::state::{Attention, Count, Face, Offline, Provider, Trouble};
 
 /// BareDeck's one font, the core's own copy.
 const INTER: &[u8] = include_bytes!("../../../assets/Inter-Bold.ttf");
@@ -102,10 +102,17 @@ impl Renderer {
         let side = SIZE * scale;
         let mut tile = Pixmap::new(side, side).ok_or_else(|| anyhow!("invalid tile dimensions"))?;
         match face {
-            Face::Offline => {
+            Face::Offline(reason) => {
+                let label = match reason {
+                    Offline::Unknown => "OFFLINE",
+                    Offline::NotRunning => "NOT RUNNING",
+                    Offline::OpenT3Code => "OPEN T3 CODE",
+                    Offline::BadToken => "BAD TOKEN",
+                    Offline::Settings => "SETTINGS",
+                };
                 self.panel(&mut tile, RED, Flash::Steady);
                 self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
-                self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
+                self.text(&mut tile, label, 11.0, (36, 59), 62.0, RED);
             }
             Face::Control(control) => self.control(&mut tile, control),
             Face::ControlResult(label) => self.control_result(&mut tile, label),
@@ -683,7 +690,11 @@ mod tests {
         let urgent =
             |title: &str, state, waiting| Face::Urgent(Some((title.to_owned(), state, waiting)));
         vec![
-            ("offline", Face::Offline),
+            ("offline", Face::Offline(Offline::Unknown)),
+            ("offline-not-running", Face::Offline(Offline::NotRunning)),
+            ("offline-open-t3", Face::Offline(Offline::OpenT3Code)),
+            ("offline-bad-token", Face::Offline(Offline::BadToken)),
+            ("offline-settings", Face::Offline(Offline::Settings)),
             (
                 "working-0",
                 Face::Working {

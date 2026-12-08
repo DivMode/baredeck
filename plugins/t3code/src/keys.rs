@@ -21,7 +21,7 @@ use crate::{
     config::{self, Config},
     controls::Control,
     render::{Phase, Renderer},
-    state::{Face, Key, View},
+    state::{Face, Key, Offline, View},
     t3::{self, Connection, Controls, Input, ThreadLink, UsageLimits},
     token::{Issued, Tokens},
 };
@@ -323,14 +323,19 @@ impl<H: Host> Plugin<H> {
     /// Sends each key its face when it changed, blinking or not, and then
     /// what a press on it does: a press acts only on what its face shows.
     async fn show(&mut self) {
-        let view = self
-            .connection
-            .as_ref()
-            .and_then(|(_, connection)| connection.views.borrow().clone());
+        let state = match (&self.config, &self.connection) {
+            (Some(Err(_)), _) => Err(Offline::Settings),
+            (_, Some((_, connection))) => connection.views.borrow().clone(),
+            _ => Err(Offline::Unknown),
+        };
+        let view = state.as_ref().ok();
         let changed: Vec<(String, Face)> = self
             .keys
             .iter()
-            .map(|(context, key)| (context.clone(), Face::for_key(context, *key, view.as_ref())))
+            .map(|(context, key)| {
+                let state = state.as_ref().map_err(|reason| *reason);
+                (context.clone(), Face::for_key(context, *key, state))
+            })
             .filter(|(context, face)| self.shown.get(context) != Some(face))
             .collect();
         // A key whose face can't be drawn keeps its face, and its target.
@@ -374,7 +379,7 @@ impl<H: Host> Plugin<H> {
             .filter(|(context, _)| {
                 self.shown.contains_key(*context) && !kept.contains_key(*context)
             })
-            .filter_map(|(context, key)| Some((context.clone(), target(*key, view.as_ref())?)))
+            .filter_map(|(context, key)| Some((context.clone(), target(*key, view)?)))
             .collect();
         targets.extend(
             kept.into_iter()
@@ -422,7 +427,7 @@ mod tests {
         config,
         controls::{ControlFace, Icon},
         render::{Phase, Renderer},
-        state::{Attention, Face, Key},
+        state::{Attention, Face, Key, Offline, View},
         testing::{FakeT3, ISSUED, TIMEOUT, issued, scratch, write_token},
         token::{self, Issued, digest, read_token_file},
     };
@@ -477,12 +482,15 @@ mod tests {
 
     impl Plugin {
         fn start(t3: &Path) -> Self {
-            let (events, received) = unbounded_channel();
-            let (record, records) = unbounded_channel();
-            let places = Places {
+            Self::start_with(Places {
                 t3: Ok(t3.to_owned()),
                 runtime_file: Err("the tests give T3 Code's address".to_owned()),
-            };
+            })
+        }
+
+        fn start_with(places: Places) -> Self {
+            let (events, received) = unbounded_channel();
+            let (record, records) = unbounded_channel();
             let task = tokio::spawn(run(received, Recorder(record), places));
             Self {
                 events,
@@ -851,5 +859,204 @@ mod tests {
         assert_eq!(request["payload"]["threadId"], "urgent");
         assert_eq!(request["payload"]["interactionMode"], "default");
         Ok(())
+    }
+
+    /// Waits until every key in `contexts` has received `expected`'s face,
+    /// reporting the last offline face each key received on timeout.
+    async fn expect_offline(
+        plugin: &mut Plugin,
+        renderer: &Renderer,
+        contexts: &[&str],
+        expected: Offline,
+    ) -> Result<()> {
+        let want = renderer.png_bytes(&Face::Offline(expected), Phase::Normal)?;
+        let known = [
+            Offline::Unknown,
+            Offline::NotRunning,
+            Offline::OpenT3Code,
+            Offline::BadToken,
+            Offline::Settings,
+        ]
+        .into_iter()
+        .map(|reason| {
+            Ok((
+                reason,
+                renderer.png_bytes(&Face::Offline(reason), Phase::Normal)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+        let mut last: std::collections::BTreeMap<&str, Option<Offline>> = contexts
+            .iter()
+            .copied()
+            .map(|context| (context, None))
+            .collect();
+        let mut remaining: std::collections::BTreeSet<&str> = contexts.iter().copied().collect();
+        let result = timeout(TIMEOUT, async {
+            while !remaining.is_empty() {
+                let record = plugin.records.recv().await.context("the plugin stopped")?;
+                if let Record::Image(seen_context, png) = record
+                    && let Some(&key) = contexts.iter().find(|&&name| name == seen_context)
+                {
+                    let shown = known
+                        .iter()
+                        .find(|(_, bytes)| *bytes == png)
+                        .map(|(reason, _)| *reason);
+                    last.insert(key, shown);
+                    if png == want {
+                        remaining.remove(key);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => bail!(
+                "keys {remaining:?} never received {expected:?}; last offline faces: {last:?}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_face_says_not_running_when_the_runtime_file_is_missing() -> Result<()> {
+        let (directory, t3) = scratch("offline-not-running")?;
+        let token_file = directory.join("token");
+        let renderer = Renderer::new()?;
+        let mut plugin = Plugin::start_with(Places {
+            t3: Ok(t3),
+            runtime_file: Ok(directory.join("server-runtime.json")),
+        });
+        let settings: Map<String, Value> = serde_json::from_value(json!({
+            "token_file": token_file.to_str().context("a UTF-8 path")?,
+        }))?;
+        plugin.tell(Event::Globals(settings));
+        plugin.tell(appear("overview", Key::Overview));
+        plugin.tell(appear("plan", Key::Plan));
+
+        expect_offline(
+            &mut plugin,
+            &renderer,
+            &["overview", "plan"],
+            Offline::NotRunning,
+        )
+        .await?;
+        // While connected and controls are not ready yet, a control key stays
+        // plain OFFLINE.
+        assert_eq!(
+            Face::for_key("plan", Key::Plan, Ok(&View::default())),
+            Face::Offline(Offline::Unknown)
+        );
+        plugin.stop().await
+    }
+
+    #[tokio::test]
+    async fn offline_face_says_open_t3_code_when_the_t3_command_is_missing() -> Result<()> {
+        let (directory, _) = scratch("offline-open-t3")?;
+        let missing_t3 = directory.join("missing-t3");
+        let token_file = directory.join("token");
+        let fake = FakeT3::start()?;
+        let renderer = Renderer::new()?;
+        let mut plugin = Plugin::start(&missing_t3);
+        plugin.tell(globals(&fake.origin, &token_file, None)?);
+        plugin.tell(appear("overview", Key::Overview));
+
+        expect_offline(&mut plugin, &renderer, &["overview"], Offline::OpenT3Code).await?;
+        plugin.stop().await
+    }
+
+    #[tokio::test]
+    async fn offline_face_says_bad_token_when_a_kept_token_is_rejected_and_does_not_resend_on_retry()
+    -> Result<()> {
+        let (directory, t3) = scratch("offline-bad-token-kept")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        fake.accepting.store(false, Ordering::SeqCst);
+        let renderer = Renderer::new()?;
+        let recent = Issued {
+            digest: digest(ISSUED),
+            at: token::now(),
+        };
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &token_file, Some(&recent))?);
+        plugin.tell(appear("overview", Key::Overview));
+
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        expect_offline(&mut plugin, &renderer, &["overview"], Offline::BadToken).await?;
+
+        // A reconnect attempt that fails for the same reason sends nothing new.
+        assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+        assert!(
+            quiet(&mut plugin.records).await,
+            "a retry failing for the same reason must not send another image"
+        );
+        plugin.stop().await
+    }
+
+    #[tokio::test]
+    async fn offline_face_says_bad_token_for_a_link_or_unreadable_token_file() -> Result<()> {
+        let (directory, t3) = scratch("offline-bad-token-file")?;
+        let renderer = Renderer::new()?;
+        let fake = FakeT3::start()?;
+        fake.accepting.store(false, Ordering::SeqCst);
+
+        // A token file that is a symbolic link is refused when rejected.
+        let target = directory.join("managed-token");
+        write_token(&target, "managed-token", 0o600)?;
+        let link = directory.join("token-link");
+        std::os::unix::fs::symlink(&target, &link)?;
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &link, None)?);
+        plugin.tell(appear("overview", Key::Overview));
+        expect_offline(&mut plugin, &renderer, &["overview"], Offline::BadToken).await?;
+        plugin.stop().await?;
+
+        // A token file with wrong permissions cannot be read.
+        let open_mode = directory.join("open-token");
+        write_token(&open_mode, ISSUED, 0o644)?;
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &open_mode, None)?);
+        plugin.tell(appear("overview", Key::Overview));
+        expect_offline(&mut plugin, &renderer, &["overview"], Offline::BadToken).await?;
+        plugin.stop().await?;
+
+        // A token path that is a directory (not a file) cannot be read.
+        let folder = directory.join("token-dir");
+        std::fs::create_dir(&folder)?;
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &folder, None)?);
+        plugin.tell(appear("overview", Key::Overview));
+        expect_offline(&mut plugin, &renderer, &["overview"], Offline::BadToken).await?;
+        plugin.stop().await
+    }
+
+    #[tokio::test]
+    async fn offline_face_says_settings_when_the_settings_cannot_be_used() -> Result<()> {
+        let (_directory, t3) = scratch("offline-settings")?;
+        let renderer = Renderer::new()?;
+        let mut plugin = Plugin::start(&t3);
+        let bad: Map<String, Value> = serde_json::from_value(json!({
+            "token_file": "relative-token",
+        }))?;
+        plugin.tell(Event::Globals(bad.clone()));
+        plugin.tell(appear("overview", Key::Overview));
+        plugin.tell(appear("plan", Key::Plan));
+
+        expect_offline(
+            &mut plugin,
+            &renderer,
+            &["overview", "plan"],
+            Offline::Settings,
+        )
+        .await?;
+
+        // Repeating the same bad settings sends no extra image.
+        plugin.tell(Event::Globals(bad));
+        assert!(
+            quiet(&mut plugin.records).await,
+            "unchanged bad settings must not resend the SETTINGS face"
+        );
+        plugin.stop().await
     }
 }

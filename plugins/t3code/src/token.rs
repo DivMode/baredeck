@@ -15,7 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -39,6 +39,34 @@ pub fn server_runtime_file() -> Result<PathBuf, String> {
 
 /// Shown when T3 Code's command line is not installed yet.
 pub const NO_T3: &str = "Open T3 Code once so BareDeck can connect.";
+
+/// T3 Code's command line is not installed yet (`NO_T3`).
+#[derive(Debug)]
+pub struct NoT3;
+
+impl fmt::Display for NoT3 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(NO_T3)
+    }
+}
+
+impl std::error::Error for NoT3 {}
+
+/// The token file cannot be read, or is a link BareDeck will not replace.
+#[derive(Debug)]
+pub struct BadToken(anyhow::Error);
+
+impl fmt::Display for BadToken {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for BadToken {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
 
 /// T3 Code refused the token: HTTP 401 or 403 from its ticket endpoint.
 #[derive(Debug)]
@@ -160,7 +188,7 @@ impl Tokens {
         let token = match read_token_file(token_file) {
             Ok(token) => token,
             Err(error) if missing(&error, token_file) => self.issue(token_file)?,
-            Err(error) => return Err(error),
+            Err(error) => return Err(anyhow::Error::new(BadToken(error))),
         };
         match request(&token) {
             Err(error) if error.downcast_ref::<Rejected>().is_some() => {
@@ -185,14 +213,15 @@ impl Tokens {
             .symlink_metadata()
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
-            bail!(
+            return Err(anyhow::Error::new(BadToken(anyhow!(
                 "T3 Code rejected the token, and {} is a link, so BareDeck leaves it to what manages it",
                 token_file.display()
-            );
+            ))));
         }
         let t3 = self.t3.as_ref().map_err(|error| anyhow!("{error}"))?;
         issue_token(t3, token_file)?;
-        let token = read_token_file(token_file)?;
+        let token =
+            read_token_file(token_file).map_err(|error| anyhow::Error::new(BadToken(error)))?;
         let issued = Issued {
             digest: digest(&token),
             at: now(),
@@ -212,7 +241,7 @@ impl Tokens {
 /// as an argument, shown or logged.
 pub fn issue_token(t3: &Path, token: &Path) -> Result<()> {
     if !t3.is_file() {
-        bail!(NO_T3);
+        return Err(anyhow::Error::new(NoT3));
     }
     let directory = token.parent().context("token path has no directory")?;
     let mut builder = DirBuilder::new();
