@@ -601,7 +601,7 @@ fn plugin_face_write_latency() -> Result<()> {
     let mut plugins: [Option<PluginFace>; KEYS] = Default::default();
     plugins[0] = Some(face_with(initial));
     controller.set_plugins(plugins);
-    controller.update(None, now)?;
+    controller.update(now)?;
     let initial_writes = deck.take();
     assert_eq!(initial_writes.len(), KEYS);
     let mut previous_jpeg = initial_writes[0].1.clone();
@@ -612,7 +612,7 @@ fn plugin_face_write_latency() -> Result<()> {
         plugins[0] = Some(face_with(image));
         let started = std::time::Instant::now();
         controller.set_plugins(plugins);
-        controller.update(None, now)?;
+        controller.update(now)?;
         let elapsed = started.elapsed();
 
         let writes = deck.take();

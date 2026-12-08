@@ -20,29 +20,30 @@ use super::Key;
 pub(crate) const T3CODE: &str = "com.divmode.t3code";
 
 /// Every key form a deck.toml may hold: the current `empty` and `plugin`
-/// forms, plus the old built-in T3 Code forms, checked as strictly as before.
+/// forms, plus the old built-in T3 Code forms, read exactly as before. The
+/// variants without fields stay unit variants, which serde lets carry extra
+/// fields despite `deny_unknown_fields`, as the old keys did: a deck that
+/// loaded before still loads.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum KeyAsWritten {
     Count {
         state: Count,
     },
-    // Empty struct variants rather than unit variants so serde's
-    // `deny_unknown_fields` rejects extra fields on them too.
-    Unseen {},
-    MostUrgent {},
-    Overview {},
+    Unseen,
+    MostUrgent,
+    Overview,
     WeeklyLimit {
         provider: Provider,
     },
-    New {},
-    Model {},
-    Effort {},
+    New,
+    Model,
+    Effort,
     Send {
         template: SendTemplate,
     },
-    Plan {},
-    Empty {},
+    Plan,
+    Empty,
     Plugin {
         action: String,
         #[serde(default)]
@@ -85,7 +86,7 @@ impl From<KeyAsWritten> for Key {
             }
         };
         match written {
-            KeyAsWritten::Empty {} => Self::Empty,
+            KeyAsWritten::Empty => Self::Empty,
             KeyAsWritten::Plugin { action, settings } => Self::Plugin { action, settings },
             KeyAsWritten::Count { state } => plugin(
                 "count",
@@ -99,9 +100,9 @@ impl From<KeyAsWritten> for Key {
                     },
                 )),
             ),
-            KeyAsWritten::Unseen {} => plugin("unseen", None),
-            KeyAsWritten::MostUrgent {} => plugin("urgent", None),
-            KeyAsWritten::Overview {} => plugin("overview", None),
+            KeyAsWritten::Unseen => plugin("unseen", None),
+            KeyAsWritten::MostUrgent => plugin("urgent", None),
+            KeyAsWritten::Overview => plugin("overview", None),
             KeyAsWritten::WeeklyLimit { provider } => plugin(
                 "weekly",
                 Some((
@@ -112,9 +113,9 @@ impl From<KeyAsWritten> for Key {
                     },
                 )),
             ),
-            KeyAsWritten::New {} => plugin("new", None),
-            KeyAsWritten::Model {} => plugin("model", None),
-            KeyAsWritten::Effort {} => plugin("effort", None),
+            KeyAsWritten::New => plugin("new", None),
+            KeyAsWritten::Model => plugin("model", None),
+            KeyAsWritten::Effort => plugin("effort", None),
             KeyAsWritten::Send { template } => plugin(
                 "send",
                 Some((
@@ -124,7 +125,7 @@ impl From<KeyAsWritten> for Key {
                     },
                 )),
             ),
-            KeyAsWritten::Plan {} => plugin("plan", None),
+            KeyAsWritten::Plan => plugin("plan", None),
         }
     }
 }
@@ -246,12 +247,11 @@ mod tests {
     }
 
     #[test]
-    fn invalid_old_keys_are_still_refused() {
+    fn invalid_old_keys_are_still_refused() -> Result<()> {
         let path = Path::new("/decks/deck.toml");
         for bad in [
             r#"{ type = "count", state = "bogus" }"#,
             r#"{ type = "count", state = "working", extra = 1 }"#,
-            r#"{ type = "unseen", extra = true }"#,
             r#"{ type = "count" }"#,
             r#"{ type = "weekly-limit" }"#,
             r#"{ type = "send", template = "other" }"#,
@@ -263,6 +263,21 @@ mod tests {
                 "{bad} was silently accepted"
             );
         }
+        // A field-less old key always ignored extra fields, so such a deck
+        // still loads.
+        let config = parse_deck(
+            path,
+            &deck_with("", r#"{ type = "unseen", extra = true }"#),
+            None,
+        )?;
+        assert_eq!(
+            config.keys[0],
+            Key::Plugin {
+                action: "com.divmode.t3code.unseen".into(),
+                settings: Map::new(),
+            }
+        );
+        Ok(())
     }
 
     #[test]

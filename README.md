@@ -110,8 +110,8 @@ which does steps 2 and 3 for you.
    SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0fd9", TAG+="uaccess"
    ```
 
-2. Give the T3 Code plugin a token, or let it issue one itself. When
-   `token_file` is missing or T3 Code rejects the token, the plugin runs T3
+2. Give the T3 Code plugin a token, or let it issue one itself. When the
+   token file is missing or T3 Code rejects the token, the plugin runs T3
    Code's own `~/.t3/bin/t3 auth session issue` (`t3.cmd` on Windows) and
    writes the new token there (mode 0600). If you prefer to issue the token
    yourself (for example, to omit `orchestration:operate` for a read-only
