@@ -1,6 +1,7 @@
 //! A BareDeck.app without the release signature refuses to run (src/signature.rs);
 //! the bare program runs. The release workflow runs the signed app, which
-//! covers the other side.
+//! covers the other side. The test app has its own bundle ID and is deleted
+//! after it runs, so Launch Services never offers it for BareDeck's.
 #![cfg(target_os = "macos")]
 
 use std::path::Path;
@@ -20,11 +21,11 @@ fn run(program: &Path) -> Result<Output> {
 #[test]
 fn an_ad_hoc_signed_app_refuses_to_run_and_the_bare_program_runs() -> Result<()> {
     // Per process: worktrees may share one target directory.
-    let app = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("ad-hoc-{}", std::process::id()))
-        .join("BareDeck.app");
-    if app.exists() {
-        std::fs::remove_dir_all(&app).context("clear the last run's app")?;
+    let folder =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ad-hoc-{}", std::process::id()));
+    let app = folder.join("BareDeck.app");
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder).context("clear the last run's app")?;
     }
     let macos = app.join("Contents/MacOS");
     std::fs::create_dir_all(&macos).context("make the app's folders")?;
@@ -33,7 +34,7 @@ fn an_ad_hoc_signed_app_refuses_to_run_and_the_bare_program_runs() -> Result<()>
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>io.github.divmode.baredeck</string>
+<key>CFBundleIdentifier</key><string>io.github.divmode.baredeck.test</string>
 <key>CFBundleExecutable</key><string>baredeck</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
@@ -49,7 +50,11 @@ fn an_ad_hoc_signed_app_refuses_to_run_and_the_bare_program_runs() -> Result<()>
         .context("run codesign")?;
     ensure!(signed.success(), "codesign --sign - failed");
 
-    let refused = run(&program)?;
+    let refused = run(&program);
+    // An app left on disk can be registered with Launch Services and opened
+    // later, so it goes before any assertion can fail.
+    std::fs::remove_dir_all(&folder).context("remove the ad-hoc app")?;
+    let refused = refused?;
     let stderr = String::from_utf8_lossy(&refused.stderr);
     ensure!(!refused.status.success(), "the ad-hoc app ran: {refused:?}");
     ensure!(
