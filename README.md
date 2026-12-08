@@ -96,6 +96,12 @@ install the T3 Code plugin first, as step 3 shows).
      so macOS blocks it the first time when the archive came through a
      browser; allow it once in System Settings, Privacy & Security, "Open
      Anyway" ([Apple's instructions](https://support.apple.com/en-us/102445))
+   - Every release of `BareDeck.app` is signed with one identity, so macOS
+     asks for a permission, such as reading a deck on an external drive, only
+     once for all releases. A `BareDeck.app` with any other signature, such as
+     one you bundled yourself, is a different app to macOS and would ask
+     again, so it refuses to run before it reads any file. Run the bare
+     `baredeck` program you built instead.
    - Linux, by hand: the Linux archives on the releases page hold the
      `baredeck` binary, with the first-party plugins in `plugins/` beside it.
      Keep that folder next to the binary.

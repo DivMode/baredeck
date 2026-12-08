@@ -11,6 +11,7 @@ mod instance;
 mod plugin;
 mod render;
 mod service;
+mod signature;
 mod state;
 mod window;
 
@@ -81,6 +82,8 @@ enum PluginCommand {
 }
 
 fn main() -> Result<()> {
+    // Before anything reads a file: macOS asks about files per signature.
+    signature::check()?;
     let cli = Cli::parse();
     let Some(command) = cli.command else {
         #[cfg(windows)]
