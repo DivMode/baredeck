@@ -41,6 +41,15 @@
           { "value": "claudeAgent", "label": "Claude" }
         ]
       }
+    ],
+    "com.divmode.t3code.send": [
+      {
+        "name": "template",
+        "label": "Which message",
+        "type": "choice",
+        "default": "continue",
+        "options": [{ "value": "continue", "label": "“Continue.”" }]
+      }
     ]
   }
 }

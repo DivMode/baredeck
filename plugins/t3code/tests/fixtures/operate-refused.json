@@ -1,0 +1,14 @@
+{
+  "_tag": "Failure",
+  "cause": [
+    {
+      "_tag": "Fail",
+      "error": {
+        "_tag": "EnvironmentAuthorizationError",
+        "message": "The authenticated token is missing required scope: orchestration:operate.",
+        "requiredScope": "orchestration:operate",
+        "requiredPermission": "orchestration:operate"
+      }
+    }
+  ]
+}

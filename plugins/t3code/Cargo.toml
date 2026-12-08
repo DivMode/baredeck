@@ -3,7 +3,7 @@ name = "baredeck-t3code"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "T3 Code's monitoring keys on Stream Deck keys: an OpenAction plugin for BareDeck"
+description = "T3 Code's monitoring and control keys on Stream Deck keys: an OpenAction plugin for BareDeck"
 repository = "https://github.com/DivMode/baredeck"
 publish = false
 
@@ -12,6 +12,8 @@ publish = false
 anyhow = "1"
 # The faces as setImage data URLs.
 base64 = "0.22"
+# Random command IDs from the system: getentropy, BCryptGenRandom or getrandom.
+getrandom = "0.4"
 # The faces as PNG: the encoder alone, and the golden test's decoder.
 image = { version = "0.25", default-features = false, features = ["png"] }
 # The OpenAction plugin protocol, as BareDeck and OpenDeck speak it.

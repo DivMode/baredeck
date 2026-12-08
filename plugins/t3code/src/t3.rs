@@ -1,9 +1,11 @@
 //! The plugin's connection to T3 Code, as BareDeck's core makes it
 //! (`src/t3.rs`): a thread of its own that reads T3 Code's WebSocket with a
 //! blocking poller, keeps the shell and server config, and publishes what
-//! the monitoring keys show. It asks T3 Code to rescan usage limits while a
-//! weekly-limit key is shown, and connects again after 1 s, doubling to 30 s.
-//! The controls come later.
+//! the keys show. It asks T3 Code to rescan usage limits while a
+//! weekly-limit key is shown, runs the control keys' presses while one is
+//! shown, and connects again after 1 s, doubling to 30 s.
+
+mod control_rpc;
 
 use std::{
     fs::File,
@@ -24,15 +26,17 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use polling::{Event, Events, Poller};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
-use tokio::sync::watch;
+use tokio::sync::{mpsc as async_mpsc, watch};
 use tungstenite::{self as ws, Message, WebSocket, protocol::WebSocketConfig};
 
 use crate::{
     config::Config,
+    controls::{Board, Control},
     protocol::{ConfigItem, ServerConfig, Shell, ShellItem, Stamp},
     state::View,
     token::{Rejected, Tokens},
 };
+use control_rpc::ControlSession;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SYNC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -184,8 +188,25 @@ impl Write for DeadlineStream {
     }
 }
 
+/// A thread in a T3 Code environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadLink {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
 /// What a key press asks of T3 Code.
 pub enum Input {
+    /// A control key, `context`: `thread` is the thread its face showed when
+    /// it went down, and `held` how long it was held.
+    Press {
+        context: String,
+        control: Control,
+        thread: Option<String>,
+        held: Duration,
+    },
+    /// A key opened this thread: the controls act on it now.
+    Select(ThreadLink),
     /// A weekly-limit key: rescan the usage limits now.
     Refresh,
 }
@@ -221,6 +242,8 @@ pub struct Connection {
     /// What T3 Code shows now; `None` while it is not connected.
     pub views: watch::Receiver<Option<View>>,
     pub commands: Commands,
+    /// The threads the New key launched, to open in T3 Code.
+    pub opens: async_mpsc::UnboundedReceiver<ThreadLink>,
 }
 
 struct CommandQueue {
@@ -244,6 +267,14 @@ fn command_channel() -> io::Result<(Commands, CommandQueue)> {
 /// the plugin asks it to rescan them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsageLimits {
+    Shown,
+    Hidden,
+}
+
+/// Whether the deck shows a control key, so the connection runs the
+/// controls: their thread, their faces and their presses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Controls {
     Shown,
     Hidden,
 }
@@ -312,32 +343,47 @@ fn address(config: &Config, runtime_file: &Result<PathBuf, String>) -> Result<St
 pub fn watch(
     config: Config,
     limits: UsageLimits,
+    controls: Controls,
     runtime_file: Result<PathBuf, String>,
     tokens: Arc<Mutex<Tokens>>,
 ) -> Result<Connection> {
     let (sender, receiver) = watch::channel(None);
     let (commands, queue) = command_channel().context("create T3 Code command channel")?;
+    let (open_sender, opens) = async_mpsc::unbounded_channel();
     thread::Builder::new()
         .name("T3 Code socket".into())
-        .spawn(move || reconnect(&config, limits, &runtime_file, &sender, &queue, &tokens))
+        .spawn(move || {
+            reconnect(
+                &config,
+                (limits, controls),
+                &runtime_file,
+                &sender,
+                &queue,
+                &open_sender,
+                &tokens,
+            );
+        })
         .context("start T3 Code socket reader")?;
     Ok(Connection {
         views: receiver,
         commands,
+        opens,
     })
 }
 
 fn reconnect(
     config: &Config,
-    limits: UsageLimits,
+    (limits, show_controls): (UsageLimits, Controls),
     runtime_file: &Result<PathBuf, String>,
     sender: &watch::Sender<Option<View>>,
     queue: &CommandQueue,
+    opens: &async_mpsc::UnboundedSender<ThreadLink>,
     tokens: &Mutex<Tokens>,
 ) {
     let agent = agent();
     let mut delay = Duration::from_secs(1);
     let mut last_error = String::new();
+    let mut board = Board::default();
     while !sender.is_closed() {
         let result = address(config, runtime_file).and_then(|origin| {
             connect(&agent, &origin, &config.token_file, tokens).and_then(|mut socket| {
@@ -345,7 +391,9 @@ fn reconnect(
                 queue.wake.pending.store(false, Ordering::SeqCst);
                 while queue.receiver.try_recv().is_ok() {}
                 socket.get_mut().wake_on(Arc::clone(&queue.wake))?;
-                subscribe(&mut socket, sender, limits, queue)
+                let controls = (show_controls == Controls::Shown)
+                    .then(|| ControlSession::new(&mut board, opens));
+                subscribe(&mut socket, sender, limits, queue, controls)
             })
         });
         if sender.send_if_modified(|previous| previous.take().is_some()) {
@@ -500,6 +548,8 @@ struct Frame<'a> {
     request_id: Option<&'a str>,
     #[serde(borrow)]
     values: Option<Vec<&'a RawValue>>,
+    #[serde(borrow)]
+    exit: Option<&'a RawValue>,
 }
 
 fn request(id: &str, tag: &str, payload: Value) -> Value {
@@ -605,6 +655,7 @@ fn subscribe(
     sender: &watch::Sender<Option<View>>,
     limits: UsageLimits,
     queue: &CommandQueue,
+    mut controls: Option<ControlSession<'_>>,
 ) -> Result<()> {
     send(
         socket,
@@ -648,8 +699,15 @@ fn subscribe(
             send(socket, frame)?;
         }
         if synced && (dirty || wake.is_some_and(|wake| wake <= stamp)) {
-            let (view, next_wake) = View::derive(&shell.threads, config.as_ref(), stamp);
+            let (mut view, next_wake) = View::derive(&shell.threads, config.as_ref(), stamp);
             wake = next_wake;
+            if let (Some(controls), Some(config)) = (&mut controls, &config) {
+                wake = wake
+                    .into_iter()
+                    .chain(controls.refresh(&shell, config, stamp))
+                    .min();
+                view.controls = Some(controls.view(&shell, config));
+            }
             dirty = false;
             sender.send_if_modified(|previous| {
                 if previous.as_ref() == Some(&view) {
@@ -660,15 +718,19 @@ fn subscribe(
             });
         }
 
-        if synced {
+        if let (true, Some(config)) = (synced, &config) {
+            if let Some(controls) = &mut controls {
+                dirty |= controls.expire(now);
+            }
             // Recompute the visible state between batches of button input.
             for input in queue.receiver.try_iter().take(KEYS) {
-                match input {
-                    Input::Refresh => {
-                        if let Some(frame) = refresher.press(now) {
-                            send(socket, frame)?;
-                        }
+                if matches!(input, Input::Refresh) {
+                    if let Some(frame) = refresher.press(now) {
+                        send(socket, frame)?;
                     }
+                } else if let Some(controls) = &mut controls {
+                    controls.input(socket, input, &shell, config)?;
+                    dirty = true;
                 }
             }
         } else {
@@ -687,6 +749,9 @@ fn subscribe(
         }
         if let Some(refresh) = refresher.deadline().filter(|_| synced) {
             deadline = deadline.min(refresh);
+        }
+        if let Some(control_deadline) = controls.as_ref().and_then(ControlSession::deadline) {
+            deadline = deadline.min(control_deadline);
         }
         socket.get_mut().read_deadline = deadline;
         let message = match socket.read() {
@@ -746,11 +811,480 @@ fn subscribe(
                 }
                 ("Exit", Some("shell")) => bail!("T3 Code ended the shell subscription"),
                 ("Exit", Some("config")) => bail!("T3 Code ended the config subscription"),
-                ("Exit", Some(id)) => refresher.answered(id),
+                ("Exit", Some(id)) => {
+                    refresher.answered(id);
+                    if let (Some(controls), Some(config), Some(exit)) =
+                        (&mut controls, &config, frame.exit)
+                    {
+                        dirty |= controls.reply(socket, id, exit, &shell, config)?;
+                    }
+                }
                 ("Defect" | "ClientProtocolError", _) => bail!("T3 Code RPC protocol error"),
                 _ => {}
             }
         }
     }
     Ok(())
+}
+
+// The tests' stand-in for `t3` is a shell script.
+#[cfg(test)]
+#[cfg(unix)]
+mod tests {
+    use std::net::TcpStream;
+
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+    use crate::{
+        state::{Face, Key, SendTemplate},
+        testing::{FakeT3, ISSUED, TIMEOUT, scratch, write_token},
+    };
+
+    const FIXTURE: &str = include_str!("../tests/fixtures/controls.json");
+    const REFUSED: &str = include_str!("../tests/fixtures/operate-refused.json");
+
+    fn read_json(peer: &mut WebSocket<TcpStream>) -> Result<Value> {
+        Ok(serde_json::from_str(&peer.read()?.into_text()?)?)
+    }
+
+    fn write_json(peer: &mut WebSocket<TcpStream>, data: Value) -> Result<()> {
+        peer.send(Message::Text(data.to_string().into()))?;
+        Ok(())
+    }
+
+    fn chunk(id: &str, item: Value) -> Value {
+        json!({ "_tag": "Chunk", "requestId": id, "values": [item] })
+    }
+
+    fn success(id: &str, value: Value) -> Value {
+        json!({ "_tag": "Exit", "requestId": id, "exit": { "_tag": "Success", "value": value } })
+    }
+
+    /// `actual` is the request `expected` describes, where each `"<uuid>"`
+    /// in it stands for a random version 4 UUID.
+    fn assert_request(actual: &Value, id: &str, tag: &str, expected: Value) {
+        let mut expected =
+            json!({ "_tag": "Request", "id": id, "tag": tag, "headers": [], "payload": expected });
+        for field in ["commandId", "threadId", "messageId"] {
+            let value = &actual["payload"][field];
+            if expected["payload"][field] == "<uuid>" {
+                let uuid = value.as_str().expect("UUID is a string");
+                assert_eq!(
+                    uuid.split('-').map(str::len).collect::<Vec<_>>(),
+                    [8, 4, 4, 4, 12]
+                );
+                assert!(
+                    uuid.bytes()
+                        .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+                );
+                assert_eq!(uuid.as_bytes()[14], b'4');
+                assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+                expected["payload"][field] = value.clone();
+            }
+        }
+        assert_eq!(actual, &expected);
+    }
+
+    async fn current_view(
+        updates: &mut watch::Receiver<Option<View>>,
+        matches: impl Fn(&View) -> bool,
+    ) -> Result<View> {
+        tokio::time::timeout(
+            TIMEOUT,
+            updates.wait_for(|value| value.as_ref().is_some_and(&matches)),
+        )
+        .await??
+        .clone()
+        .context("expected a view")
+    }
+
+    fn feedback<'a>(view: &'a View, context: &str) -> Option<&'a str> {
+        view.controls
+            .as_ref()
+            .and_then(|controls| controls.feedback.get(context).copied())
+    }
+
+    /// The core's control test (`src/t3/tests.rs`) on the plugin's
+    /// connection: each press sends the core's RPC, a second Model or Effort
+    /// press waits for the shell to report the first, Send reviews before
+    /// it sends, New launches and opens, and a refusal flashes on its key.
+    #[tokio::test]
+    async fn control_presses_send_the_cores_rpcs_and_report_a_correlated_refusal() -> Result<()> {
+        let (directory, t3) = scratch("controls")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let (keep, _kept) = unbounded_channel();
+        let Connection {
+            views: mut updates,
+            commands,
+            mut opens,
+        } = watch(
+            Config {
+                origin: Some(fake.origin.clone()),
+                token_file,
+            },
+            UsageLimits::Hidden,
+            Controls::Shown,
+            Err("the test gives T3 Code's address".to_owned()),
+            Arc::new(Mutex::new(Tokens::new(Ok(t3), None, keep))),
+        )?;
+        let mut peer = tokio::time::timeout(TIMEOUT, fake.sockets.recv())
+            .await?
+            .context("the plugin connects")?;
+
+        let fixture: Value = serde_json::from_str(FIXTURE)?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+        let send_snapshot = |peer: &mut WebSocket<TcpStream>, snapshot: Value| -> Result<()> {
+            write_json(
+                peer,
+                chunk("shell", json!({"kind": "snapshot", "snapshot": snapshot})),
+            )?;
+            assert_eq!(read_json(peer)?, json!({"_tag":"Ack","requestId":"shell"}));
+            Ok(())
+        };
+        send_snapshot(&mut peer, fixture["snapshot"].clone())?;
+        write_json(
+            &mut peer,
+            chunk(
+                "config",
+                json!({"type":"snapshot", "config":fixture["serverConfig"]}),
+            ),
+        )?;
+        assert_eq!(
+            read_json(&mut peer)?,
+            json!({"_tag":"Ack","requestId":"config"})
+        );
+        let view = current_view(&mut updates, |_| true).await?;
+        let controls = view.controls.context("controls should be visible")?;
+        assert_eq!(controls.thread_id.as_deref(), Some("selected"));
+
+        let press = |context: &str, control, thread: Option<&str>, held| {
+            commands.send(Input::Press {
+                context: context.to_owned(),
+                control,
+                thread: thread.map(str::to_owned),
+                held,
+            })
+        };
+        let tap = Duration::ZERO;
+        let selected = Some("selected");
+        let dispatch = "orchestration.dispatchCommand";
+
+        // A partial server frame forces the connection into another
+        // underlying read. The press must wake that read without a heartbeat
+        // or deadline; a missed wake fails on the peer's read timeout.
+        peer.get_mut().write_all(&[0x81])?;
+        press("model", Control::Model, selected, tap)?;
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-1",
+            dispatch,
+            json!({
+                "type":"thread.model-selection.set", "commandId":"<uuid>", "threadId":"selected",
+                "modelSelection":{"instanceId":"claudeAgent","model":"cinder","options":[
+                    {"id":"fastMode","value":true}, {"id":"effort","value":"medium"}
+                ]}
+            }),
+        );
+        // Complete the interrupted frame with an ignored diagnostic message.
+        let remainder = br#"{"_tag":"Pong"}"#;
+        peer.get_mut()
+            .write_all(&[u8::try_from(remainder.len())?])?;
+        peer.get_mut().write_all(remainder)?;
+        write_json(&mut peer, success("control-1", json!({"sequence":11})))?;
+        // Round-trip a frame so the reply is handled before the next press.
+        write_json(&mut peer, chunk("config", json!({"type":"ignored"})))?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "config");
+
+        // Accepted at sequence 11, but the shell still reports atlas: an
+        // Effort press now would resend atlas and undo the Model press.
+        press("effort", Control::Effort, selected, tap)?;
+        current_view(&mut updates, |view| {
+            feedback(view, "effort") == Some("Waiting")
+        })
+        .await?;
+        write_json(&mut peer, chunk("config", json!({"type":"ignored"})))?;
+        assert_eq!(
+            read_json(&mut peer)?,
+            json!({"_tag":"Ack","requestId":"config"}),
+            "Effort must not dispatch before the shell reports the new model"
+        );
+        let mut switched = fixture["snapshot"]["threads"][0].clone();
+        switched["modelSelection"] = json!({"instanceId":"claudeAgent","model":"cinder","options":[
+            {"id":"fastMode","value":true}, {"id":"effort","value":"medium"}
+        ]});
+        write_json(
+            &mut peer,
+            chunk(
+                "shell",
+                json!({"kind":"thread.updated", "sequence":11, "location":"active", "thread":switched}),
+            ),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "shell");
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.faces[1].label.contains("Cinder"))
+        })
+        .await?;
+
+        press("effort", Control::Effort, selected, tap)?;
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-2",
+            dispatch,
+            json!({
+                "type":"thread.model-selection.set", "commandId":"<uuid>", "threadId":"selected",
+                "modelSelection":{"instanceId":"claudeAgent","model":"cinder","options":[
+                    {"id":"fastMode","value":true}, {"id":"effort","value":"high"}
+                ]}
+            }),
+        );
+        write_json(&mut peer, success("control-2", json!({"sequence":12})))?;
+        // The owner switches the thread back to Atlas in T3 Code; Claude here
+        // has no Plan mode, and the Plan press below needs one.
+        write_json(
+            &mut peer,
+            chunk(
+                "shell",
+                json!({"kind":"thread.updated", "sequence":13, "location":"active", "thread":fixture["snapshot"]["threads"][0]}),
+            ),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "shell");
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.faces[1].label.contains("Atlas"))
+        })
+        .await?;
+
+        // A tap reviews "Continue." and a press held half a second reviews a
+        // restart; the second press within the review sends it.
+        let send = Control::Send(SendTemplate::Continue);
+        for (held_ms, intent, id) in [(499, "auto", "control-3"), (500, "restart", "control-4")] {
+            press("send", send, selected, Duration::from_millis(held_ms))?;
+            let view = current_view(&mut updates, |view| {
+                view.controls
+                    .as_ref()
+                    .is_some_and(|controls| controls.review.is_some())
+            })
+            .await?;
+            let Face::ControlReview(card) =
+                Face::for_key("send", Key::Send(SendTemplate::Continue), Some(&view))
+            else {
+                panic!("the first press shows the Send review");
+            };
+            assert_eq!(card.restart, intent == "restart");
+            assert_eq!(card.title, "Opened in T3 Code");
+            assert_eq!(card.text, "Continue.");
+            // Another send key shows its own face, not this key's review.
+            assert!(matches!(
+                Face::for_key("other send", Key::Send(SendTemplate::Continue), Some(&view)),
+                Face::Control(_)
+            ));
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            press("send", send, selected, Duration::from_millis(999 - held_ms))?;
+            let frame = read_json(&mut peer)?;
+            assert_request(
+                &frame,
+                id,
+                dispatch,
+                json!({
+                    "type":"message.dispatch", "commandId":"<uuid>", "messageId":"<uuid>", "threadId":"selected",
+                    "text":"Continue.", "createdBy":"user", "creationSource":"mobile", "attachments":[],
+                    "dispatchMode":{"type":"start_immediately"}, "deliveryIntent":intent
+                }),
+            );
+            assert_ne!(frame["payload"]["commandId"], frame["payload"]["messageId"]);
+            write_json(&mut peer, success(id, json!({"sequence":13})))?;
+            // Round-trip an incoming frame before pressing the same key again.
+            write_json(&mut peer, chunk("config", json!({"type":"ignored"})))?;
+            assert_eq!(read_json(&mut peer)?["requestId"], "config");
+            current_view(&mut updates, |view| {
+                view.controls
+                    .as_ref()
+                    .is_some_and(|controls| controls.review.is_none())
+            })
+            .await?;
+        }
+
+        press("plan", Control::Plan, selected, tap)?;
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-5",
+            dispatch,
+            json!({
+                "type":"thread.interaction-mode.set", "commandId":"<uuid>", "threadId":"selected", "interactionMode":"plan"
+            }),
+        );
+        let mut urgent = fixture["snapshot"]["threads"][1].clone();
+        urgent["opens"] = json!({"openedAt":1796296200000i64});
+        urgent["modelSelection"] = json!({"instanceId":"codex","model":"atlas"});
+        urgent["interactionMode"] = json!("plan");
+        write_json(
+            &mut peer,
+            chunk(
+                "shell",
+                json!({"kind":"thread.updated", "sequence":15, "location":"active", "thread":urgent}),
+            ),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "shell");
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.thread_id.as_deref() == Some("urgent"))
+        })
+        .await?;
+        press("plan", Control::Plan, Some("urgent"), tap)?;
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-6",
+            dispatch,
+            json!({
+                "type":"thread.interaction-mode.set", "commandId":"<uuid>", "threadId":"urgent", "interactionMode":"default"
+            }),
+        );
+        write_json(&mut peer, success("control-6", json!({"sequence":16})))?;
+        // A refusal for a request the plugin never sent flashes nothing.
+        let refused: Value = serde_json::from_str(REFUSED)?;
+        write_json(
+            &mut peer,
+            json!([
+                {"_tag":"Exit","requestId":"control-999","exit":refused},
+                chunk("config", json!({"type":"ignored"}))
+            ]),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "config");
+        assert!(
+            updates
+                .borrow()
+                .as_ref()
+                .and_then(|view| view.controls.as_ref())
+                .is_some_and(|controls| controls.feedback.is_empty())
+        );
+        write_json(
+            &mut peer,
+            json!({"_tag":"Exit","requestId":"control-5","exit":refused}),
+        )?;
+        let view = current_view(&mut updates, |view| feedback(view, "plan").is_some()).await?;
+        assert_eq!(
+            Face::for_key("plan", Key::Plan, Some(&view)),
+            Face::ControlResult("Read-only")
+        );
+        assert!(matches!(
+            Face::for_key("model", Key::Model, Some(&view)),
+            Face::Control(_)
+        ));
+
+        commands.send(Input::Select(ThreadLink {
+            environment_id: "test-environment".into(),
+            thread_id: "selected".into(),
+        }))?;
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.thread_id.as_deref() == selected)
+        })
+        .await?;
+        press("new", Control::New, selected, tap)?;
+        let actual = read_json(&mut peer)?;
+        assert_request(
+            &actual,
+            "control-7",
+            "orchestration.launchThread",
+            json!({
+                "commandId":"<uuid>", "creationSource":"mobile", "threadId":"<uuid>", "projectId":"project-focus",
+                "title":"New thread", "generateTitle":false,
+                "modelSelection":{"instanceId":"claudeAgent","model":"cinder"},
+                "runtimeMode":"approval-required", "interactionMode":"default", "workspaceStrategy":{"type":"root"}
+            }),
+        );
+        let new_thread = actual["payload"]["threadId"]
+            .as_str()
+            .context("new thread ID")?;
+        let mut row = fixture["snapshot"]["threads"][0].clone();
+        row["id"] = json!(new_thread);
+        row["opens"] = Value::Null;
+        write_json(
+            &mut peer,
+            json!([
+                chunk(
+                    "shell",
+                    json!({"kind":"thread.updated", "sequence":20, "location":"active", "thread":row})
+                ),
+                success("control-7", json!({"threadId":new_thread}))
+            ]),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "shell");
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-8",
+            dispatch,
+            json!({
+                "type":"thread.visit", "threadId":new_thread, "commandId":"<uuid>",
+                "visitedAt":"2026-12-03T10:00:00.000Z", "opened":true
+            }),
+        );
+        let link = tokio::time::timeout(TIMEOUT, opens.recv())
+            .await?
+            .context("the launched thread is opened")?;
+        assert_eq!(
+            link,
+            ThreadLink {
+                environment_id: "test-environment".into(),
+                thread_id: new_thread.into(),
+            }
+        );
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.thread_id.as_deref() == Some(new_thread))
+        })
+        .await?;
+
+        send_snapshot(
+            &mut peer,
+            json!({"threads":[], "projects":[], "snapshotSequence":21}),
+        )?;
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.thread_id.is_none())
+        })
+        .await?;
+        press("new", Control::New, None, tap)?;
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-9",
+            "projects.ensureScratch",
+            json!({}),
+        );
+        write_json(
+            &mut peer,
+            success("control-9", json!({"projectId":"scratch"})),
+        )?;
+        assert_request(
+            &read_json(&mut peer)?,
+            "control-10",
+            "orchestration.launchThread",
+            json!({
+                "commandId":"<uuid>", "creationSource":"mobile", "threadId":"<uuid>", "projectId":"scratch",
+                "title":"New thread", "generateTitle":false, "modelSelection":{"instanceId":"codex","model":"nova"},
+                "runtimeMode":"full-access", "interactionMode":"default", "workspaceStrategy":{"type":"root"}
+            }),
+        );
+
+        // No server activity is needed for the 1.2-second result face to
+        // expire.
+        current_view(&mut updates, |view| {
+            view.controls
+                .as_ref()
+                .is_some_and(|controls| controls.feedback.is_empty())
+        })
+        .await?;
+        Ok(())
+    }
 }

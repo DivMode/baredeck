@@ -1,9 +1,11 @@
-//! `com.divmode.t3code`: T3 Code's monitoring keys (counts, unseen, most
-//! urgent, overview and weekly limits) as an OpenAction plugin for BareDeck,
-//! drawn as BareDeck's core draws them today. It connects to T3 Code only
-//! while one of its keys is on the deck.
+//! `com.divmode.t3code`: T3 Code's keys as an OpenAction plugin for
+//! BareDeck, drawn as BareDeck's core draws them today: the monitoring keys
+//! (counts, unseen, most urgent, overview and weekly limits) and the control
+//! keys (new thread, model, effort, send and build or plan). It connects to
+//! T3 Code only while one of its keys is on the deck.
 
 mod config;
+mod controls;
 mod keys;
 mod protocol;
 mod render;
@@ -29,7 +31,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use keys::{Event, Places};
-use state::{Count, Key, Provider};
+use state::{Count, Key, Provider, SendTemplate};
 
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -65,6 +67,11 @@ async fn serve() -> ExitCode {
     openaction::register_action(Keyed::<UrgentSettings>::new(&events)).await;
     openaction::register_action(Keyed::<OverviewSettings>::new(&events)).await;
     openaction::register_action(Keyed::<WeeklySettings>::new(&events)).await;
+    openaction::register_action(Keyed::<NewSettings>::new(&events)).await;
+    openaction::register_action(Keyed::<ModelSettings>::new(&events)).await;
+    openaction::register_action(Keyed::<EffortSettings>::new(&events)).await;
+    openaction::register_action(Keyed::<SendSettings>::new(&events)).await;
+    openaction::register_action(Keyed::<PlanSettings>::new(&events)).await;
     set_global_event_handler(Box::leak(Box::new(Globals(events))));
     match openaction::run(args).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -259,6 +266,60 @@ impl Settings for WeeklySettings {
     const UUID: &'static str = "com.divmode.t3code.weekly";
     fn key(&self) -> Key {
         Key::WeeklyLimit(self.provider)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct NewSettings {}
+
+impl Settings for NewSettings {
+    const UUID: &'static str = "com.divmode.t3code.new";
+    fn key(&self) -> Key {
+        Key::New
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ModelSettings {}
+
+impl Settings for ModelSettings {
+    const UUID: &'static str = "com.divmode.t3code.model";
+    fn key(&self) -> Key {
+        Key::Model
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct EffortSettings {}
+
+impl Settings for EffortSettings {
+    const UUID: &'static str = "com.divmode.t3code.effort";
+    fn key(&self) -> Key {
+        Key::Effort
+    }
+}
+
+/// `com.divmode.t3code.send`: `template` is what it sends.
+#[derive(Default, Deserialize, Serialize)]
+struct SendSettings {
+    #[serde(default)]
+    template: SendTemplate,
+}
+
+impl Settings for SendSettings {
+    const UUID: &'static str = "com.divmode.t3code.send";
+    fn key(&self) -> Key {
+        Key::Send(self.template)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct PlanSettings {}
+
+impl Settings for PlanSettings {
+    const UUID: &'static str = "com.divmode.t3code.plan";
+    fn key(&self) -> Key {
+        Key::Plan
     }
 }
 

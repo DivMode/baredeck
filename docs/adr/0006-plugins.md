@@ -578,6 +578,8 @@ There were four ways to add integrations without growing the core:
   built-in keys (the golden test checks both), which the host reduces to the
   key by averaging. It connects only while one of its keys is on the deck and
   keeps only the issued token's SHA-256 and its time in the plugin state.
-  No default deck uses it yet: the built-in T3 Code keys, the controls among
-  them, stay in the core until the later steps of #59 move the controls and
-  switch the decks to it.
+  It also has the control actions (`new`, `model`, `effort`, `send` and
+  `plan`), drawn and sending exactly what the core's controls do, with a
+  press acting only on the thread whose face the key showed when it went
+  down. No default deck uses it yet: the built-in T3 Code keys stay in the
+  core until the last step of #59 switches the decks to it.

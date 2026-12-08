@@ -1,7 +1,9 @@
-//! The monitoring keys' faces, drawn as BareDeck's core draws them
-//! (`src/render.rs`), at the window preview's 216 pixels: BareDeck reduces a
-//! PNG three times the key's size by averaging each 3×3 block, so it stays
-//! sharp on the key. The golden test below keeps the two drawings the same.
+//! The keys' faces, drawn as BareDeck's core draws them (`src/render.rs`),
+//! at the window preview's 216 pixels: BareDeck reduces a PNG three times
+//! the key's size by averaging each 3×3 block, so it stays sharp on the key.
+//! The golden test below keeps the two drawings the same.
+
+mod controls;
 
 use anyhow::{Result, anyhow};
 use skrifa::{
@@ -105,6 +107,9 @@ impl Renderer {
                 self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
                 self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
             }
+            Face::Control(control) => self.control(&mut tile, control),
+            Face::ControlResult(label) => self.control_result(&mut tile, label),
+            Face::ControlReview(review) => self.control_review(&mut tile, review),
             Face::Working { working, waiting } if *waiting > 0 => {
                 self.panel(&mut tile, BLUE, Flash::Steady);
                 self.text(&mut tile, &working.to_string(), 32.0, (36, 34), 61.0, TEXT);
@@ -469,11 +474,204 @@ mod tests {
     use anyhow::Context;
 
     use super::*;
-    use crate::state::Weekly;
+    use crate::{
+        controls::{Badge, ControlFace, Cue, Icon, ReviewFace, ULTRATHINK_COLORS},
+        state::Weekly,
+    };
 
-    /// The golden faces, made once by BareDeck's core renderer: every
-    /// monitoring face and, for a blinking one, its blink frame as
-    /// `<name>-blink.png`. The core's `render.rs` tests hold the same list.
+    /// A control face: `icon` and `label`, with nothing else shown.
+    fn control(icon: Icon, label: &str) -> ControlFace {
+        ControlFace {
+            icon,
+            label: label.to_owned(),
+            color: None,
+            disabled: None,
+            cue: None,
+            active: false,
+            ultrathink: false,
+            badge: None,
+        }
+    }
+
+    /// Every control face's parts, the result flashes and the Send review.
+    /// The core's `render.rs` tests hold the same list.
+    fn control_goldens() -> Vec<(&'static str, Face)> {
+        let codex = [47, 157, 234];
+        let palette = [[100, 143, 253], [173, 123, 249], [139, 132, 251]];
+        let review = |title: &str, text, restart| {
+            Face::ControlReview(ReviewFace {
+                title: title.to_owned(),
+                text,
+                restart,
+            })
+        };
+        let mut faces = vec![
+            ("control-new", control(Icon::Compose, "")),
+            (
+                "control-new-unavailable",
+                ControlFace {
+                    disabled: Some("No scratch project"),
+                    ..control(Icon::Compose, "")
+                },
+            ),
+            (
+                "control-model-codex",
+                ControlFace {
+                    color: Some(codex),
+                    cue: Some(Cue::Models(3, 1)),
+                    badge: Some(Badge {
+                        initials: "CO".to_owned(),
+                        accent: Some(codex),
+                    }),
+                    ..control(Icon::Codex, "Atlas 6")
+                },
+            ),
+            (
+                "control-model-claude",
+                ControlFace {
+                    color: Some([217, 119, 87]),
+                    cue: Some(Cue::Models(3, 0)),
+                    ..control(Icon::Claude, "Cinder 4")
+                },
+            ),
+            (
+                "control-model-second-instance",
+                ControlFace {
+                    color: Some([76, 155, 255]),
+                    badge: Some(Badge {
+                        initials: "WO".to_owned(),
+                        accent: None,
+                    }),
+                    ..control(Icon::Codex, "Nova 5")
+                },
+            ),
+            (
+                "control-model-initials",
+                ControlFace {
+                    color: Some([91, 135, 191]),
+                    cue: Some(Cue::Models(10, 9)),
+                    ..control(Icon::Initials("AG".to_owned()), "Gemini 3 Pro")
+                },
+            ),
+            (
+                "control-model-two-lines",
+                control(Icon::Model, "Claude Opus 4.5 Extended Thinking"),
+            ),
+            (
+                "control-model-no-thread",
+                ControlFace {
+                    disabled: Some("No thread"),
+                    ..control(Icon::Model, "Model")
+                },
+            ),
+            (
+                "control-effort-medium",
+                ControlFace {
+                    color: Some([173, 123, 249]),
+                    cue: Some(Cue::Efforts(3, 1, palette)),
+                    ..control(Icon::Effort, "Medium")
+                },
+            ),
+            (
+                "control-effort-ultrathink",
+                ControlFace {
+                    cue: Some(Cue::Efforts(3, 2, ULTRATHINK_COLORS)),
+                    ultrathink: true,
+                    ..control(Icon::Effort, "Ultrathink")
+                },
+            ),
+            (
+                "control-effort-none",
+                ControlFace {
+                    disabled: Some("No effort"),
+                    ..control(Icon::Effort, "Effort")
+                },
+            ),
+            ("control-send", control(Icon::Spark, "Continue")),
+            (
+                "control-send-ultrathink",
+                ControlFace {
+                    ultrathink: true,
+                    ..control(Icon::Spark, "Continue")
+                },
+            ),
+            (
+                "control-send-update",
+                ControlFace {
+                    disabled: Some("Update T3 Code"),
+                    ..control(Icon::Spark, "Continue")
+                },
+            ),
+            ("control-plan-build", control(Icon::Build, "Build")),
+            (
+                "control-plan-plan",
+                ControlFace {
+                    active: true,
+                    ..control(Icon::Plan, "Plan")
+                },
+            ),
+            (
+                "control-plan-unavailable",
+                ControlFace {
+                    active: true,
+                    disabled: Some("No plan mode"),
+                    ..control(Icon::Plan, "Plan")
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(name, face)| (name, Face::Control(face)))
+        .collect::<Vec<_>>();
+        faces.extend([
+            (
+                "result-thread-changed",
+                Face::ControlResult("Thread changed"),
+            ),
+            ("result-no-thread", Face::ControlResult("No thread")),
+            ("result-no-models", Face::ControlResult("No models")),
+            ("result-no-effort", Face::ControlResult("No effort")),
+            ("result-no-plan-mode", Face::ControlResult("No plan mode")),
+            (
+                "result-no-scratch-project",
+                Face::ControlResult("No scratch project"),
+            ),
+            (
+                "result-no-default-model",
+                Face::ControlResult("No default model"),
+            ),
+            ("result-update", Face::ControlResult("Update T3 Code")),
+            ("result-waiting", Face::ControlResult("Waiting")),
+            ("result-read-only", Face::ControlResult("Read-only")),
+            ("result-failed", Face::ControlResult("Failed")),
+            ("result-timed-out", Face::ControlResult("Timed out")),
+            (
+                "review-send",
+                review("Opened in T3 Code", "Continue.", false),
+            ),
+            (
+                "review-restart",
+                review("Opened in T3 Code", "Continue.", true),
+            ),
+            (
+                "review-ultrathink",
+                review("Opened in T3 Code", "Ultrathink:\nContinue.", false),
+            ),
+            (
+                "review-long-title",
+                review(
+                    "Fix the flaky login test that fails on CI",
+                    "Continue.",
+                    false,
+                ),
+            ),
+        ]);
+        faces
+    }
+
+    /// The golden faces: every monitoring face, made once by BareDeck's core
+    /// renderer, and, for a blinking one, its blink frame as
+    /// `<name>-blink.png`; then the control faces, made by this renderer.
+    /// The core's `render.rs` tests hold the same list.
     fn goldens() -> Vec<(&'static str, Face)> {
         let weekly = |left, reset: Option<&str>, stale| {
             Some(Weekly {
@@ -611,15 +809,18 @@ mod tests {
                 Face::WeeklyTrouble(Provider::ClaudeAgent, Trouble::Down),
             ),
         ]
+        .into_iter()
+        .chain(control_goldens())
+        .collect()
     }
 
     fn rgba(png: &[u8]) -> Result<image::RgbaImage> {
         Ok(image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8())
     }
 
-    /// Every face the plugin draws is, pixel for pixel, the one BareDeck's
-    /// core drew when the goldens were made, so moving the keys into the
-    /// plugin changes nothing on the deck.
+    /// Every face the plugin draws is, pixel for pixel, its golden, which
+    /// BareDeck's core draws too (`src/render.rs`), so moving the keys into
+    /// the plugin changes nothing on the deck.
     #[test]
     fn every_face_matches_its_golden_pixel_for_pixel() -> Result<()> {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden");

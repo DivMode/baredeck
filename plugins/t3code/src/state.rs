@@ -1,5 +1,6 @@
-//! What the monitoring keys show, from T3 Code's shell and server config, as
-//! BareDeck's core works it out (`src/state.rs`, `View` and `Face`).
+//! What the keys show, from T3 Code's shell and server config, as BareDeck's
+//! core works it out (`src/state.rs`, `View`, `Face` and
+//! `control_candidates`).
 
 use std::{
     cmp::Reverse,
@@ -9,8 +10,12 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{
-    AccountIdentity, Limits, ProviderStatus, ServerConfig, Stamp, Status, Thread, Window,
+use crate::{
+    controls::{Control, ControlFace, ControlView, ReviewFace},
+    protocol::{
+        AccountIdentity, Capabilities, Limits, ProviderStatus, ServerConfig, Stamp, Status, Thread,
+        Window,
+    },
 };
 
 /// What a count key counts (the core's `config::Count`).
@@ -33,6 +38,14 @@ pub enum Provider {
     ClaudeAgent,
 }
 
+/// What a send key sends (the core's `config::SendTemplate`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SendTemplate {
+    #[default]
+    Continue,
+}
+
 /// One of the plugin's keys: an action, with its settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -41,6 +54,11 @@ pub enum Key {
     MostUrgent,
     Overview,
     WeeklyLimit(Provider),
+    New,
+    Model,
+    Effort,
+    Send(SendTemplate),
+    Plan,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,6 +111,8 @@ pub struct View {
     pub claude_weekly: Option<Weekly>,
     pub codex_trouble: Option<Trouble>,
     pub claude_trouble: Option<Trouble>,
+    /// What the control keys show, while one is on the deck.
+    pub controls: Option<ControlView>,
 }
 
 impl View {
@@ -222,7 +242,7 @@ impl View {
 
             if unseen {
                 let order = (
-                    Reverse(completed.unwrap_or(thread.updated_at)),
+                    Reverse(completed.unwrap_or(thread.updated_at.stamp)),
                     thread.id.as_str(),
                 );
                 let state = if failed {
@@ -245,9 +265,9 @@ impl View {
             });
             if let Some(state) = attention {
                 let recency = if active {
-                    active_since(thread).unwrap_or(thread.updated_at)
+                    active_since(thread).unwrap_or(thread.updated_at.stamp)
                 } else {
-                    thread.updated_at
+                    thread.updated_at.stamp
                 };
                 let order = (
                     attention_rank(
@@ -309,6 +329,98 @@ fn attention_rank(state: Attention, completion: Completion) -> u8 {
     }
 }
 
+// Turnkey (MIT), src/core/board.ts and src/core/t3/shell.ts. The controls
+// follow its selection and board order independently of the monitoring tiles.
+pub struct ControlCandidates<'a> {
+    pub preferred: Option<&'a Thread>,
+    pub opened: Option<(&'a Thread, Stamp)>,
+    pub desktop_opened: Option<(&'a Thread, Stamp)>,
+    pub fallback: Option<&'a Thread>,
+    pub wake: Option<Stamp>,
+}
+
+pub fn control_candidates<'a>(
+    threads: &'a BTreeMap<String, Thread>,
+    capabilities: &Capabilities,
+    preferred: Option<&str>,
+    now: Stamp,
+    is_visit_echo: impl Fn(&str) -> bool,
+) -> ControlCandidates<'a> {
+    let lifted = lifted_requests(threads);
+    let mut selected = None;
+    let mut opened = None;
+    let mut desktop_opened = None;
+    let mut fallback = None;
+    let mut wake = None;
+    for thread in threads.values() {
+        if thread.archived_at.is_some()
+            || thread.deleted_at.is_some()
+            || subagent(thread)
+            || (capabilities.thread_settlement
+                && thread.settled_override.as_deref() == Some("settled"))
+        {
+            continue;
+        }
+        let child = lifted.get(thread.id.as_str()).copied();
+        if capabilities.thread_snooze
+            && child.is_none()
+            && thread.pending_runtime_request.is_none()
+            && snoozed(thread, now, child, Some(thread.status))
+        {
+            wake = wake.into_iter().chain(thread.snoozed_until).min();
+            continue;
+        }
+        if preferred == Some(thread.id.as_str()) {
+            selected = Some(thread);
+        }
+        if let Some(at) = thread.opened_at() {
+            if opened.is_none_or(|(_, best)| at > best) {
+                opened = Some((thread, at));
+            }
+            if !is_visit_echo(&thread.id) && desktop_opened.is_none_or(|(_, best)| at > best) {
+                desktop_opened = Some((thread, at));
+            }
+        }
+        let runtime = runtime_status(thread);
+        let blocker = [own_request(thread, runtime), child].into_iter().flatten();
+        let visit = completion(thread).zip(thread.last_visited_at);
+        let unseen = visit.is_some_and(|(end, visit)| end > visit);
+        let rank = blocker
+            .map(|state| attention_rank(state, Completion::Seen))
+            .min()
+            .unwrap_or_else(|| match runtime {
+                Some(Status::Preparing | Status::Starting | Status::Running | Status::Waiting) => 2,
+                Some(Status::Queued) => 3,
+                Some(Status::Idle) if held_by_background(thread) => 3,
+                Some(Status::Failed) if visit.is_none_or(|(end, visit)| end > visit) => 4,
+                _ if unseen
+                    && matches!(
+                        thread.status,
+                        Status::Completed | Status::Interrupted | Status::Cancelled
+                    ) =>
+                {
+                    4
+                }
+                _ => 5,
+            });
+        let recency = runtime
+            .filter(|status| status.active())
+            .and_then(|_| active_since(thread))
+            .unwrap_or(thread.updated_at.stamp);
+        let order = (rank, Reverse(recency), thread.id.as_str());
+        if fallback.as_ref().is_none_or(|(best, _)| order < *best) {
+            fallback = Some((order, thread));
+        }
+    }
+    ControlCandidates {
+        preferred: selected,
+        opened,
+        desktop_opened,
+        fallback: fallback.map(|(_, thread)| thread),
+        wake,
+    }
+}
+
 fn subagent(thread: &Thread) -> bool {
     thread.lineage.relationship_to_parent.as_deref() == Some("subagent")
 }
@@ -341,7 +453,7 @@ fn completion(thread: &Thread) -> Option<Stamp> {
     thread.latest_run_id.as_ref()?;
     thread
         .latest_run_completed_at
-        .unwrap_or_else(|| thread.status.terminal().then_some(thread.updated_at))
+        .unwrap_or_else(|| thread.status.terminal().then_some(thread.updated_at.stamp))
 }
 
 fn active_since(thread: &Thread) -> Option<Stamp> {
@@ -460,9 +572,9 @@ fn snoozed(thread: &Thread, now: Stamp, lifted: Option<Attention>, status: Optio
         && (status != Some(Status::Failed)
             || thread.snoozed_at.is_some_and(|start| {
                 let failure = if thread.status == Status::Failed {
-                    completion(thread).unwrap_or(thread.updated_at)
+                    completion(thread).unwrap_or(thread.updated_at.stamp)
                 } else {
-                    thread.updated_at
+                    thread.updated_at.stamp
                 };
                 failure <= start
             }))
@@ -791,7 +903,7 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
     }
 }
 
-/// What a key shows: the core's `state::Face` for the monitoring keys.
+/// What a key shows: the core's `state::Face` for the T3 Code keys.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Face {
     /// Not connected to T3 Code, for whatever reason: not yet, no settings,
@@ -812,13 +924,34 @@ pub enum Face {
     },
     Weekly(Provider, Option<Weekly>),
     WeeklyTrouble(Provider, Trouble),
+    Control(ControlFace),
+    ControlResult(&'static str),
+    ControlReview(ReviewFace),
 }
 
 impl Face {
-    pub fn for_key(key: Key, view: Option<&View>) -> Self {
+    /// What the key `context`, a `key`, shows while T3 Code shows `view`.
+    pub fn for_key(context: &str, key: Key, view: Option<&View>) -> Self {
         let Some(view) = view else {
             return Self::Offline;
         };
+        if let Some(control) = Control::for_key(key) {
+            let Some(controls) = &view.controls else {
+                return Self::Offline;
+            };
+            // Only a send key reviews; a review left from a send key whose
+            // settings changed is not another key's.
+            if matches!(key, Key::Send(_))
+                && let Some((slot, review)) = &controls.review
+                && slot == context
+            {
+                return Self::ControlReview(review.clone());
+            }
+            return controls.feedback.get(context).copied().map_or_else(
+                || Self::Control(controls.faces[control.index()].clone()),
+                Self::ControlResult,
+            );
+        }
         match key {
             Key::Count(Count::Working) => Self::Working {
                 working: view.working,
@@ -859,6 +992,13 @@ impl Face {
                     || Self::Weekly(provider, weekly.clone()),
                     |trouble| Self::WeeklyTrouble(provider, trouble),
                 )
+            }
+            #[expect(
+                clippy::unreachable,
+                reason = "Control::for_key returns a control for each of these keys, handled above"
+            )]
+            Key::New | Key::Model | Key::Effort | Key::Send(_) | Key::Plan => {
+                unreachable!("handled by control faces")
             }
         }
     }

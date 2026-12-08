@@ -3,13 +3,15 @@
 //! plugin-wide settings can be used, as BareDeck's core does (`t3::wanted`),
 //! and drops the connection when the last key goes. Each key is sent its
 //! face only when the face changes, and a press acts on what the face it was
-//! last sent shows.
+//! last sent shows: a control key, on the thread its face was drawn for when
+//! the key went down.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     future,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 use serde_json::{Map, Value};
@@ -17,9 +19,10 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{
     config::{self, Config},
+    controls::Control,
     render::{Phase, Renderer},
     state::{Face, Key, View},
-    t3::{self, Connection, Input, UsageLimits},
+    t3::{self, Connection, Controls, Input, ThreadLink, UsageLimits},
     token::{Issued, Tokens},
 };
 
@@ -74,11 +77,17 @@ enum Target {
     Open { environment: String, thread: String },
     /// Asks T3 Code to rescan the usage limits.
     Refresh,
+    /// A control key, and the thread its face was drawn for.
+    Control(Control, Option<String>),
 }
 
-/// What the plugin connects to T3 Code for: its settings, and whether a
-/// weekly-limit key is shown.
-type Wanted = (Config, UsageLimits);
+/// What the plugin connects to T3 Code for: its settings, whether a
+/// weekly-limit key is shown, and whether a control key is.
+type Wanted = (Config, UsageLimits, Controls);
+
+/// A key down now: when it went down, and for a control key the control and
+/// the thread its face showed then.
+type Down = (Instant, Option<(Control, Option<String>)>);
 
 pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: Places) {
     let renderer = match Renderer::new() {
@@ -101,7 +110,7 @@ pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: 
         shown: BTreeMap::new(),
         blinking: BTreeSet::new(),
         targets: BTreeMap::new(),
-        pressed: BTreeSet::new(),
+        pressed: BTreeMap::new(),
         told: None,
     };
     loop {
@@ -113,7 +122,11 @@ pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: 
                 Some(event) => plugin.handle(event).await,
                 None => break,
             },
-            () = changed(plugin.connection.as_mut()) => {}
+            heard = hear(plugin.connection.as_mut()) => {
+                if let Some(launched) = heard {
+                    plugin.host.open(&thread_url(&launched)).await;
+                }
+            }
             Some(token) = issued.recv() => plugin.host.keep(config::keep(&token)).await,
         }
         plugin.follow();
@@ -121,17 +134,32 @@ pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: 
     }
 }
 
-/// Waits for the connection's view to change; forever while there is none.
-async fn changed(connection: Option<&mut (Wanted, Connection)>) {
-    // Its thread ends only once the connection is dropped.
-    match connection {
-        Some((_, connection)) => {
-            if connection.views.changed().await.is_err() {
-                future::pending().await
+/// Waits for the connection's view to change, or for a thread the New key
+/// launched, to open; forever while there is no connection.
+async fn hear(connection: Option<&mut (Wanted, Connection)>) -> Option<ThreadLink> {
+    let Some((_, connection)) = connection else {
+        return future::pending().await;
+    };
+    tokio::select! {
+        changed = connection.views.changed() => {
+            // Its thread ends only once the connection is dropped.
+            if changed.is_err() {
+                future::pending::<()>().await;
             }
+            None
         }
-        None => future::pending().await,
+        Some(launched) = connection.opens.recv() => Some(launched),
     }
+}
+
+/// The link T3 Code's desktop app opens a thread with.
+fn thread_url(link: &ThreadLink) -> String {
+    // Turnkey (MIT), src/core/commands.ts. The desktop handles this link.
+    format!(
+        "t3code://threads/{}/{}",
+        t3::url_component(&link.environment_id),
+        t3::url_component(&link.thread_id)
+    )
 }
 
 struct Plugin<H> {
@@ -153,7 +181,7 @@ struct Plugin<H> {
     /// What a press on each key does, as the face it was last sent shows.
     targets: BTreeMap<String, Target>,
     /// The keys down now.
-    pressed: BTreeSet<String>,
+    pressed: BTreeMap<String, Down>,
     /// The settings' problem last told, so it is told once.
     told: Option<String>,
 }
@@ -174,27 +202,48 @@ impl<H: Host> Plugin<H> {
                 self.pressed.remove(&context);
             }
             Event::Down { context } => {
-                self.pressed.insert(context.clone());
+                let target = self.targets.get(&context).cloned();
+                let control = match &target {
+                    Some(Target::Control(control, thread)) => Some((*control, thread.clone())),
+                    _ => None,
+                };
+                self.pressed.insert(context, (Instant::now(), control));
                 if let Some(Target::Open {
                     environment,
                     thread,
-                }) = self.targets.get(&context)
+                }) = target
                 {
-                    // Turnkey (MIT), src/core/commands.ts. The desktop
-                    // handles this link.
-                    let url = format!(
-                        "t3code://threads/{}/{}",
-                        t3::url_component(environment),
-                        t3::url_component(thread)
-                    );
-                    self.host.open(&url).await;
+                    let link = ThreadLink {
+                        environment_id: environment,
+                        thread_id: thread,
+                    };
+                    self.host.open(&thread_url(&link)).await;
+                    if let Some((_, connection)) = &self.connection {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the thread opens either way; selecting it for the controls is extra"
+                        )]
+                        let _ = connection.commands.send(Input::Select(link));
+                    }
                 }
             }
             Event::Up { context } => {
-                if self.pressed.remove(&context)
-                    && self.targets.get(&context) == Some(&Target::Refresh)
+                let Some((down, control)) = self.pressed.remove(&context) else {
+                    return;
+                };
+                let input = match control {
+                    Some((control, thread)) => Some(Input::Press {
+                        context,
+                        control,
+                        thread,
+                        held: down.elapsed(),
+                    }),
+                    None => (self.targets.get(&context) == Some(&Target::Refresh))
+                        .then_some(Input::Refresh),
+                };
+                if let Some(input) = input
                     && let Some((_, connection)) = &self.connection
-                    && let Err(error) = connection.commands.send(Input::Refresh)
+                    && let Err(error) = connection.commands.send(input)
                 {
                     eprintln!("{error:#}");
                 }
@@ -223,9 +272,9 @@ impl<H: Host> Plugin<H> {
     }
 
     /// Connects to T3 Code while a key is on the deck and the settings can
-    /// be used, connecting again when they or the usage limits' subscription
-    /// change; otherwise drops the connection, which ends its thread and
-    /// closes its socket.
+    /// be used, connecting again when they, the usage limits' subscription
+    /// or the controls change; otherwise drops the connection, which ends
+    /// its thread and closes its socket.
     fn follow(&mut self) {
         let limits = if self
             .keys
@@ -236,9 +285,18 @@ impl<H: Host> Plugin<H> {
         } else {
             UsageLimits::Hidden
         };
+        let controls = if self
+            .keys
+            .values()
+            .any(|key| Control::for_key(*key).is_some())
+        {
+            Controls::Shown
+        } else {
+            Controls::Hidden
+        };
         let wanted = match (&self.config, &self.tokens) {
             (Some(Ok(config)), Some(tokens)) if !self.keys.is_empty() => {
-                Some(((config.clone(), limits), tokens))
+                Some(((config.clone(), limits, controls), tokens))
             }
             _ => None,
         };
@@ -247,16 +305,17 @@ impl<H: Host> Plugin<H> {
             return;
         }
         self.connection = None;
-        let Some(((config, limits), tokens)) = wanted else {
+        let Some(((config, limits, controls), tokens)) = wanted else {
             return;
         };
         match t3::watch(
             config.clone(),
             limits,
+            controls,
             self.places.runtime_file.clone(),
             Arc::clone(tokens),
         ) {
-            Ok(connection) => self.connection = Some(((config, limits), connection)),
+            Ok(connection) => self.connection = Some(((config, limits, controls), connection)),
             Err(error) => eprintln!("Could not connect to T3 Code: {error:#}"),
         }
     }
@@ -271,7 +330,7 @@ impl<H: Host> Plugin<H> {
         let changed: Vec<(String, Face)> = self
             .keys
             .iter()
-            .map(|(context, key)| (context.clone(), Face::for_key(*key, view.as_ref())))
+            .map(|(context, key)| (context.clone(), Face::for_key(context, *key, view.as_ref())))
             .filter(|(context, face)| self.shown.get(context) != Some(face))
             .collect();
         // A key whose face can't be drawn keeps its face, and its target.
@@ -335,6 +394,11 @@ fn target(key: Key, view: Option<&View>) -> Option<Target> {
         }),
         Key::WeeklyLimit(_) => Some(Target::Refresh),
         Key::Count(_) | Key::Overview => None,
+        Key::New | Key::Model | Key::Effort | Key::Send(_) | Key::Plan => {
+            let control = Control::for_key(key)?;
+            let controls = view.controls.as_ref()?;
+            Some(Target::Control(control, controls.thread_id.clone()))
+        }
     }
 }
 
@@ -356,6 +420,7 @@ mod tests {
     use super::{Event, Host, Places, run};
     use crate::{
         config,
+        controls::{ControlFace, Icon},
         render::{Phase, Renderer},
         state::{Attention, Face, Key},
         testing::{FakeT3, ISSUED, TIMEOUT, issued, scratch, write_token},
@@ -693,6 +758,98 @@ mod tests {
                 .await?,
             Record::Open("t3code://threads/test-environment/thread-a".to_owned())
         );
+        Ok(())
+    }
+
+    /// A control face with `icon` and `label` and nothing else.
+    fn control_face(icon: Icon, label: &str) -> ControlFace {
+        ControlFace {
+            icon,
+            label: label.to_owned(),
+            color: None,
+            disabled: None,
+            cue: None,
+            active: false,
+            ultrathink: false,
+            badge: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_control_press_acts_only_on_the_thread_its_published_face_showed() -> Result<()> {
+        let (directory, t3) = scratch("guard")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &token_file, None)?);
+        plugin.tell(appear("plan", Key::Plan));
+        let press = |plugin: &Plugin| {
+            plugin.tell(Event::Down {
+                context: "plan".to_owned(),
+            });
+            plugin.tell(Event::Up {
+                context: "plan".to_owned(),
+            });
+        };
+        let renderer = Renderer::new()?;
+        let png = |face: &Face| renderer.png_bytes(face, Phase::Normal);
+        let image =
+            |face: &Face| -> Result<Record> { Ok(Record::Image("plan".to_owned(), png(face)?)) };
+        // Thread A, "selected", builds; thread B, "urgent", plans.
+        let on_a = image(&Face::Control(control_face(Icon::Build, "Build")))?;
+        let on_b = image(&Face::Control(ControlFace {
+            active: true,
+            ..control_face(Icon::Plan, "Plan")
+        }))?;
+        let changed = image(&Face::ControlResult("Thread changed"))?;
+
+        let mut peer = received(&mut fake.sockets).await?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/controls.json"))?;
+        chunk(
+            &mut peer,
+            "shell",
+            json!({ "kind": "snapshot", "snapshot": fixture["snapshot"] }),
+        )?;
+        chunk(
+            &mut peer,
+            "config",
+            json!({ "type": "snapshot", "config": fixture["serverConfig"] }),
+        )?;
+        plugin.next(|record| *record == on_a).await?;
+
+        // T3 Code's desktop opens B, and the board moves to it before the
+        // plugin publishes B's face: the connection publishes a view before
+        // it reads the next frame, so the second Ack comes after it. Nothing
+        // here yields to the plugin until the press is sent.
+        let mut urgent = fixture["snapshot"]["threads"][1].clone();
+        urgent["opens"] = json!({ "openedAt": 1796296200000i64 });
+        urgent["modelSelection"] = json!({ "instanceId": "codex", "model": "atlas" });
+        chunk(
+            &mut peer,
+            "shell",
+            json!({ "kind": "thread.updated", "sequence": 11, "location": "active", "thread": urgent }),
+        )?;
+        chunk(&mut peer, "config", json!({ "type": "ignored" }))?;
+        press(&plugin);
+        plugin.next(|record| *record == changed).await?;
+        // The press sent nothing: the next frame is the Ack of this chunk.
+        chunk(&mut peer, "config", json!({ "type": "ignored" }))?;
+
+        // Once B's face is back on the key, the same press acts on B.
+        plugin.next(|record| *record == on_b).await?;
+        press(&plugin);
+        // Read off the runtime, which the plugin needs to handle the press.
+        let request = tokio::task::spawn_blocking(move || read_json(&mut peer)).await??;
+        assert_eq!(request["tag"], "orchestration.dispatchCommand");
+        assert_eq!(
+            request["payload"]["type"], "thread.interaction-mode.set",
+            "{request}"
+        );
+        assert_eq!(request["payload"]["threadId"], "urgent");
+        assert_eq!(request["payload"]["interactionMode"], "default");
         Ok(())
     }
 }
