@@ -88,8 +88,7 @@ There were four ways to add integrations without growing the core:
      system, whichever deck file is open. That is the folder beside the
      default deck.toml (`window::default_config`).
    - It reads them on a background thread, never on the deck's loop or the
-     window's thread (ADR 0004 decision 1); only the `preview` command reads
-     them directly.
+     window's thread (ADR 0004 decision 1).
    - It reads the manifests of the plugins deck.toml's actions name, falling
      back to the other folders only as the amendment below describes, each
      time the deck is given a config (decision 1's amendment). Apart from

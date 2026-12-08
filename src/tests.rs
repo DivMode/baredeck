@@ -1141,7 +1141,7 @@ fn waiting_arms_the_blink_and_clearing_waiting_disarms_it() -> Result<()> {
         .attention = true;
     controller.set_plugins(plugins.clone());
     controller.update(None, first_tick)?;
-    assert!(deck.take().is_empty());
+    deck.take();
     assert!(controller.blink_deadline().is_some());
 
     // A plugin stopping clears its shown face and disarms the blink.

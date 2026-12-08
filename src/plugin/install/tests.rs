@@ -904,7 +904,12 @@ fn a_plugin_installs_with_its_program_runnable_and_where_it_came_from() -> Resul
         .as_str()
         .context("installed is not a string")
         .and_then(rfc3339_seconds)?;
-    let now = i64::try_from(now_seconds())?;
+    // The test reads the clock itself, so a broken `now_seconds` can't agree with it.
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs(),
+    )?;
     assert!(now.abs_diff(installed) < 60);
     // BareDeck finds it as it finds any plugin.
     let plugin = read_plugin("com.example.net", &folder)?;
