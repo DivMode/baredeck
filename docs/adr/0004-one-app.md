@@ -6,6 +6,11 @@
 - Supersedes: ADR 0002 decisions 4, 7, 8 and 11, the runtime half of
   decision 2, and the 500 ms reload as the window's way to reach the deck
   (decision 6); ADR 0003 decision 4's restart rule.
+- Amended: 2026-12-08, T3 Code moved into its plugin (#59; ADR 0006
+  decision 8): the deck's state no longer says whether T3 Code is connected,
+  and the menu's status line speaks only of the deck, for example "Deck
+  running", "Stream Deck unplugged", "Deck stopped" or "deck.toml has a
+  problem".
 
 ## Context
 

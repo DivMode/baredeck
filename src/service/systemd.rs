@@ -200,7 +200,7 @@ mod tests {
         let deck = Path::new("/home/me/deck.toml");
         let old = "# Written by baredeck service install; baredeck service uninstall removes it.
 [Unit]
-Description=BareDeck: Stream Deck host
+Description=BareDeck: T3 Code on a Stream Deck
 
 [Service]
 ExecStart=\"/home/me/.cargo/bin/baredeck\" run --config \"/home/me/deck.toml\"
