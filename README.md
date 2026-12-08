@@ -773,6 +773,16 @@ so a plugin that keeps restarting doesn't issue one each time; after that,
 one T3 Code revoked or let expire is replaced. Delete the file to have a new token issued at once.
 A token file that is a symbolic link is never replaced.
 
+When the plugin cannot connect, every key shows `T3` with a second line
+saying why; the full message is in the plugin's log
+(`plugin-state/com.divmode.t3code.log`):
+
+- **`NOT RUNNING`** — T3 Code isn't running (no `origin` is set and its runtime file is missing). Start T3 Code.
+- **`OPEN T3 CODE`** — T3 Code's `t3` command isn't installed yet. Open T3 Code once so BareDeck can issue a token.
+- **`BAD TOKEN`** — T3 Code rejected the token, and either the plugin won't replace it yet (it issued that token less than a day ago, or the token file is a symbolic link, which is never replaced) or the token it just issued was rejected too; or the token file can't be used (it can't be opened or read, isn't private to its owner (mode 0600), or is empty or invalid). Delete the token file to have a new one issued, or fix its permissions or whatever manages the link.
+- **`SETTINGS`** — the plugin's settings in `deck.toml` cannot be used (for example, a missing or relative `token_file`, or a non-loopback `origin`). Fix the plugin's settings.
+- **`OFFLINE`** — connecting, or another connection failure. Check the plugin's log.
+
 ## Development
 
 `just check` runs what CI runs: formatting, Clippy with warnings as errors,

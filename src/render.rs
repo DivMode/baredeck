@@ -1472,6 +1472,9 @@ mod tests {
     /// The T3 Code plugin draws these faces with its own copy of this
     /// renderer, checked against the same goldens; this keeps the core's
     /// drawing from drifting from them until the core's T3 Code keys go.
+    /// The folder may also hold faces the core does not draw (such as the
+    /// plugin's offline reason faces); the plugin's own golden test checks
+    /// the whole folder.
     #[test]
     fn t3_code_faces_match_the_t3code_plugins_goldens() -> Result<()> {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/t3code/tests/golden");
@@ -1479,7 +1482,6 @@ mod tests {
         let rgba = |png: &[u8]| -> Result<image::RgbaImage> {
             Ok(image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8())
         };
-        let mut checked = std::collections::BTreeSet::new();
         for (name, face) in t3code_goldens() {
             let mut frames = vec![(name.to_owned(), Phase::Normal)];
             if face.blinks() {
@@ -1490,13 +1492,8 @@ mod tests {
                     .with_context(|| format!("read the golden {file}.png"))?;
                 let drawn = rgba(&renderer.png_bytes(&face, phase, PREVIEW_SCALE)?)?;
                 assert!(drawn.as_raw() == rgba(&golden)?.as_raw(), "{file} differs");
-                checked.insert(format!("{file}.png"));
             }
         }
-        let present: std::collections::BTreeSet<String> = std::fs::read_dir(&folder)?
-            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<_>>()?;
-        assert_eq!(present, checked);
         Ok(())
     }
 }

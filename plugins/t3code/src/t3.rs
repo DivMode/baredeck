@@ -8,6 +8,7 @@
 mod control_rpc;
 
 use std::{
+    fmt,
     fs::File,
     io::{self, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
@@ -33,8 +34,8 @@ use crate::{
     config::Config,
     controls::{Board, Control},
     protocol::{ConfigItem, ServerConfig, Shell, ShellItem, Stamp},
-    state::View,
-    token::{Rejected, Tokens},
+    state::{Offline, View},
+    token::{BadToken, NoT3, Rejected, Tokens},
 };
 use control_rpc::ControlSession;
 
@@ -239,8 +240,8 @@ impl Drop for Commands {
 /// The connection to T3 Code. Dropping it ends its thread and closes its
 /// socket.
 pub struct Connection {
-    /// What T3 Code shows now; `None` while it is not connected.
-    pub views: watch::Receiver<Option<View>>,
+    /// What T3 Code shows now, or why it is offline.
+    pub views: watch::Receiver<Result<View, Offline>>,
     pub commands: Commands,
     /// The threads the New key launched, to open in T3 Code.
     pub opens: async_mpsc::UnboundedReceiver<ThreadLink>,
@@ -283,6 +284,18 @@ pub enum Controls {
 /// file is gone.
 pub const NOT_RUNNING: &str = "T3 Code isn't running. BareDeck connects when it starts.";
 
+/// T3 Code's runtime file is missing (`NOT_RUNNING`).
+#[derive(Debug)]
+pub struct NotRunning;
+
+impl fmt::Display for NotRunning {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(NOT_RUNNING)
+    }
+}
+
+impl std::error::Error for NotRunning {}
+
 /// The most of T3 Code's runtime file the plugin reads; it is a few hundred
 /// bytes.
 const RUNTIME_FILE_LIMIT: u64 = 64 * 1024;
@@ -300,7 +313,9 @@ struct ServerRuntime {
 fn discover(path: &Path) -> Result<String> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => bail!(NOT_RUNNING),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Err(anyhow::Error::new(NotRunning));
+        }
         Err(error) => {
             return Err(error).context(format!("read T3 Code's {}", path.display()));
         }
@@ -347,7 +362,7 @@ pub fn watch(
     runtime_file: Result<PathBuf, String>,
     tokens: Arc<Mutex<Tokens>>,
 ) -> Result<Connection> {
-    let (sender, receiver) = watch::channel(None);
+    let (sender, receiver) = watch::channel(Err(Offline::Unknown));
     let (commands, queue) = command_channel().context("create T3 Code command channel")?;
     let (open_sender, opens) = async_mpsc::unbounded_channel();
     thread::Builder::new()
@@ -375,7 +390,7 @@ fn reconnect(
     config: &Config,
     (limits, show_controls): (UsageLimits, Controls),
     runtime_file: &Result<PathBuf, String>,
-    sender: &watch::Sender<Option<View>>,
+    sender: &watch::Sender<Result<View, Offline>>,
     queue: &CommandQueue,
     opens: &async_mpsc::UnboundedSender<ThreadLink>,
     tokens: &Mutex<Tokens>,
@@ -396,13 +411,23 @@ fn reconnect(
                 subscribe(&mut socket, sender, limits, queue, controls)
             })
         });
-        if sender.send_if_modified(|previous| previous.take().is_some()) {
-            delay = Duration::from_secs(1);
-            last_error.clear();
-        }
         match result {
             Ok(()) => return,
             Err(error) => {
+                let reason = offline_reason(&error);
+                let mut was_connected = false;
+                sender.send_if_modified(|previous| {
+                    was_connected = previous.is_ok();
+                    if previous.as_ref().err() == Some(&reason) {
+                        return false;
+                    }
+                    *previous = Err(reason);
+                    true
+                });
+                if was_connected {
+                    delay = Duration::from_secs(1);
+                    last_error.clear();
+                }
                 let message = error.to_string();
                 if message != last_error {
                     eprintln!("T3 Code offline. {message}");
@@ -414,6 +439,20 @@ fn reconnect(
             return;
         }
         delay = (delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
+fn offline_reason(error: &anyhow::Error) -> Offline {
+    if error.downcast_ref::<NotRunning>().is_some() {
+        Offline::NotRunning
+    } else if error.downcast_ref::<NoT3>().is_some() {
+        Offline::OpenT3Code
+    } else if error.downcast_ref::<Rejected>().is_some()
+        || error.downcast_ref::<BadToken>().is_some()
+    {
+        Offline::BadToken
+    } else {
+        Offline::Unknown
     }
 }
 
@@ -652,7 +691,7 @@ fn send(socket: &mut Socket, message: Value) -> Result<()> {
 
 fn subscribe(
     socket: &mut Socket,
-    sender: &watch::Sender<Option<View>>,
+    sender: &watch::Sender<Result<View, Offline>>,
     limits: UsageLimits,
     queue: &CommandQueue,
     mut controls: Option<ControlSession<'_>>,
@@ -710,10 +749,10 @@ fn subscribe(
             }
             dirty = false;
             sender.send_if_modified(|previous| {
-                if previous.as_ref() == Some(&view) {
+                if previous.as_ref().ok() == Some(&view) {
                     return false;
                 }
-                *previous = Some(view);
+                *previous = Ok(view);
                 true
             });
         }
@@ -887,15 +926,16 @@ mod tests {
     }
 
     async fn current_view(
-        updates: &mut watch::Receiver<Option<View>>,
+        updates: &mut watch::Receiver<Result<View, Offline>>,
         matches: impl Fn(&View) -> bool,
     ) -> Result<View> {
         tokio::time::timeout(
             TIMEOUT,
-            updates.wait_for(|value| value.as_ref().is_some_and(&matches)),
+            updates.wait_for(|value| value.as_ref().ok().is_some_and(&matches)),
         )
         .await??
         .clone()
+        .ok()
         .context("expected a view")
     }
 
@@ -1073,7 +1113,7 @@ mod tests {
             })
             .await?;
             let Face::ControlReview(card) =
-                Face::for_key("send", Key::Send(SendTemplate::Continue), Some(&view))
+                Face::for_key("send", Key::Send(SendTemplate::Continue), Ok(&view))
             else {
                 panic!("the first press shows the Send review");
             };
@@ -1082,7 +1122,7 @@ mod tests {
             assert_eq!(card.text, "Continue.");
             // Another send key shows its own face, not this key's review.
             assert!(matches!(
-                Face::for_key("other send", Key::Send(SendTemplate::Continue), Some(&view)),
+                Face::for_key("other send", Key::Send(SendTemplate::Continue), Ok(&view)),
                 Face::Control(_)
             ));
             tokio::time::sleep(Duration::from_millis(750)).await;
@@ -1162,6 +1202,7 @@ mod tests {
             updates
                 .borrow()
                 .as_ref()
+                .ok()
                 .and_then(|view| view.controls.as_ref())
                 .is_some_and(|controls| controls.feedback.is_empty())
         );
@@ -1171,11 +1212,11 @@ mod tests {
         )?;
         let view = current_view(&mut updates, |view| feedback(view, "plan").is_some()).await?;
         assert_eq!(
-            Face::for_key("plan", Key::Plan, Some(&view)),
+            Face::for_key("plan", Key::Plan, Ok(&view)),
             Face::ControlResult("Read-only")
         );
         assert!(matches!(
-            Face::for_key("model", Key::Model, Some(&view)),
+            Face::for_key("model", Key::Model, Ok(&view)),
             Face::Control(_)
         ));
 
