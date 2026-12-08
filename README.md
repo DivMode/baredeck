@@ -729,24 +729,29 @@ as `url`), `HTTP <status>` (another HTTP error), `BAD MATCHERS`, `NO UID`,
 #### T3 Code plugin
 
 [`plugins/t3code`](plugins/t3code) is a plugin, `com.divmode.t3code`, with
-T3 Code's monitoring keys, drawn as BareDeck's built-in keys draw them. It
-comes with BareDeck (see
+T3 Code's monitoring and control keys, drawn as BareDeck's built-in keys draw
+them. It comes with BareDeck (see
 [Plugins that come with BareDeck](#plugins-that-come-with-baredeck)), but no
-default deck uses it yet: the example decks still use the built-in keys, and
-the control keys (`new`, `model`, `effort`, `send`, `plan`) are not part of
-it. Like them, it connects to T3 Code only while one of its keys is on the
-deck.
+default deck uses it yet: the example decks still use the built-in keys. Like
+them, it connects to T3 Code only while one of its keys is on the deck.
 
-| Action | Shows, as the built-in key |
+| Action | Shows and does, as the built-in key |
 | --- | --- |
 | `com.divmode.t3code.count` | `count`: `settings = { state = "needs" }` counts `working` (the default), `needs`, `plan` or `failed`. |
 | `com.divmode.t3code.unseen` | `unseen`. A press opens the newest unseen thread in T3 Code. |
 | `com.divmode.t3code.urgent` | `most-urgent`. A press opens that thread in T3 Code. |
 | `com.divmode.t3code.overview` | `overview`. |
 | `com.divmode.t3code.weekly` | `weekly-limit`: `settings = { provider = "claudeAgent" }` or `"codex"` (the default). A press refreshes the limits, as on the built-in key ([Weekly limit keys](#weekly-limit-keys)). |
+| `com.divmode.t3code.new` | `new`: starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
+| `com.divmode.t3code.model` | `model`: shows and cycles the selected thread's model. |
+| `com.divmode.t3code.effort` | `effort`: shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |
+| `com.divmode.t3code.send` | `send`: `settings = { template = "continue" }` (the default). Reviews `Continue.` on release; press again 750 ms to 10 seconds later to send, or hold the first press for at least 500 ms to review a restart. |
+| `com.divmode.t3code.plan` | `plan`: switches the selected thread between Build and Plan when the provider supports it. |
 
-A press opens the thread the key showed when it was pressed. Keys blink, as
-the built-in ones do, only under BareDeck, the one host with
+A press acts only on the thread the key showed when it went down: opening
+that thread on `unseen` and `urgent`, or refusing with **Thread changed** on a
+control key if another thread took over before the face updated. Keys blink,
+as the built-in ones do, only under BareDeck, the one host with
 `setAttention`.
 
 ```toml
