@@ -795,7 +795,9 @@ block, and refuse silent lossy casts and dropped results. `deny.toml` allows
 crates.io dependencies under permissive licences (and MPL-2.0) with no known
 vulnerability.
 
-To measure the T3 Code plugin's press-to-RPC, reply-to-face and snapshot-to-all-faces latencies, run `cargo test --release -p baredeck-t3code --locked -- --ignored --nocapture latency`.
+To measure the T3 Code plugin's press-to-RPC, reply-to-face and
+snapshot-to-all-faces latencies on macOS or Linux, run
+`cargo test --release -p baredeck-t3code --locked -- --ignored --nocapture latency`.
 
 ## License
 
