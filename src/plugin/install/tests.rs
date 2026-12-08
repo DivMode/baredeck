@@ -4,7 +4,7 @@ use serde_json::json;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::*;
-use crate::{plugin::PLATFORM, t3::protocol::Stamp};
+use crate::plugin::PLATFORM;
 
 /// A plugins folder of its own for one test, removed afterwards.
 struct Scratch(PathBuf);
@@ -899,13 +899,13 @@ fn a_plugin_installs_with_its_program_runnable_and_where_it_came_from() -> Resul
     assert_eq!(record["asset"], "net.streamDeckPlugin");
     // An address without a plugin writes the record as before.
     assert_eq!(record.get("plugin"), None);
-    // An RFC 3339 time, read back by T3 Code's own parser, of about now.
+    // An RFC 3339 time, parsed independently, of about now.
     let installed = record["installed"]
         .as_str()
-        .and_then(Stamp::from_iso)
-        .context("installed is not an RFC 3339 time")?;
-    assert!(installed.until(Stamp::now()) < Duration::from_secs(60));
-    assert!(Stamp::now().until(installed) < Duration::from_secs(60));
+        .context("installed is not a string")
+        .and_then(rfc3339_seconds)?;
+    let now = i64::try_from(now_seconds())?;
+    assert!(now.abs_diff(installed) < 60);
     // BareDeck finds it as it finds any plugin.
     let plugin = read_plugin("com.example.net", &folder)?;
     assert_eq!(
@@ -963,6 +963,38 @@ fn utc_times_are_rfc_3339() {
     assert_eq!(utc(0), "1970-01-01T00:00:00Z");
     assert_eq!(utc(951_825_600), "2000-02-29T12:00:00Z");
     assert_eq!(utc(1_796_563_845), "2026-12-06T13:30:45Z");
+}
+
+/// Parses an RFC 3339 timestamp with `toml::value::Datetime` into Unix seconds.
+fn rfc3339_seconds(raw: &str) -> Result<i64> {
+    use toml::value::{Datetime, Offset};
+
+    let parsed: Datetime = raw.parse().context("installed is not an RFC 3339 time")?;
+    let (Some(date), Some(time), Some(offset)) = (parsed.date, parsed.time, parsed.offset) else {
+        bail!("installed is not an RFC 3339 timestamp: {raw}");
+    };
+    let second = time
+        .second
+        .context("installed RFC 3339 timestamp is missing seconds")?;
+    let year = i64::from(date.year);
+    let leap_days_before = |year: i64| {
+        let previous = year - 1;
+        previous.div_euclid(4) - previous.div_euclid(100) + previous.div_euclid(400)
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_before_month = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let days = 365 * (year - 1970) + leap_days_before(year) - leap_days_before(1970)
+        + days_before_month[usize::from(date.month - 1)]
+        + i64::from(date.day - 1)
+        + i64::from(leap && date.month > 2);
+    let offset_minutes = match offset {
+        Offset::Z => 0,
+        Offset::Custom { minutes } => i64::from(minutes),
+    };
+    Ok(days * 86_400
+        + i64::from(time.hour) * 3600
+        + (i64::from(time.minute) - offset_minutes) * 60
+        + i64::from(second))
 }
 
 #[test]

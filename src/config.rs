@@ -100,6 +100,7 @@ pub enum Provider {
 }
 
 impl Config {
+    #[cfg(test)]
     pub fn load(path: &Path) -> Result<Self> {
         Self::parse(path, &fs::read(path).context("read deck config")?)
     }

@@ -1355,13 +1355,7 @@ mod tests {
         let unreadable = plugins.0.join("deck.toml");
         fs::write(&unreadable, "")?;
         let mut finder = Finder::new(Ok(unreadable));
-        let keys: [Key; KEYS] = std::array::from_fn(|index| {
-            if index == 0 {
-                Key::Overview
-            } else {
-                Key::Empty
-            }
-        });
+        let keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
         finder.want(&keys);
         finder.want(&keys);
         let looked = tokio::time::timeout(Duration::from_millis(200), finder.found()).await;

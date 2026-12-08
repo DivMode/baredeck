@@ -349,13 +349,6 @@ last refresh is unanswered starts no second one. The deck also asks T3 Code to
 rescan limits every five minutes, and every third of those asks is a full
 refresh that re-checks provider health, so health is at most 15 minutes old.
 
-To render the example without a device or a network connection, run
-`cargo run --release -- preview --config examples/t3-deck.toml --snapshot tests/fixtures/controls.json --out target/preview`.
-Preview takes a raw T3 Code shell snapshot or a recording with `snapshot` and
-`serverConfig` objects, as in the fixture. Include `serverConfig` to preview
-control faces and weekly usage. The weekly usage sample is in
-`tests/fixtures/snapshot.json`.
-
 ### Plugins
 
 A plugin is an `.sdPlugin` folder in `~/.config/baredeck/plugins/`

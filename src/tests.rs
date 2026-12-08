@@ -1,20 +1,47 @@
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, fs, path::Path, rc::Rc, time::Duration};
 
 use image::GenericImageView;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::*;
 use crate::{
-    config::{Count, KEYS, Key, Provider},
+    config::{Config, Count, KEYS, Key, Provider},
     controls::{Action, Board, Control, Cue, Icon, Ultrathink},
     device::{ButtonTarget, ButtonTargets, Deck},
-    state::{Attention, Controller, PluginFace, PluginNote, Trouble, Weekly},
-    t3::protocol::{ConfigItem, OptionValue, ShellItem},
+    plugin::Image,
+    state::{Attention, Controller, Face, PluginFace, PluginNote, Shown, Trouble, View, Weekly},
+    t3::protocol::{ConfigItem, OptionValue, ServerConfig, Shell, ShellItem, Snapshot, Stamp},
 };
 
 const SNAPSHOT: &[u8] = include_bytes!("../tests/fixtures/snapshot.json");
 const CONTROLS: &[u8] = include_bytes!("../tests/fixtures/controls.json");
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Recording {
+    WithConfig {
+        snapshot: Snapshot,
+        #[serde(rename = "serverConfig")]
+        server_config: Box<ServerConfig>,
+    },
+    Bare(Snapshot),
+}
+
+fn read_recording(bytes: &[u8]) -> Result<(Shell, Option<ServerConfig>)> {
+    let (snapshot, config) =
+        match serde_json::from_slice(bytes).context("parse recorded T3 Code snapshot")? {
+            Recording::Bare(snapshot) => (snapshot, None),
+            Recording::WithConfig {
+                snapshot,
+                server_config,
+            } => (snapshot, Some(*server_config)),
+        };
+    let mut shell = Shell::default();
+    shell.replace(snapshot)?;
+    Ok((shell, config))
+}
 
 #[test]
 fn controls_follow_open_stamps_then_fall_back_to_the_listed_board() -> Result<()> {
@@ -937,79 +964,94 @@ impl Deck for RecordingDeck {
     }
 }
 
+fn plugin_key(action: &str) -> Key {
+    Key::Plugin {
+        action: action.to_owned(),
+        settings: Default::default(),
+    }
+}
+
+fn shown_face(action: &str, name: &str, title: &str) -> PluginFace {
+    PluginFace {
+        action: action.to_owned(),
+        name: name.to_owned(),
+        note: PluginNote::Running,
+        shown: Some(Shown {
+            image: None,
+            title: Some(title.to_owned()),
+            alert: None,
+            attention: false,
+            flash: None,
+        }),
+    }
+}
+
 #[test]
 fn only_changed_keys_write_to_the_device() -> Result<()> {
-    let keys = Config::load(Path::new(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/examples/t3-deck.toml"
-    )))?
-    .keys;
-    let (shell, server) = read_recording(SNAPSHOT)?;
-    let (mut view, _) = View::derive(&shell.threads, server.as_ref(), Stamp::now());
+    let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
+    keys[0] = plugin_key("com.example.net.clients");
+    keys[1] = plugin_key("com.example.net.alerts");
+    keys[5] = plugin_key("com.example.net.speed");
+    keys[6] = plugin_key("com.example.net.urgent");
+
+    let flash_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">
+        <rect width="10" height="10" fill="#f00"/></svg>"##;
+    let mut plugins: [Option<PluginFace>; KEYS] = Default::default();
+    plugins[0] = Some(shown_face("com.example.net.clients", "Clients", "4"));
+    let mut alerts = shown_face("com.example.net.alerts", "Alerts", "2");
+    alerts.shown.as_mut().unwrap().attention = true;
+    plugins[1] = Some(alerts);
+    plugins[5] = Some(shown_face("com.example.net.speed", "Speed", "100M"));
+    let mut urgent = shown_face("com.example.net.urgent", "Urgent", "Check");
+    let urgent_shown = urgent.shown.as_mut().unwrap();
+    urgent_shown.attention = true;
+    urgent_shown.flash = Some(Image::parse(flash_svg.to_vec()));
+    plugins[6] = Some(urgent);
+
     let deck = RecordingDeck::default();
     let targets = ButtonTargets::default();
     let mut controller = Controller::new(deck.clone(), keys.clone(), targets.clone())?;
     let now = Instant::now();
+    controller.set_plugins(plugins.clone());
 
-    controller.update(Some(&view), now)?;
+    controller.update(None, now)?;
     let first = deck.take();
     assert_eq!(first.len(), KEYS);
     for (key, jpeg) in &first {
         let image = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)?;
         assert_eq!(image.dimensions(), (72, 72), "key {key}");
     }
-    controller.update(Some(&view), now)?;
+    assert!(matches!(targets.capture(6), Some(ButtonTarget::Plugin)));
+
+    controller.update(None, now)?;
     assert!(deck.take().is_empty());
 
-    // Changing the target ID with an identical title/state changes the button
-    // target without changing any pixels.
-    let Some(ButtonTarget::Open(before)) = targets.capture(6) else {
-        panic!("urgent key has no thread link");
-    };
-    view.most_urgent.as_mut().unwrap().id = "another-target".into();
-    controller.update(Some(&view), now)?;
-    assert!(deck.take().is_empty());
-    assert_eq!(before.thread_id, "parent");
-    let Some(ButtonTarget::Open(after)) = targets.capture(6) else {
-        panic!("updated urgent key has no thread link");
-    };
-    assert_eq!(after.thread_id, "another-target");
-
-    view.working += 1;
-    controller.update(Some(&view), now)?;
-    let updated = deck.take();
     let indices = |writes: &[Write]| writes.iter().map(|(key, _)| *key).collect::<Vec<_>>();
-    assert_eq!(indices(&updated), [0, 5]);
+
+    plugins[0].as_mut().unwrap().shown.as_mut().unwrap().title = Some("5".to_owned());
+    controller.set_plugins(plugins.clone());
+    controller.update(None, now)?;
+    assert_eq!(indices(&deck.take()), [0]);
+
+    // A face change whose rendered pixels are identical writes nothing.
+    plugins[5].as_mut().unwrap().name = "Link speed".to_owned();
+    controller.set_plugins(plugins);
+    controller.update(None, now)?;
+    assert!(deck.take().is_empty());
 
     controller.tick(now + Duration::from_millis(500))?;
     let alternate = deck.take();
-    assert_eq!(indices(&alternate), [1, 5, 6]);
+    assert_eq!(indices(&alternate), [1, 6]);
     assert_ne!(alternate[0].1, first[1].1);
-    assert_ne!(alternate[1].1, updated[1].1);
-    assert_ne!(alternate[2].1, first[6].1);
+    assert_ne!(alternate[1].1, first[6].1);
 
     controller.tick(now + Duration::from_secs(1))?;
-    assert_eq!(
-        deck.take(),
-        vec![first[1].clone(), updated[1].clone(), first[6].clone()]
-    );
+    assert_eq!(deck.take(), vec![first[1].clone(), first[6].clone()]);
 
-    let title = &mut view.newest_unread.as_mut().unwrap().title;
-    *title = "Two lines of text use up the visible space and this is the original ending".into();
-    controller.update(Some(&view), now + Duration::from_secs(1))?;
-    assert_eq!(indices(&deck.take()), [3]);
-    view.newest_unread
-        .as_mut()
-        .unwrap()
-        .title
-        .push_str(" edited beyond the ellipsis");
-    controller.update(Some(&view), now + Duration::from_secs(1))?;
-    assert!(deck.take().is_empty());
-
-    // Live edits can remove a key that previously opened a thread.
+    // Live edits can remove a plugin key, rewriting only that slot.
     let mut edited = keys;
     edited[6] = Key::Empty;
-    controller.set_keys(edited, Some(&view), now + Duration::from_secs(1))?;
+    controller.set_keys(edited, None, now + Duration::from_secs(1))?;
     assert_eq!(indices(&deck.take()), [6]);
     assert!(targets.capture(6).is_none());
 
@@ -1050,45 +1092,68 @@ fn control_feedback_repaints_only_the_key_that_was_refused() -> Result<()> {
 #[test]
 fn waiting_arms_the_blink_and_clearing_waiting_disarms_it() -> Result<()> {
     let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
-    keys[0] = Key::Count {
-        state: config::Count::Needs,
-    };
-    keys[1] = Key::Count {
-        state: config::Count::Plan,
-    };
+    keys[0] = plugin_key("com.example.net.alerts");
+    keys[1] = plugin_key("com.example.net.clients");
+
+    let mut plugins: [Option<PluginFace>; KEYS] = Default::default();
+    plugins[0] = Some(shown_face("com.example.net.alerts", "Alerts", "0"));
+    plugins[1] = Some(shown_face("com.example.net.clients", "Clients", "1"));
+
     let deck = RecordingDeck::default();
     let mut controller = Controller::new(deck.clone(), keys, ButtonTargets::default())?;
     let now = Instant::now();
-    let mut view = View {
-        plan: 1,
-        ..View::default()
-    };
-    controller.update(Some(&view), now)?;
+    controller.set_plugins(plugins.clone());
+    controller.update(None, now)?;
     deck.take();
     assert_eq!(controller.blink_deadline(), None);
 
-    view.needs = 1;
-    controller.update(Some(&view), now)?;
-    deck.take();
+    let indices = |writes: &[Write]| writes.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+
+    let alert = plugins[0].as_mut().unwrap().shown.as_mut().unwrap();
+    alert.title = Some("1".to_owned());
+    alert.attention = true;
+    controller.set_plugins(plugins.clone());
+    controller.update(None, now)?;
+    assert_eq!(indices(&deck.take()), [0]);
     let first_tick = now + Duration::from_millis(500);
     assert_eq!(controller.blink_deadline(), Some(first_tick));
     controller.tick(first_tick - Duration::from_millis(1))?;
     assert!(deck.take().is_empty());
     controller.tick(first_tick)?;
-    assert_eq!(deck.take()[0].0, 0);
+    assert_eq!(indices(&deck.take()), [0]);
 
-    view.needs = 0;
-    controller.update(Some(&view), first_tick)?;
-    deck.take();
+    let alert = plugins[0].as_mut().unwrap().shown.as_mut().unwrap();
+    alert.title = Some("0".to_owned());
+    alert.attention = false;
+    controller.set_plugins(plugins.clone());
+    controller.update(None, first_tick)?;
+    assert_eq!(indices(&deck.take()), [0]);
     assert_eq!(controller.blink_deadline(), None);
     controller.tick(first_tick + Duration::from_secs(1))?;
     assert!(deck.take().is_empty());
 
-    view.needs = 1;
-    controller.update(Some(&view), first_tick)?;
-    assert!(controller.blink_deadline().is_some());
+    plugins[0]
+        .as_mut()
+        .unwrap()
+        .shown
+        .as_mut()
+        .unwrap()
+        .attention = true;
+    controller.set_plugins(plugins.clone());
     controller.update(None, first_tick)?;
+    assert!(deck.take().is_empty());
+    assert!(controller.blink_deadline().is_some());
+
+    // A plugin stopping clears its shown face and disarms the blink.
+    let stopped = plugins[0].as_mut().unwrap();
+    stopped.note = PluginNote::NotRunning;
+    stopped.shown = None;
+    controller.set_plugins(plugins);
+    controller.update(None, first_tick)?;
+    assert_eq!(indices(&deck.take()), [0]);
     assert_eq!(controller.blink_deadline(), None);
+    controller.tick(first_tick + Duration::from_secs(1))?;
+    assert!(deck.take().is_empty());
     Ok(())
 }
 

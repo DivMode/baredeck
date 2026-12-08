@@ -1,7 +1,4 @@
-use std::{
-    path::Path,
-    sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 mod controls;
 
@@ -90,17 +87,6 @@ impl Renderer {
         let rgba = ImageBuffer::from_raw(SIZE, SIZE, self.draw(face, phase, 1)?.take())
             .ok_or_else(|| anyhow!("invalid tile dimensions"))?;
         Ok(convert_image(Kind::Mk2, DynamicImage::ImageRgba8(rgba))?)
-    }
-
-    pub fn png(&self, face: &Face, phase: Phase, path: &Path) -> Result<()> {
-        image::save_buffer(
-            path,
-            self.draw(face, phase, 1)?.data(),
-            SIZE,
-            SIZE,
-            image::ColorType::Rgba8,
-        )?;
-        Ok(())
     }
 
     /// Draw the key directly at `72 * scale` pixels per side and encode it as PNG.
@@ -771,6 +757,8 @@ fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use anyhow::Context;
 
     use super::*;
