@@ -3203,4 +3203,94 @@ mod tests {
             .count();
         assert_eq!(served, 2, "the deck went over 30 faces a second");
     }
+
+    /// Measures the host's share of key latency over the loopback OpenAction
+    /// WebSocket (ADR 0006 decision 11): `press -> plugin` and `setImage -> face`.
+    ///
+    /// Run with:
+    /// `cargo test --release --locked -- --ignored --nocapture host_latency`
+    #[tokio::test]
+    #[ignore]
+    async fn host_latency() -> Result<()> {
+        const SAMPLES: usize = 500;
+        const KEY: usize = 7;
+        const ACTION: &str = "com.example.net.clients";
+
+        // 1. press -> plugin: from just before Press::Up (after Press::Down was
+        //    read by the fake) until the fake reads keyUp off its socket.
+        let mut press_samples = Vec::with_capacity(SAMPLES);
+        {
+            let (launcher, mut fakes) = fakes();
+            let mut host = Host::with_launcher(launcher, store()?);
+            host.show(
+                keys(&[(KEY, slot(ACTION, json!({})))]),
+                BTreeMap::new(),
+                Path::new(DECK),
+            );
+            let Fake {
+                mut socket,
+                exit: _exit,
+                ..
+            } = launched(&mut fakes).await?;
+            assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+            assert_eq!(next(&mut socket).await?["event"], "willAppear");
+            face(&mut host, KEY, |face| face.note == PluginNote::Running).await?;
+
+            for _ in 0..SAMPLES {
+                host.press(KEY, Press::Down);
+                let down = next(&mut socket).await?;
+                assert_eq!(down["event"], "keyDown");
+
+                let started = std::time::Instant::now();
+                host.press(KEY, Press::Up);
+                let up = next(&mut socket).await?;
+                press_samples.push(started.elapsed());
+                assert_eq!(up["event"], "keyUp");
+            }
+        }
+
+        // 2. setImage -> face: from just before the fake writes a 216x216 PNG
+        //    setImage until host.faces observes the new image, spaced >= 150 ms
+        //    apart so the 10-per-second-per-key cap never delays a sample.
+        let pngs = crate::tests::plugin_faces(SAMPLES)?;
+
+        let mut image_samples = Vec::with_capacity(SAMPLES);
+        {
+            let (launcher, mut fakes) = fakes();
+            let mut host = Host::with_launcher(launcher, store()?);
+            host.show(
+                keys(&[(KEY, slot(ACTION, json!({})))]),
+                BTreeMap::new(),
+                Path::new(DECK),
+            );
+            let Fake {
+                mut socket,
+                exit: _exit,
+                ..
+            } = launched(&mut fakes).await?;
+            assert_eq!(next(&mut socket).await?["event"], "deviceDidConnect");
+            let appear = next(&mut socket).await?;
+            assert_eq!(appear["event"], "willAppear");
+            let context = appear["context"].as_str().context("a context")?.to_owned();
+            face(&mut host, KEY, |face| face.note == PluginNote::Running).await?;
+
+            for png in &pngs {
+                let message = json!({
+                    "event": "setImage",
+                    "context": &context,
+                    "payload": { "image": data_url(png) },
+                })
+                .to_string();
+                time::sleep(Duration::from_millis(150)).await;
+                let started = std::time::Instant::now();
+                socket.send(Message::text(message)).await?;
+                face(&mut host, KEY, showing(png)).await?;
+                image_samples.push(started.elapsed());
+            }
+        }
+
+        crate::tests::report_latency("press -> plugin", &mut press_samples);
+        crate::tests::report_latency("setImage -> face", &mut image_samples);
+        Ok(())
+    }
 }
