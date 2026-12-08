@@ -208,6 +208,21 @@ mod tests {
         format!("{head}brightness = 60\nkeys = [{}]\n", keys.join(", "))
     }
 
+    /// `path` made absolute, as the alias makes the deck's path: on Windows
+    /// `/decks` is on the current drive.
+    fn absolute(path: &str) -> Result<PathBuf> {
+        Ok(std::path::absolute(path)?)
+    }
+
+    /// The T3 Code table's `token_file`, compared as a path so either
+    /// separator matches.
+    fn token_file(config: &Config) -> Result<PathBuf> {
+        config.plugins[T3CODE]["token_file"]
+            .as_str()
+            .map(PathBuf::from)
+            .context("token_file is a string")
+    }
+
     #[test]
     fn old_example_and_table_keys_load_as_plugin_keys() -> Result<()> {
         let path = Path::new("/decks/deck.toml");
@@ -222,10 +237,8 @@ mod tests {
             legacy.plugins.keys().collect::<Vec<_>>(),
             modern.plugins.keys().collect::<Vec<_>>()
         );
-        assert_eq!(
-            Value::Object(legacy.plugins[T3CODE].clone()),
-            json!({ "token_file": "/path/to/t3-token" })
-        );
+        assert_eq!(legacy.plugins[T3CODE].len(), 1);
+        assert_eq!(token_file(&legacy)?, absolute("/path/to/t3-token")?);
         assert!(legacy.t3code_from_top_level);
         assert!(!modern.t3code_from_top_level);
 
@@ -307,14 +320,26 @@ mod tests {
         assert_eq!(Path::new(&beside), expected_beside);
 
         let abs_deck = Path::new("/decks/deck.toml");
-        assert_eq!(resolve(abs_deck, "~", home)?, "/Users/me");
-        assert_eq!(resolve(abs_deck, "~/x", home)?, "/Users/me/x");
-        assert_eq!(resolve(abs_deck, "/secrets/token", home)?, "/secrets/token");
-        // Only `~` itself is home, never `~other`.
-        assert_eq!(resolve(abs_deck, "~other", home)?, "/decks/~other");
         assert_eq!(
-            resolve(abs_deck, "~other/token", home)?,
-            "/decks/~other/token"
+            PathBuf::from(resolve(abs_deck, "~", home)?),
+            Path::new("/Users/me")
+        );
+        assert_eq!(
+            PathBuf::from(resolve(abs_deck, "~/x", home)?),
+            Path::new("/Users/me/x")
+        );
+        assert_eq!(
+            PathBuf::from(resolve(abs_deck, "/secrets/token", home)?),
+            absolute("/secrets/token")?
+        );
+        // Only `~` itself is home, never `~other`.
+        assert_eq!(
+            PathBuf::from(resolve(abs_deck, "~other", home)?),
+            absolute("/decks/~other")?
+        );
+        assert_eq!(
+            PathBuf::from(resolve(abs_deck, "~other/token", home)?),
+            absolute("/decks/~other/token")?
         );
         assert!(resolve(abs_deck, "~/x", None).is_err());
         assert!(resolve(abs_deck, "", home).is_err());
@@ -377,13 +402,12 @@ mod tests {
         );
         let config = parse_deck(path, &empty_table, home)?;
         assert!(config.t3code_from_top_level);
+        assert_eq!(config.plugins[T3CODE].len(), 2);
         assert_eq!(
-            Value::Object(config.plugins[T3CODE].clone()),
-            json!({
-                "origin": "http://127.0.0.1:3773",
-                "token_file": "/decks/token",
-            })
+            config.plugins[T3CODE]["origin"],
+            json!("http://127.0.0.1:3773")
         );
+        assert_eq!(token_file(&config)?, absolute("/decks/token")?);
 
         // Neither old fields nor a table: nothing is added.
         let neither = deck_with("", r#"{ type = "empty" }"#);

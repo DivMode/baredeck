@@ -915,7 +915,6 @@ mod tests {
         let text = fs::read_to_string(&path)?;
         // Old top-level token_file stays for older BareDeck versions.
         assert!(text.contains("token_file = \"token\"\n"), "{text}");
-        // The written table carries both the resolved token_file and the new origin.
         let table = text
             .split("[plugins.\"com.divmode.t3code\"]")
             .nth(1)
@@ -924,11 +923,9 @@ mod tests {
             table.contains("origin = \"http://127.0.0.1:4000\""),
             "{table}"
         );
-        assert!(
-            table.contains(&format!("token_file = \"{resolved}\"")),
-            "{table}"
-        );
 
+        // A non-empty table is read alone, so the resolved token_file below
+        // comes from the written table, not the old top-level field.
         let reloaded = Config::load(&path)?;
         assert!(!reloaded.t3code_from_top_level);
         assert_eq!(
