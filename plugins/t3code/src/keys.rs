@@ -427,7 +427,7 @@ mod tests {
         config,
         controls::{ControlFace, Icon},
         render::{Phase, Renderer},
-        state::{Attention, Face, Key, Offline, View},
+        state::{Attention, Count, Face, Key, Offline, Provider, SendTemplate, View},
         testing::{FakeT3, ISSUED, TIMEOUT, issued, scratch, write_token},
         token::{self, Issued, digest, read_token_file},
     };
@@ -1058,5 +1058,607 @@ mod tests {
             "unchanged bad settings must not resend the SETTINGS face"
         );
         plugin.stop().await
+    }
+
+    #[tokio::test]
+    async fn control_feedback_repaints_only_the_key_that_was_refused() -> Result<()> {
+        let (directory, t3) = scratch("feedback-repaint")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let renderer = Renderer::new()?;
+        let offline = renderer.png_bytes(&Face::Offline(Offline::Unknown), Phase::Normal)?;
+        let read_only = renderer.png_bytes(&Face::ControlResult("Read-only"), Phase::Normal)?;
+
+        let mut plugin = Plugin::start(&t3);
+        let deck = [
+            ("overview", Key::Overview),
+            ("new", Key::New),
+            ("model", Key::Model),
+            ("effort", Key::Effort),
+            ("send", Key::Send(SendTemplate::Continue)),
+            ("plan", Key::Plan),
+        ];
+        for (context, key) in deck {
+            plugin.tell(appear(context, key));
+        }
+        plugin.tell(globals(&fake.origin, &token_file, None)?);
+
+        let mut peer = received(&mut fake.sockets).await?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+        let fixture: Value = serde_json::from_str(include_str!("../tests/fixtures/controls.json"))?;
+        chunk(
+            &mut peer,
+            "shell",
+            json!({ "kind": "snapshot", "snapshot": fixture["snapshot"] }),
+        )?;
+        chunk(
+            &mut peer,
+            "config",
+            json!({ "type": "snapshot", "config": fixture["serverConfig"] }),
+        )?;
+
+        // Wait until every key has received its initial live face.
+        let mut live: std::collections::BTreeSet<&str> = deck.iter().map(|(c, _)| *c).collect();
+        timeout(TIMEOUT, async {
+            while !live.is_empty() {
+                let record = plugin.records.recv().await.context("the plugin stopped")?;
+                if let Record::Image(context, png) = record
+                    && png != offline
+                {
+                    live.remove(context.as_str());
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+
+        // Press Plan, then refuse the RPC with a scope error.
+        plugin.tell(Event::Down {
+            context: "plan".to_owned(),
+        });
+        plugin.tell(Event::Up {
+            context: "plan".to_owned(),
+        });
+        let refused: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/operate-refused.json"))?;
+        let mut peer = tokio::task::spawn_blocking(move || -> Result<WebSocket<TcpStream>> {
+            let request = read_json(&mut peer)?;
+            assert_eq!(request["tag"], "orchestration.dispatchCommand");
+            let id = request["id"].as_str().context("request id")?.to_owned();
+            let exit = json!({ "_tag": "Exit", "requestId": id, "exit": refused });
+            peer.send(Message::Text(exit.to_string().into()))?;
+            chunk(&mut peer, "config", json!({ "type": "ignored" }))?;
+            Ok(peer)
+        })
+        .await??;
+
+        let mut repainted = Vec::new();
+        let mut saw_read_only = false;
+        timeout(TIMEOUT, async {
+            while !saw_read_only {
+                let record = plugin.records.recv().await.context("the plugin stopped")?;
+                if let Record::Image(context, png) = record {
+                    if context == "plan" && png == read_only {
+                        saw_read_only = true;
+                    }
+                    repainted.push(context);
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await??;
+        assert!(
+            quiet(&mut plugin.records).await,
+            "a refusal flash on one control key must not repaint other keys"
+        );
+        assert_eq!(repainted, ["plan"]);
+        peer.close(None)?;
+        plugin.stop().await
+    }
+
+    #[tokio::test]
+    async fn waiting_arms_the_blink_and_clearing_waiting_disarms_it() -> Result<()> {
+        let (directory, t3) = scratch("blink")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let renderer = Renderer::new()?;
+        let plan_one = renderer.png_bytes(&Face::Count(Count::Plan, 1), Phase::Normal)?;
+        let needs_zero = renderer.png_bytes(&Face::Count(Count::Needs, 0), Phase::Normal)?;
+        let needs_flash = renderer.png_bytes(&Face::Count(Count::Needs, 1), Phase::Alternate)?;
+
+        let mut plugin = Plugin::start(&t3);
+        plugin.tell(globals(&fake.origin, &token_file, None)?);
+        plugin.tell(appear("needs", Key::Count(Count::Needs)));
+        plugin.tell(appear("plan", Key::Count(Count::Plan)));
+
+        let mut peer = received(&mut fake.sockets).await?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+
+        // Initial snapshot: one thread with a proposed plan, none waiting.
+        let plan_thread = json!({
+            "id": "plan-thread",
+            "title": "Review plan",
+            "status": "completed",
+            "lineage": {},
+            "interactionMode": "plan",
+            "hasActionableProposedPlan": true,
+            "latestRunId": "run",
+            "updatedAt": "2026-12-03T10:10:00.000Z",
+            "lastVisitedAt": "2026-12-03T10:10:00.000Z"
+        });
+        let waiting_thread = approval("thread-a", "Approve", 2)["snapshot"]["threads"][0].clone();
+        let snapshot = |sequence: u64, threads: Vec<Value>| {
+            json!({
+                "kind": "snapshot",
+                "snapshot": { "snapshotSequence": sequence, "threads": threads }
+            })
+        };
+        chunk(&mut peer, "shell", snapshot(1, vec![plan_thread.clone()]))?;
+        chunk(
+            &mut peer,
+            "config",
+            json!({ "type": "snapshot", "config": {
+                "environment": { "environmentId": "test-environment" },
+                "providers": []
+            }}),
+        )?;
+
+        let mut saw_needs = false;
+        let mut saw_plan = false;
+        timeout(TIMEOUT, async {
+            while !(saw_needs && saw_plan) {
+                let record = plugin.records.recv().await.context("the plugin stopped")?;
+                match record {
+                    Record::Image(context, png) if context == "needs" && png == needs_zero => {
+                        saw_needs = true;
+                    }
+                    Record::Image(context, png) if context == "plan" && png == plan_one => {
+                        saw_plan = true;
+                    }
+                    Record::Attention(context, _) => {
+                        bail!("no key should blink yet, got attention for {context}");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .await??;
+        assert!(quiet(&mut plugin.records).await);
+
+        // Waiting thread arms the blink on `needs` with its alternate image.
+        chunk(
+            &mut peer,
+            "shell",
+            snapshot(2, vec![plan_thread.clone(), waiting_thread.clone()]),
+        )?;
+        assert_eq!(
+            plugin
+                .next(|record| matches!(record, Record::Attention(_, _)))
+                .await?,
+            Record::Attention("needs".to_owned(), Some(needs_flash.clone()))
+        );
+        assert!(quiet(&mut plugin.records).await);
+
+        // Clearing waiting disarms the blink.
+        chunk(&mut peer, "shell", snapshot(3, vec![plan_thread.clone()]))?;
+        assert_eq!(
+            plugin
+                .next(|record| matches!(record, Record::Attention(_, _)))
+                .await?,
+            Record::Attention("needs".to_owned(), None)
+        );
+        assert!(quiet(&mut plugin.records).await);
+
+        // Arm again, then drop T3 Code: going offline disarms the blink too.
+        chunk(
+            &mut peer,
+            "shell",
+            snapshot(4, vec![plan_thread, waiting_thread]),
+        )?;
+        assert_eq!(
+            plugin
+                .next(|record| matches!(record, Record::Attention(_, _)))
+                .await?,
+            Record::Attention("needs".to_owned(), Some(needs_flash))
+        );
+        peer.close(None)?;
+        drop(peer);
+        assert_eq!(
+            plugin
+                .next(|record| matches!(record, Record::Attention(_, _)))
+                .await?,
+            Record::Attention("needs".to_owned(), None)
+        );
+        plugin.stop().await
+    }
+
+    fn report_latency(name: &str, mut samples: Vec<Duration>) {
+        samples.sort();
+        let count = samples.len();
+        let percentile = |pct: usize| samples[(count * pct).div_ceil(100) - 1].as_micros();
+        println!(
+            "{name} (n={count}): p50={}us p99={}us max={}us",
+            percentile(50),
+            percentile(99),
+            samples[count - 1].as_micros(),
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "manual latency measurement: cargo test --release -p baredeck-t3code --locked -- --ignored --nocapture latency"]
+    async fn latency() -> Result<()> {
+        use std::time::Instant;
+
+        const PRESS_SAMPLES: usize = 500;
+        const REPLY_SAMPLES: usize = 500;
+        const SNAPSHOT_SAMPLES: usize = 20;
+
+        let renderer = Renderer::new()?;
+        let controls_fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/controls.json"))?;
+        let snapshot_fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/snapshot.json"))?;
+
+        // 1. press -> RPC: Event::Up on a Plan key to FakeT3 reading dispatchCommand.
+        {
+            let (directory, t3) = scratch("latency-press")?;
+            let token_file = directory.join("token");
+            write_token(&token_file, ISSUED, 0o600)?;
+            let mut fake = FakeT3::start()?;
+            let mut plugin = Plugin::start(&t3);
+            plugin.tell(appear("plan", Key::Plan));
+            plugin.tell(globals(&fake.origin, &token_file, None)?);
+
+            let build_face = Record::Image(
+                "plan".to_owned(),
+                renderer.png_bytes(
+                    &Face::Control(control_face(Icon::Build, "Build")),
+                    Phase::Normal,
+                )?,
+            );
+            let plan_face = Record::Image(
+                "plan".to_owned(),
+                renderer.png_bytes(
+                    &Face::Control(ControlFace {
+                        active: true,
+                        ..control_face(Icon::Plan, "Plan")
+                    }),
+                    Phase::Normal,
+                )?,
+            );
+
+            let mut peer = received(&mut fake.sockets).await?;
+            peer.get_mut().set_nodelay(true)?;
+            assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+            assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+            chunk(
+                &mut peer,
+                "shell",
+                json!({ "kind": "snapshot", "snapshot": controls_fixture["snapshot"] }),
+            )?;
+            chunk(
+                &mut peer,
+                "config",
+                json!({ "type": "snapshot", "config": controls_fixture["serverConfig"] }),
+            )?;
+            plugin.next(|record| *record == build_face).await?;
+
+            let mut base_thread = controls_fixture["snapshot"]["threads"][0].clone();
+            let (read_tx, mut read_rx) = unbounded_channel::<Result<Instant>>();
+            let peer_thread = std::thread::spawn(move || -> Result<()> {
+                for index in 0..PRESS_SAMPLES {
+                    let expected_mode = if index % 2 == 0 { "plan" } else { "default" };
+                    let request = read_json(&mut peer)?;
+                    let read_at = Instant::now();
+                    ensure!(
+                        request["tag"] == "orchestration.dispatchCommand",
+                        "expected dispatchCommand, got {request}"
+                    );
+                    ensure!(
+                        request["payload"]["interactionMode"] == expected_mode,
+                        "expected interactionMode {expected_mode}, got {request}"
+                    );
+                    let id = request["id"].as_str().context("request id")?;
+                    let sequence = 11 + u64::try_from(index)?;
+                    let exit = json!({
+                        "_tag": "Exit",
+                        "requestId": id,
+                        "exit": { "_tag": "Success", "value": { "sequence": sequence } }
+                    });
+                    peer.send(Message::Text(exit.to_string().into()))?;
+                    base_thread["interactionMode"] = json!(expected_mode);
+                    chunk(
+                        &mut peer,
+                        "shell",
+                        json!({
+                            "kind": "thread.updated",
+                            "sequence": sequence,
+                            "location": "active",
+                            "thread": base_thread,
+                        }),
+                    )?;
+                    read_tx
+                        .send(Ok(read_at))
+                        .map_err(|_| anyhow::anyhow!("test stopped"))?;
+                }
+                peer.close(None)?;
+                Ok(())
+            });
+
+            let mut samples = Vec::with_capacity(PRESS_SAMPLES);
+            for index in 0..PRESS_SAMPLES {
+                let expected_face = if index % 2 == 0 {
+                    &plan_face
+                } else {
+                    &build_face
+                };
+                plugin.tell(Event::Down {
+                    context: "plan".to_owned(),
+                });
+                tokio::task::yield_now().await;
+                let sent_at = Instant::now();
+                plugin.tell(Event::Up {
+                    context: "plan".to_owned(),
+                });
+                let read_at = timeout(TIMEOUT, read_rx.recv())
+                    .await?
+                    .context("press peer thread stopped")??;
+                samples.push(read_at.saturating_duration_since(sent_at));
+                plugin.next(|record| record == expected_face).await?;
+            }
+            peer_thread.join().expect("press peer thread panicked")?;
+            plugin.stop().await?;
+            report_latency("press -> RPC", samples);
+        }
+
+        // 2. reply -> face: FakeT3 writing thread.updated to Recorder receiving new image.
+        {
+            let (directory, t3) = scratch("latency-reply")?;
+            let token_file = directory.join("token");
+            write_token(&token_file, ISSUED, 0o600)?;
+            let mut fake = FakeT3::start()?;
+            let mut plugin = Plugin::start(&t3);
+            plugin.tell(appear("overview", Key::Overview));
+            plugin.tell(globals(&fake.origin, &token_file, None)?);
+
+            let idle_img = Record::Image(
+                "overview".to_owned(),
+                renderer.png_bytes(
+                    &Face::Overview {
+                        working: 0,
+                        needs: 0,
+                        done: 0,
+                        failed: 0,
+                    },
+                    Phase::Normal,
+                )?,
+            );
+            let working_img = Record::Image(
+                "overview".to_owned(),
+                renderer.png_bytes(
+                    &Face::Overview {
+                        working: 1,
+                        needs: 0,
+                        done: 0,
+                        failed: 0,
+                    },
+                    Phase::Normal,
+                )?,
+            );
+
+            let mut peer = received(&mut fake.sockets).await?;
+            peer.get_mut().set_nodelay(true)?;
+            assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+            assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+            let mut thread = json!({
+                "id": "worker",
+                "title": "Latency thread",
+                "status": "completed",
+                "lineage": {},
+                "interactionMode": "default",
+                "hasActionableProposedPlan": false,
+                "latestRunId": "run",
+                "activeRunId": "run",
+                "updatedAt": "2026-12-03T10:10:00.000Z",
+                "lastVisitedAt": "2026-12-03T10:10:00.000Z"
+            });
+            chunk(
+                &mut peer,
+                "shell",
+                json!({
+                    "kind": "snapshot",
+                    "snapshot": { "snapshotSequence": 1, "threads": [thread] }
+                }),
+            )?;
+            chunk(
+                &mut peer,
+                "config",
+                json!({ "type": "snapshot", "config": {
+                    "environment": { "environmentId": "test-environment" },
+                    "providers": []
+                }}),
+            )?;
+            plugin.next(|record| *record == idle_img).await?;
+
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<(u64, &'static str)>();
+            let (wrote_tx, mut wrote_rx) = unbounded_channel::<Result<Instant>>();
+            let (ack_tx, mut ack_rx) = unbounded_channel::<Result<()>>();
+            let peer_thread = std::thread::spawn(move || -> Result<()> {
+                while let Ok((sequence, status)) = go_rx.recv() {
+                    thread["status"] = json!(status);
+                    let frame = json!({
+                        "_tag": "Chunk",
+                        "requestId": "shell",
+                        "values": [{
+                            "kind": "thread.updated",
+                            "sequence": sequence,
+                            "location": "active",
+                            "thread": thread,
+                        }]
+                    })
+                    .to_string();
+                    let wrote_at = Instant::now();
+                    peer.send(Message::Text(frame.into()))?;
+                    wrote_tx
+                        .send(Ok(wrote_at))
+                        .map_err(|_| anyhow::anyhow!("test stopped"))?;
+                    ensure!(
+                        read_json(&mut peer)? == json!({ "_tag": "Ack", "requestId": "shell" }),
+                        "expected shell Ack"
+                    );
+                    ack_tx
+                        .send(Ok(()))
+                        .map_err(|_| anyhow::anyhow!("test stopped"))?;
+                }
+                peer.close(None)?;
+                Ok(())
+            });
+
+            let mut samples = Vec::with_capacity(REPLY_SAMPLES);
+            for index in 0..REPLY_SAMPLES {
+                if index > 0 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let (status, expected) = if index % 2 == 0 {
+                    ("running", &working_img)
+                } else {
+                    ("completed", &idle_img)
+                };
+                go_tx
+                    .send((2 + u64::try_from(index)?, status))
+                    .map_err(|_| anyhow::anyhow!("reply peer thread stopped"))?;
+                plugin.next(|record| record == expected).await?;
+                let received_at = Instant::now();
+                let wrote_at = timeout(TIMEOUT, wrote_rx.recv())
+                    .await?
+                    .context("reply peer thread stopped")??;
+                timeout(TIMEOUT, ack_rx.recv())
+                    .await?
+                    .context("reply peer thread stopped")??;
+                samples.push(received_at.saturating_duration_since(wrote_at));
+            }
+            drop(go_tx);
+            peer_thread.join().expect("reply peer thread panicked")?;
+            plugin.stop().await?;
+            report_latency("reply -> face", samples);
+        }
+
+        // 3. snapshot -> all faces: initial snapshot + config to all 14 live faces.
+        {
+            let (directory, t3) = scratch("latency-snapshot")?;
+            let token_file = directory.join("token");
+            write_token(&token_file, ISSUED, 0o600)?;
+            let mut fake = FakeT3::start()?;
+            let offline = renderer.png_bytes(&Face::Offline(Offline::Unknown), Phase::Normal)?;
+            let deck = [
+                ("working", Key::Count(Count::Working)),
+                ("needs", Key::Count(Count::Needs)),
+                ("plan-count", Key::Count(Count::Plan)),
+                ("unseen", Key::Unseen),
+                ("failed", Key::Count(Count::Failed)),
+                ("overview", Key::Overview),
+                ("urgent", Key::MostUrgent),
+                ("new", Key::New),
+                ("model", Key::Model),
+                ("effort", Key::Effort),
+                ("send", Key::Send(SendTemplate::Continue)),
+                ("plan", Key::Plan),
+                ("weekly-codex", Key::WeeklyLimit(Provider::Codex)),
+                ("weekly-claude", Key::WeeklyLimit(Provider::ClaudeAgent)),
+            ];
+            let shell_frame = json!({
+                "_tag": "Chunk",
+                "requestId": "shell",
+                "values": [{ "kind": "snapshot", "snapshot": snapshot_fixture["snapshot"] }]
+            })
+            .to_string();
+            let config_frame = json!({
+                "_tag": "Chunk",
+                "requestId": "config",
+                "values": [{ "type": "snapshot", "config": snapshot_fixture["serverConfig"] }]
+            })
+            .to_string();
+
+            let mut samples = Vec::with_capacity(SNAPSHOT_SAMPLES);
+            for _ in 0..SNAPSHOT_SAMPLES {
+                let mut plugin = Plugin::start(&t3);
+                for (context, key) in deck {
+                    plugin.tell(appear(context, key));
+                }
+                plugin.tell(globals(&fake.origin, &token_file, None)?);
+
+                assert_eq!(received(&mut fake.tickets).await?, ISSUED);
+                let mut peer = received(&mut fake.sockets).await?;
+
+                // Drain every key's initial OFFLINE face before writing the snapshot.
+                let mut pending_offline: std::collections::BTreeSet<&str> =
+                    deck.iter().map(|(c, _)| *c).collect();
+                timeout(TIMEOUT, async {
+                    while !pending_offline.is_empty() {
+                        let record = plugin.records.recv().await.context("the plugin stopped")?;
+                        if let Record::Image(context, png) = record
+                            && png == offline
+                        {
+                            pending_offline.remove(context.as_str());
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await??;
+
+                let (wrote_tx, mut wrote_rx) = unbounded_channel::<Result<Instant>>();
+                let shell_msg = shell_frame.clone();
+                let config_msg = config_frame.clone();
+                let peer_thread = std::thread::spawn(move || -> Result<()> {
+                    peer.get_mut().set_nodelay(true)?;
+                    ensure!(read_json(&mut peer)?["tag"] == "orchestration.subscribeShell");
+                    ensure!(read_json(&mut peer)?["tag"] == "subscribeServerConfig");
+                    let wrote_at = Instant::now();
+                    peer.send(Message::Text(shell_msg.into()))?;
+                    peer.send(Message::Text(config_msg.into()))?;
+                    wrote_tx
+                        .send(Ok(wrote_at))
+                        .map_err(|_| anyhow::anyhow!("test stopped"))?;
+                    let mut acks = 0;
+                    while acks < 2 {
+                        let frame = read_json(&mut peer)?;
+                        if frame["_tag"] == "Ack" {
+                            acks += 1;
+                        }
+                    }
+                    Ok(())
+                });
+
+                let mut remaining: std::collections::BTreeSet<&str> =
+                    deck.iter().map(|(c, _)| *c).collect();
+                timeout(TIMEOUT, async {
+                    while !remaining.is_empty() {
+                        let record = plugin.records.recv().await.context("the plugin stopped")?;
+                        if let Record::Image(context, png) = record
+                            && png != offline
+                        {
+                            remaining.remove(context.as_str());
+                        }
+                    }
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await??;
+                let done_at = Instant::now();
+                let wrote_at = timeout(TIMEOUT, wrote_rx.recv())
+                    .await?
+                    .context("snapshot peer thread stopped")??;
+                samples.push(done_at.saturating_duration_since(wrote_at));
+                peer_thread.join().expect("snapshot peer thread panicked")?;
+                plugin.stop().await?;
+            }
+            report_latency("snapshot -> all faces", samples);
+        }
+
+        Ok(())
     }
 }

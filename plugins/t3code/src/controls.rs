@@ -925,3 +925,177 @@ fn effort_palette(accent: Option<[u8; 3]>) -> [[u8; 3]; 3] {
     .map(|channel| ((channel + m) * 255.0).round() as u8);
     [low, accent, top]
 }
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{protocol::ShellItem, testing::read_recording};
+
+    const CONTROLS: &[u8] = include_bytes!("../tests/fixtures/controls.json");
+
+    #[test]
+    fn controls_follow_open_stamps_then_fall_back_to_the_listed_board() -> Result<()> {
+        let (mut shell, config) = read_recording(CONTROLS)?;
+        let config = config.unwrap();
+        let mut board = Board::default();
+        let now = Stamp::from_iso("2026-12-03T10:30:00Z").unwrap();
+        board.refresh(&shell, &config, now);
+        let before = board.panel(&shell, &config).view(BTreeMap::new());
+        assert_eq!(before.thread_id.as_deref(), Some("selected"));
+        assert_eq!(before.faces[1].label, "Atlas 6");
+        assert_eq!(before.faces[1].color, Some([47, 157, 234]));
+        assert_eq!(before.faces[1].cue, Some(Cue::Models(3, 1)));
+        assert_eq!(before.faces[1].badge.as_ref().unwrap().initials, "CO");
+        assert_eq!(before.faces[2].label, "Medium");
+        assert_eq!(before.faces[4].icon, Icon::Build);
+        assert!(!before.faces[4].active);
+
+        let fixture: Value = serde_json::from_slice(CONTROLS)?;
+        let mut urgent = fixture["snapshot"]["threads"][1].clone();
+        urgent["opens"] = json!({ "openedAt": 1796296200000i64 });
+        let upsert = |thread: Value| {
+            serde_json::from_value::<ShellItem>(json!({
+                "kind":"thread.updated", "sequence":11, "location":"active", "thread":thread
+            }))
+        };
+        shell.apply(upsert(urgent)?)?;
+        board.refresh(&shell, &config, now);
+        let after = board.panel(&shell, &config).view(BTreeMap::new());
+        assert_eq!(after.thread_id.as_deref(), Some("urgent"));
+        assert_eq!(after.faces[4].disabled, Some("No plan mode"));
+        assert!(
+            board
+                .panel(&shell, &config)
+                .press(Control::Model, Some("selected"), Duration::ZERO)
+                .is_err()
+        );
+
+        let mut unopened = fixture;
+        unopened["snapshot"]["threads"][0]["opens"] = Value::Null;
+        let (shell, _) = read_recording(&serde_json::to_vec(&unopened)?)?;
+        let mut board = Board::default();
+        board.refresh(&shell, &config, now);
+        assert_eq!(
+            board
+                .panel(&shell, &config)
+                .view(BTreeMap::new())
+                .thread_id
+                .as_deref(),
+            Some("urgent")
+        );
+
+        unopened["snapshot"]["threads"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("opens");
+        let (shell, _) = read_recording(&serde_json::to_vec(&unopened)?)?;
+        let mut board = Board::default();
+        board.refresh(&shell, &config, now);
+        assert_eq!(
+            board
+                .panel(&shell, &config)
+                .view(BTreeMap::new())
+                .thread_id
+                .as_deref(),
+            Some("selected")
+        );
+        let rows = unopened["snapshot"]["threads"].as_array_mut().unwrap();
+        rows[0]["opens"] = Value::Null;
+        rows[1]["status"] = json!("failed");
+        rows[1]["updatedAt"] = json!("2026-12-03T09:00:00.000Z");
+        rows[1]["pendingRuntimeRequest"] = Value::Null;
+        let (shell, _) = read_recording(&serde_json::to_vec(&unopened)?)?;
+        let mut board = Board::default();
+        board.refresh(&shell, &config, now);
+        assert_eq!(
+            board
+                .panel(&shell, &config)
+                .view(BTreeMap::new())
+                .thread_id
+                .as_deref(),
+            Some("selected")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cycles_wrap_in_picker_order_and_ultrathink_only_changes_the_prompt() -> Result<()> {
+        let (mut shell, config) = read_recording(CONTROLS)?;
+        let mut config = config.unwrap();
+        let now = Stamp::from_iso("2026-12-03T10:30:00Z").unwrap();
+        let mut board = Board::default();
+        board.refresh(&shell, &config, now);
+        let dispatch = |action: std::result::Result<Option<Action>, &'static str>| match action {
+            Ok(Some(Action::Dispatch { payload, .. })) => payload,
+            _ => panic!("expected an orchestration command"),
+        };
+
+        let atlas = shell.threads.get_mut("selected").unwrap();
+        atlas.model_selection.as_mut().unwrap().options[1].value = OptionValue::Text("high".into());
+        atlas.interaction_mode = "plan".into();
+        let panel = board.panel(&shell, &config);
+        let press = |control| panel.press(control, Some("selected"), Duration::ZERO);
+        let view = panel.view(BTreeMap::new());
+        assert_eq!(view.faces[2].label, "High");
+        assert_eq!(view.faces[2].color, Some([54, 38, 243]));
+        assert!(view.faces[4].active);
+        let effort = dispatch(press(Control::Effort));
+        assert_eq!(
+            effort["modelSelection"]["options"][2],
+            json!({"id":"effort","value":"low"})
+        );
+        assert_eq!(
+            dispatch(press(Control::Plan)),
+            json!({
+                "type":"thread.interaction-mode.set", "threadId":"selected", "interactionMode":"default"
+            })
+        );
+
+        config.settings.favorites = Some(vec![]);
+        let panel = board.panel(&shell, &config);
+        let next = dispatch(panel.press(Control::Model, Some("selected"), Duration::ZERO));
+        assert_eq!(
+            next["modelSelection"],
+            json!({
+                "instanceId":"codex","model":"nova","options":[{"id":"fastMode","value":true}]
+            })
+        );
+
+        board.select("urgent".into());
+        board.refresh(&shell, &config, now);
+        let panel = board.panel(&shell, &config);
+        assert_eq!(panel.view(BTreeMap::new()).faces[2].label, "High");
+        let Ok(Some(Action::Arm(id, Ultrathink::Arm))) =
+            panel.press(Control::Effort, Some("urgent"), Duration::ZERO)
+        else {
+            panic!("Ultrathink must arm without sending a model option");
+        };
+        board.select_effort(id, Ultrathink::Arm);
+        let panel = board.panel(&shell, &config);
+        assert_eq!(panel.view(BTreeMap::new()).faces[2].label, "Ultrathink");
+        let Ok(Some(Action::Review(draft))) = panel.press(
+            Control::Send(SendTemplate::Continue),
+            Some("urgent"),
+            Duration::ZERO,
+        ) else {
+            panic!("Send must review the Ultrathink prompt");
+        };
+        assert_eq!(draft.face.text, "Ultrathink:\nContinue.");
+        let Ok(Some(Action::Dispatch {
+            payload,
+            disarm: Some(id),
+        })) = panel.press(Control::Effort, Some("urgent"), Duration::ZERO)
+        else {
+            panic!("wrapping from Ultrathink must select the first real effort");
+        };
+        assert_eq!(id, "urgent");
+        assert_eq!(
+            payload["modelSelection"]["options"],
+            json!([{"id":"effort","value":"medium"}])
+        );
+        Ok(())
+    }
+}

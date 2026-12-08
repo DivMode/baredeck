@@ -112,6 +112,8 @@ jobs:
             cp "$manifest" "$folder/"
             if [[ -f "$source/baredeck.json" ]]; then cp "$source/baredeck.json" "$folder/"; fi
             if [[ -d "$source/imgs" ]]; then cp -R "$source/imgs" "$folder/"; fi
+            cp LICENSE-MIT LICENSE-APACHE "$folder/"
+            cp -R LICENSES "$folder/"
             cp "target/${{ matrix.target }}/release/$(basename "$code")" "$folder/$code"
           done
           echo "PLUGINS=$plugins" >> "$GITHUB_ENV"

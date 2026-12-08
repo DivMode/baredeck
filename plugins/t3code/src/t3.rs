@@ -866,42 +866,52 @@ fn subscribe(
     Ok(())
 }
 
-// The tests' stand-in for `t3` is a shell script.
 #[cfg(test)]
-#[cfg(unix)]
 mod tests {
-    use std::net::TcpStream;
+    #[cfg(unix)]
+    use std::net::{Ipv4Addr, TcpListener};
 
+    #[cfg(unix)]
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
+    use crate::testing::TIMEOUT;
+    #[cfg(unix)]
     use crate::{
         state::{Face, Key, SendTemplate},
-        testing::{FakeT3, ISSUED, TIMEOUT, scratch, write_token},
+        testing::{FakeT3, ISSUED, answer_ticket, issued, scratch, write_token},
+        token::read_token_file,
     };
 
+    #[cfg(unix)]
     const FIXTURE: &str = include_str!("../tests/fixtures/controls.json");
+    #[cfg(unix)]
     const REFUSED: &str = include_str!("../tests/fixtures/operate-refused.json");
 
+    #[cfg(unix)]
     fn read_json(peer: &mut WebSocket<TcpStream>) -> Result<Value> {
         Ok(serde_json::from_str(&peer.read()?.into_text()?)?)
     }
 
+    #[cfg(unix)]
     fn write_json(peer: &mut WebSocket<TcpStream>, data: Value) -> Result<()> {
         peer.send(Message::Text(data.to_string().into()))?;
         Ok(())
     }
 
+    #[cfg(unix)]
     fn chunk(id: &str, item: Value) -> Value {
         json!({ "_tag": "Chunk", "requestId": id, "values": [item] })
     }
 
+    #[cfg(unix)]
     fn success(id: &str, value: Value) -> Value {
         json!({ "_tag": "Exit", "requestId": id, "exit": { "_tag": "Success", "value": value } })
     }
 
     /// `actual` is the request `expected` describes, where each `"<uuid>"`
     /// in it stands for a random version 4 UUID.
+    #[cfg(unix)]
     fn assert_request(actual: &Value, id: &str, tag: &str, expected: Value) {
         let mut expected =
             json!({ "_tag": "Request", "id": id, "tag": tag, "headers": [], "payload": expected });
@@ -925,6 +935,7 @@ mod tests {
         assert_eq!(actual, &expected);
     }
 
+    #[cfg(unix)]
     async fn current_view(
         updates: &mut watch::Receiver<Result<View, Offline>>,
         matches: impl Fn(&View) -> bool,
@@ -939,6 +950,7 @@ mod tests {
         .context("expected a view")
     }
 
+    #[cfg(unix)]
     fn feedback<'a>(view: &'a View, context: &str) -> Option<&'a str> {
         view.controls
             .as_ref()
@@ -949,6 +961,7 @@ mod tests {
     /// connection: each press sends the core's RPC, a second Model or Effort
     /// press waits for the shell to report the first, Send reviews before
     /// it sends, New launches and opens, and a refusal flashes on its key.
+    #[cfg(unix)]
     #[tokio::test]
     async fn control_presses_send_the_cores_rpcs_and_report_a_correlated_refusal() -> Result<()> {
         let (directory, t3) = scratch("controls")?;
@@ -1326,6 +1339,239 @@ mod tests {
                 .is_some_and(|controls| controls.feedback.is_empty())
         })
         .await?;
+        Ok(())
+    }
+
+    fn refresh_frame(id: &str, payload: Value) -> Value {
+        json!({ "_tag": "Request", "id": id, "tag": "server.refreshProviders", "payload": payload, "headers": [] })
+    }
+
+    fn full() -> Value {
+        json!({ "workspaceSnapshotsOnDemand": true, "omitProviders": true })
+    }
+
+    fn limits_only() -> Value {
+        json!({ "limitsOnly": true, "omitProviders": true, "workspaceSnapshotsOnDemand": true })
+    }
+
+    #[test]
+    fn only_every_third_scheduled_refresh_checks_provider_health() {
+        let start = Instant::now();
+        let mut refresher = Refresher::new(Some(start));
+        let mut at = start;
+        for number in 1..=7 {
+            assert_eq!(refresher.deadline(), Some(at));
+            assert!(refresher.due(at - Duration::from_millis(1)).is_none());
+            // Health checks are a full refresh: the first after connect, then
+            // every 15 minutes. The ones between only rescan limits.
+            let payload = if number % 3 == 1 {
+                full()
+            } else {
+                limits_only()
+            };
+            assert_eq!(
+                refresher.due(at),
+                Some(refresh_frame(&format!("limits-{number}"), payload)),
+                "scheduled refresh {number}"
+            );
+            at += Duration::from_secs(5 * 60);
+        }
+        assert!(Refresher::new(None).due(start).is_none());
+        assert!(Refresher::new(None).press(start).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_weekly_key_press_sends_one_full_refresh_while_the_last_is_in_flight() -> Result<()> {
+        let (directory, t3) = scratch("weekly-refresh")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let (keep, _kept) = unbounded_channel();
+        let Connection {
+            views: mut updates,
+            commands,
+            ..
+        } = watch(
+            Config {
+                origin: Some(fake.origin.clone()),
+                token_file,
+            },
+            UsageLimits::Shown,
+            Controls::Hidden,
+            Err("the test gives T3 Code's address".to_owned()),
+            Arc::new(Mutex::new(Tokens::new(Ok(t3), None, keep))),
+        )?;
+        let mut peer = tokio::time::timeout(TIMEOUT, fake.sockets.recv())
+            .await?
+            .context("the plugin connects")?;
+        let fixture: Value = serde_json::from_str(FIXTURE)?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        let config = read_json(&mut peer)?;
+        assert_eq!(config["tag"], "subscribeServerConfig");
+        assert_eq!(config["payload"]["usageLimitSources"], true);
+        write_json(
+            &mut peer,
+            chunk(
+                "shell",
+                json!({"kind":"snapshot", "snapshot":fixture["snapshot"]}),
+            ),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "shell");
+        write_json(
+            &mut peer,
+            chunk(
+                "config",
+                json!({"type":"snapshot", "config":fixture["serverConfig"]}),
+            ),
+        )?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "config");
+        // The first scheduled refresh goes out once both snapshots are in.
+        assert_eq!(read_json(&mut peer)?, refresh_frame("limits-1", full()));
+        current_view(&mut updates, |_| true).await?;
+
+        commands.send(Input::Refresh)?;
+        assert_eq!(read_json(&mut peer)?, refresh_frame("refresh-1", full()));
+        // A second press while the first is unanswered starts nothing.
+        commands.send(Input::Refresh)?;
+        write_json(&mut peer, success("refresh-1", json!({})))?;
+        write_json(&mut peer, chunk("config", json!({"type":"ignored"})))?;
+        assert_eq!(read_json(&mut peer)?["requestId"], "config");
+        commands.send(Input::Refresh)?;
+        assert_eq!(read_json(&mut peer)?, refresh_frame("refresh-2", full()));
+
+        peer.close(None)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn ticket_server(status: u16) -> Result<String> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                answer_ticket(&mut stream, status, |_| {});
+            }
+        });
+        Ok(origin)
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> Result<u32> {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn other_token_failures_never_issue_or_touch_the_file() -> Result<()> {
+        let (directory, t3) = scratch("other-failures")?;
+        let (keep, _kept) = unbounded_channel();
+        let mut tokens = Tokens::new(Ok(t3), None, keep);
+        let token_file = directory.join("token");
+        let refusing = ticket_server(500)?;
+        let rejecting = ticket_server(401)?;
+        let closed = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            format!("http://{}", listener.local_addr()?)
+        };
+        let ask =
+            |tokens: &mut Tokens, origin: &str, path: &Path| ticket(&agent(), origin, path, tokens);
+
+        // A token file others can read is refused, even where T3 Code would
+        // reject the token, and left as it is.
+        write_token(&token_file, "shared-token", 0o644)?;
+        assert!(ask(&mut tokens, &rejecting, &token_file).is_err());
+        assert_eq!(std::fs::read_to_string(&token_file)?, "shared-token");
+        assert_eq!(mode(&token_file)?, 0o644);
+
+        // T3 Code not running, and any status but 401 and 403.
+        write_token(&token_file, "good-token", 0o600)?;
+        assert!(ask(&mut tokens, &closed, &token_file).is_err());
+        assert!(ask(&mut tokens, &refusing, &token_file).is_err());
+        assert_eq!(read_token_file(&token_file)?, "good-token");
+
+        // A link to a token file that is not there stays a link.
+        let linked = directory.join("linked-token");
+        std::os::unix::fs::symlink(directory.join("absent"), &linked)?;
+        assert!(ask(&mut tokens, &rejecting, &linked).is_err());
+        assert!(std::fs::symlink_metadata(&linked)?.file_type().is_symlink());
+
+        // A link to a token T3 Code rejects belongs to what manages it: it stays
+        // a link to the same file.
+        let managed = directory.join("managed");
+        write_token(&managed, "managed-token", 0o600)?;
+        std::fs::remove_file(&linked)?;
+        std::os::unix::fs::symlink(&managed, &linked)?;
+        assert!(ask(&mut tokens, &rejecting, &linked).is_err());
+        assert!(std::fs::symlink_metadata(&linked)?.file_type().is_symlink());
+        assert_eq!(read_token_file(&managed)?, "managed-token");
+
+        assert_eq!(issued(&directory), 0);
+        Ok(())
+    }
+
+    /// A scratch directory for one runtime-file test.
+    fn runtime_scratch(name: &str) -> Result<PathBuf> {
+        let directory = std::env::temp_dir().join(format!(
+            "baredeck-t3code-runtime-{name}-{}",
+            std::process::id()
+        ));
+        if directory.exists() {
+            std::fs::remove_dir_all(&directory)?;
+        }
+        std::fs::create_dir_all(&directory)?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn the_address_is_found_in_t3_codes_runtime_file_and_only_a_loopback_one() -> Result<()> {
+        let directory = runtime_scratch("discover")?;
+        let path = directory.join("server-runtime.json");
+
+        // As T3 Code 0.1.13 writes it.
+        let written = r#"{"version":1,"pid":5503,"host":"127.0.0.1","port":3773,"origin":"http://127.0.0.1:3773","startedAt":"2026-12-05T10:00:00.000Z","serverVersion":"0.1.13"}"#;
+        std::fs::write(&path, written)?;
+        assert_eq!(discover(&path)?, "http://127.0.0.1:3773");
+        assert_eq!(std::fs::read_to_string(&path)?, written);
+
+        // No file: T3 Code has not started.
+        let missing = discover(&directory.join("absent.json")).unwrap_err();
+        assert_eq!(missing.to_string(), NOT_RUNNING);
+
+        // A file that isn't what T3 Code writes says so, and isn't "not running".
+        for malformed in ["", "{", r#"{"port":3773}"#, r#"{"origin":3773}"#] {
+            std::fs::write(&path, malformed)?;
+            let error = format!("{:#}", discover(&path).unwrap_err());
+            assert!(error.contains("server-runtime.json"), "{error}");
+            assert_ne!(error, NOT_RUNNING);
+        }
+
+        // An address off this computer is never used.
+        for origin in [
+            "http://192.168.1.20:3773",
+            "https://127.0.0.1:3773",
+            "http://example.com:3773",
+        ] {
+            std::fs::write(&path, format!(r#"{{"origin":"{origin}"}}"#))?;
+            let error = format!("{:#}", discover(&path).unwrap_err());
+            assert!(error.contains("won't use"), "{origin}: {error}");
+        }
+        Ok(())
+    }
+
+    /// A connection the deck dropped stops waiting to retry at once, so its
+    /// thread ends now; one still wanted waits out its delay.
+    #[test]
+    fn the_retry_wait_ends_when_the_deck_drops_the_connection() -> Result<()> {
+        let (commands, queue) = command_channel()?;
+        assert!(back_off(&queue, Duration::from_millis(50)));
+
+        drop(commands);
+        let started = Instant::now();
+        assert!(!back_off(&queue, MAX_RECONNECT_DELAY));
+        assert!(started.elapsed() < TIMEOUT);
         Ok(())
     }
 }

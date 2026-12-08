@@ -144,4 +144,30 @@ mod tests {
         assert!(home.token_file.is_absolute());
         Ok(())
     }
+
+    #[test]
+    fn config_load_rejects_a_malformed_explicit_port() -> Result<()> {
+        let with_origin = |origin: &str| -> Result<Map<String, Value>> {
+            Ok(serde_json::from_value(json!({
+                "origin": origin,
+                "token_file": "~/t3-token",
+            }))?)
+        };
+        for invalid in [
+            "http://127.0.0.1:37730x",
+            "http://127.0.0.1:0",
+            "http://192.168.1.20:3773",
+            "https://127.0.0.1:3773",
+            "http://example.com:3773",
+        ] {
+            assert!(
+                Config::from_settings(&with_origin(invalid)?).is_err(),
+                "{invalid} was silently accepted"
+            );
+        }
+        let valid = Config::from_settings(&with_origin("http://127.0.0.1:3773")?)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(valid.origin.as_deref(), Some("http://127.0.0.1:3773"));
+        Ok(())
+    }
 }

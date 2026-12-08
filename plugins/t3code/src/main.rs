@@ -12,7 +12,6 @@ mod render;
 mod state;
 mod t3;
 #[cfg(test)]
-#[cfg(unix)]
 mod testing;
 mod token;
 
