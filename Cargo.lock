@@ -619,7 +619,6 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-app-kit",
- "polling",
  "resvg",
  "serde",
  "serde_json",

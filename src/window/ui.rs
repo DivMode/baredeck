@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    config::{Config, ConfigFile, FileState, KEYS, Key, Reading, loopback_origin},
+    config::{Config, ConfigFile, FileState, KEYS, Key, Reading},
     deck::{self, Command},
     plugin::{
         self, Condition,
@@ -23,18 +23,17 @@ use crate::{
     render::{PREVIEW_SCALE, Phase, Renderer},
     service::{self, LoginItem, StartAtLogin},
     state::{Face, PluginNote},
-    t3,
 };
 use anyhow::Result;
 use gpui::{
-    AnyElement, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, Focusable, FontWeight,
-    Hsla, Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle,
-    canvas, div, img, prelude::*, px, relative, rgb, rgba,
+    AnyElement, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla,
+    Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
+    Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div,
+    img, prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{
-    deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, Turn, same_key, writable},
+    deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, Turn, writable},
     input::{self, TextInput},
     keys,
     status::{self, Facts, File, Status},
@@ -78,10 +77,6 @@ const SHOW_ICON: &str = "Show the icon in the menu bar";
 #[cfg(not(target_os = "macos"))]
 const SHOW_ICON: &str = "Show the icon in the tray";
 
-/// T3 Code's usual address, which a custom address starts from when none was
-/// found.
-const USUAL_ORIGIN: &str = "http://127.0.0.1:3773";
-
 pub struct AppView {
     path: PathBuf,
     /// This program, as the login item starts it.
@@ -89,8 +84,6 @@ pub struct AppView {
     screen: Screen,
     /// Which of the deck's screens the window shows.
     page: Page,
-    /// The custom address field on the Settings screen.
-    origin_field: Entity<TextInput>,
     /// The repository to install a plugin from, on the Settings screen.
     install_field: Entity<TextInput>,
     /// What installing or updating a plugin from GitHub is doing.
@@ -125,9 +118,6 @@ pub struct AppView {
     field_inputs: Vec<fields::FieldInput>,
     /// Why there is no deck, when it stopped or could not start.
     deck_error: Option<String>,
-    /// The error that stops this deck's token reaching T3 Code, if any; the
-    /// status module words it.
-    token_problem: Option<String>,
     /// How long the `deck.toml` thread's read has been outstanding; `None`
     /// when the thread could not start.
     reading: Option<Reading>,
@@ -135,7 +125,7 @@ pub struct AppView {
     waiting: bool,
     /// deck.toml as last read, when it is not shown yet because that would
     /// discard unsaved changes here.
-    pending: Option<FileState<Loaded>>,
+    pending: Option<FileState<DeckFile>>,
     /// Whether the default deck is being written, because there was none.
     writing: bool,
     /// The switches of the deck file last loaded.
@@ -150,10 +140,9 @@ pub struct AppView {
 }
 
 /// What the app does outside itself: start the deck, which opens the Stream
-/// Deck and connects to T3 Code, make the login item match
-/// `start_at_login`, list the plugins installed in `plugins`, and fetch
-/// plugin releases from GitHub. Tests give their own, as none of these can
-/// run there.
+/// Deck and runs plugins, make the login item match `start_at_login`, list
+/// the plugins installed in `plugins`, and fetch plugin releases from GitHub.
+/// Tests give their own, as none of these can run there.
 pub struct Effects {
     start_deck: Box<dyn Fn(Config) -> Result<deck::Running>>,
     /// Runs in the background, so it is shared with that task.
@@ -186,25 +175,6 @@ struct Cost {
     /// Its CPU use since the reading before, as a percentage of one core;
     /// `None` after the first.
     cpu: Option<f64>,
-}
-
-/// What the `deck.toml` thread makes of the file each time it changes.
-struct Loaded {
-    file: DeckFile,
-    /// The error that stops this deck's token reaching T3 Code, if any; the
-    /// status module words it.
-    token_problem: Option<String>,
-}
-
-impl Loaded {
-    /// Runs on the `deck.toml` thread: reads the deck and its token file.
-    fn load(path: &Path) -> Result<Self> {
-        let file = DeckFile::load(path)?;
-        Ok(Self {
-            token_problem: token_problem(&file.config),
-            file,
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -262,16 +232,9 @@ impl AppView {
         // build itself is broken.
         #[expect(clippy::expect_used, reason = "the key font is embedded in the binary")]
         let renderer = Renderer::new().expect("load the embedded key font");
-        let origin_field = cx.new(|cx| TextInput::new(USUAL_ORIGIN, cx));
-        cx.subscribe(&origin_field, |app, field, _: &input::Changed, cx| {
-            let typed = field.read(cx).text().to_owned();
-            app.origin_typed(typed, cx);
-        })
-        .detach();
         let install_field = cx.new(|cx| TextInput::new("github.com/<owner>/<repo>", cx));
         let mut app = Self {
             page: Page::Deck,
-            origin_field,
             install_field,
             install: install::Install::Idle,
             reading: None,
@@ -292,7 +255,6 @@ impl AppView {
             picking_plugin: false,
             field_inputs: Vec::new(),
             deck_error: None,
-            token_problem: None,
             settings: None,
             login: Login::default(),
             tray: None,
@@ -302,10 +264,10 @@ impl AppView {
             program,
             path,
         };
-        // Every read of deck.toml and its token file happens on the
-        // `deck.toml` thread: a read can block indefinitely, and the icon,
-        // the window and Quit must keep working meanwhile (ADR 0004).
-        match ConfigFile::watch(app.path.clone(), writable, Loaded::load) {
+        // Every read of deck.toml happens on the `deck.toml` thread: a read
+        // can block indefinitely, and the icon, the window and Quit must keep
+        // working meanwhile (ADR 0004).
+        match ConfigFile::watch(app.path.clone(), writable, DeckFile::load) {
             Ok((mut states, reading)) => {
                 app.reading = Some(reading);
                 cx.spawn(async move |this, cx| {
@@ -560,7 +522,7 @@ impl AppView {
 
     /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
     /// unless that would discard unsaved changes here.
-    fn file_changed(&mut self, state: FileState<Loaded>, cx: &mut Context<Self>) {
+    fn file_changed(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
         if !self.keeps_screen() {
             self.pending = None;
             self.use_state(state, cx);
@@ -568,7 +530,7 @@ impl AppView {
         }
         // The switches and writability still follow the file.
         if let FileState::Loaded { file, writable } = &state {
-            self.settings = Some(Settings::of(&file.file.config));
+            self.settings = Some(Settings::of(&file.config));
             self.show_icon();
             self.apply_login(cx);
             if let Screen::Deck(deck) = &mut self.screen
@@ -601,34 +563,23 @@ impl AppView {
 
     /// Shows deck.toml as read. When there is none, writes the default deck,
     /// which is shown once the `deck.toml` thread reads it.
-    fn use_state(&mut self, state: FileState<Loaded>, cx: &mut Context<Self>) {
+    fn use_state(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
         let (selected, notice) = match (&self.screen, &state) {
             (Screen::Deck(deck), FileState::Loaded { file, .. }) => (
                 deck.selected,
                 // BareDeck's own save shows the same deck, and keeps saying so.
-                deck.notice
-                    .clone()
-                    .filter(|_| shows_same(&deck.file, &file.file)),
+                deck.notice.clone().filter(|_| shows_same(&deck.file, file)),
             ),
             _ => (None, None),
         };
-        self.token_problem = None;
         self.screen = match state {
             FileState::Missing => {
                 self.write_default_deck(cx);
                 Screen::Reading
             }
             FileState::Unreadable(reason) => Screen::Broken(reason),
-            FileState::Loaded {
-                file:
-                    Loaded {
-                        file,
-                        token_problem,
-                    },
-                writable,
-            } => {
+            FileState::Loaded { file, writable } => {
                 self.settings = Some(Settings::of(&file.config));
-                self.token_problem = token_problem;
                 Screen::Deck(Box::new(DeckScreen {
                     edits: file.saved.clone(),
                     writable,
@@ -639,7 +590,6 @@ impl AppView {
                 }))
             }
         };
-        self.show_origin(cx);
         self.show_fields(cx);
         self.use_edits(cx);
         // The selected key may have become a plugin key in the file.
@@ -686,16 +636,13 @@ impl AppView {
         let Screen::Deck(screen) = &self.screen else {
             return None;
         };
-        // The address takes effect once saved: an address being typed, such
-        // as :80 on the way to :8080, would otherwise get the token. So do a
-        // plugin's settings for all its keys, which name its server and its
-        // key: https://192.168.1 on the way to https://192.168.1.1 is another
-        // server, which the plugin would send its key to.
-        let origin = screen.file.config.origin.clone();
+        // A plugin's settings for all its keys take effect once saved, as
+        // they name its server and its key: https://192.168.1 on the way to
+        // https://192.168.1.1 is another server, which the plugin would send
+        // its key to.
         Some(Config {
             keys: screen.edits.keys.clone(),
             brightness: screen.edits.brightness,
-            origin,
             ..screen.file.config.clone()
         })
     }
@@ -703,8 +650,6 @@ impl AppView {
     /// Follows the deck's state until its thread ends.
     fn follow(&mut self, running: &deck::Running, cx: &mut Context<Self>) {
         let mut state = running.state.clone();
-        // From the start, whether the deck connects to T3 Code at all.
-        self.state.t3 = state.borrow().t3;
         self._following = Some(cx.spawn(async move |this, cx| {
             while state.changed().await.is_ok() {
                 let now = state.borrow_and_update().clone();
@@ -730,15 +675,12 @@ impl AppView {
     }
 
     fn show(&mut self, state: deck::State, cx: &mut Context<Self>) {
-        let before = (self.status(), self.state.link.clone());
+        let before = self.status();
         let plugins_changed = state.in_use != self.state.in_use;
         self.state = state;
-        // Redraw only when a face, a status sentence, the address or the
-        // plugin list changed.
-        if self.refresh_images(None, cx)
-            || (self.status(), self.state.link.clone()) != before
-            || plugins_changed
-        {
+        // Redraw only when a face, a status sentence or the plugin list
+        // changed.
+        if self.refresh_images(None, cx) || self.status() != before || plugins_changed {
             cx.notify();
         }
         if plugins_changed {
@@ -761,18 +703,12 @@ impl AppView {
             file: match &self.screen {
                 Screen::Reading => File::Reading,
                 Screen::Broken(_) => File::Broken,
-                Screen::Deck(screen) => File::Loaded {
-                    custom: screen.file.config.origin.is_some(),
-                },
+                Screen::Deck(_) => File::Loaded,
             },
             waiting: self.waiting,
             deck_running: self.deck.is_some(),
             deck_error: self.deck_error.as_deref(),
             device: self.state.device,
-            t3: self.state.t3,
-            connected: self.state.view.is_some(),
-            link: &self.state.link,
-            token_problem: self.token_problem.as_deref(),
         })
     }
 
@@ -882,8 +818,7 @@ impl AppView {
         };
         let mut changed = false;
         for (index, key) in keys.into_iter().enumerate() {
-            let face = Face::for_key(index, &key, self.state.view.as_ref())
-                .with_plugin(self.state.plugins[index].as_ref());
+            let face = Face::for_key(&key).with_plugin(self.state.plugins[index].as_ref());
             if self.images[index]
                 .as_ref()
                 .is_some_and(|(shown, _)| *shown == face)
@@ -1010,14 +945,6 @@ impl AppView {
         if deck.edits.same(&deck.file.saved) {
             return;
         }
-        if let Some(Err(error)) = deck.edits.origin.as_deref().map(loopback_origin) {
-            deck.notice = Some((
-                format!("T3 Code's address can't be saved: {error:#}. Fix it in Settings."),
-                RED,
-            ));
-            cx.notify();
-            return;
-        }
         let saved = deck.file.save(&deck.edits);
         let applied = saved.is_ok();
         match saved {
@@ -1039,8 +966,8 @@ impl AppView {
         }
         if applied {
             self.show_fields(cx);
-            // A saved address takes effect now, not only when the deck.toml
-            // thread next reads the file.
+            // Saved plugin-wide settings take effect now, not only when the
+            // deck.toml thread next reads the file.
             self.use_edits(cx);
         }
         self.refresh_images(Some(window), cx);
@@ -1055,93 +982,11 @@ impl AppView {
         };
         deck.edits = deck.file.saved.clone();
         deck.notice = None;
-        self.show_origin(cx);
         self.show_fields(cx);
         self.use_edits(cx);
         self.show_pending(cx);
         self.refresh_images(Some(window), cx);
         cx.notify();
-    }
-
-    /// Puts the address in the edits in the address field.
-    fn show_origin(&mut self, cx: &mut Context<Self>) {
-        let Screen::Deck(deck) = &self.screen else {
-            return;
-        };
-        let origin = deck.edits.origin.clone().unwrap_or_default();
-        self.origin_field
-            .update(cx, |field, cx| field.set_text(origin, cx));
-    }
-
-    /// Automatic or Custom, for T3 Code's address: an edit like any other,
-    /// which Save writes and the deck then connects with. Custom starts
-    /// from what the field held, or else the address found.
-    fn choose_address(
-        &mut self,
-        choice: AddressChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let custom = choice == AddressChoice::Custom;
-        let typed = self.origin_field.read(cx).text().to_owned();
-        let found = self
-            .state
-            .link
-            .address
-            .as_ref()
-            .filter(|address| address.automatic)
-            .map(|address| address.origin.clone());
-        let Some(deck) = self.deck().filter(|deck| deck.writable) else {
-            return;
-        };
-        if deck.edits.origin.is_some() == custom {
-            return;
-        }
-        deck.edits.origin = custom.then(|| {
-            if typed.is_empty() {
-                found.unwrap_or_else(|| USUAL_ORIGIN.into())
-            } else {
-                typed
-            }
-        });
-        deck.notice = None;
-        if let Some(origin) = deck.edits.origin.clone() {
-            self.origin_field
-                .update(cx, |field, cx| field.set_text(origin, cx));
-            window.focus(&self.origin_field.focus_handle(cx));
-        }
-        self.use_edits(cx);
-        cx.notify();
-    }
-
-    /// The custom address changed in its field: an edit that Save writes, and
-    /// the deck connects to once it is saved.
-    fn origin_typed(&mut self, typed: String, cx: &mut Context<Self>) {
-        let Some(deck) = self
-            .deck()
-            .filter(|deck| deck.writable && deck.edits.origin.is_some())
-        else {
-            return;
-        };
-        if deck.edits.origin.as_deref() == Some(typed.as_str()) {
-            return;
-        }
-        deck.edits.origin = Some(typed);
-        deck.notice = None;
-        cx.notify();
-    }
-
-    /// Reconnect: the deck connects to T3 Code again now, with the token file
-    /// as it is, rather than when its next retry is due. The status line says
-    /// how that goes.
-    fn reconnect(&mut self) {
-        if let Some(running) = &self.deck {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a deck that stopped already says so in the status line"
-            )]
-            let _ = running.commands.send(Command::Reconnect);
-        }
     }
 
     /// Restart: the deck stops plugin `uuid` and starts it again now, rather
@@ -1157,8 +1002,7 @@ impl AppView {
     }
 
     /// Writes the default deck, starting at login, off the main thread: a
-    /// write can block as long as a read (ADR 0004). The deck's T3 Code
-    /// connection issues the token it names.
+    /// write can block as long as a read (ADR 0004).
     fn write_default_deck(&mut self, cx: &mut Context<Self>) {
         if self.writing {
             return;
@@ -1198,13 +1042,6 @@ fn shows_same(a: &DeckFile, b: &DeckFile) -> bool {
         && a.config.show_menu_bar_icon == b.config.show_menu_bar_icon
 }
 
-/// Why this deck's token file can't be used. A missing token is no problem:
-/// the deck's T3 Code connection issues it.
-fn token_problem(config: &Config) -> Option<String> {
-    let error = t3::read_token_file(&config.token_file).err()?;
-    (!t3::token::missing(&error, &config.token_file)).then(|| format!("{error:#}"))
-}
-
 // Drawing.
 
 fn text(size: f32, color: u32) -> gpui::Div {
@@ -1230,13 +1067,6 @@ fn cost_text(cost: Option<&Cost>) -> String {
         .and_then(|cost| cost.cpu)
         .map_or_else(|| "—".to_owned(), |cpu| format!("{cpu:.1}%"));
     format!("Memory {memory} · CPU {cpu}")
-}
-
-/// T3 Code's address: found automatically, or the one typed in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AddressChoice {
-    Automatic,
-    Custom,
 }
 
 /// Whether a pill is the current choice.
@@ -1661,7 +1491,7 @@ impl AppView {
             .child(self.render_status())
     }
 
-    /// The Settings screen: T3 Code, startup, the Stream Deck and plugins.
+    /// The Settings screen: startup, the Stream Deck and plugins.
     /// Each control but the plugins' edits deck.toml (ADR 0005).
     fn render_settings(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = deck.writable;
@@ -1671,118 +1501,7 @@ impl AppView {
             Availability::Disabled
         };
 
-        // T3 Code.
-        let Status {
-            t3:
-                status::Line {
-                    text: t3,
-                    ok: connected,
-                },
-            found,
-            device,
-            ..
-        } = self.status();
-        let current = if deck.edits.origin.is_some() {
-            AddressChoice::Custom
-        } else {
-            AddressChoice::Automatic
-        };
-        let mut choices = div().flex().gap(px(6.));
-        for (position, (name, choice)) in [
-            ("Automatic", AddressChoice::Automatic),
-            ("Custom", AddressChoice::Custom),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let chosen = current == choice;
-            let pick = if chosen { Pick::Chosen } else { Pick::Other };
-            let mut pill = pill(("address", position), name, pick, availability)
-                .debug_selector(|| name.into());
-            if enabled && !chosen {
-                pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                    app.choose_address(choice, window, cx)
-                }));
-            }
-            choices = choices.child(pill);
-        }
-        let address: AnyElement = match &deck.edits.origin {
-            None => text(13., MUTED).child(found).into_any_element(),
-            Some(origin) if enabled => {
-                let hint = match loopback_origin(origin) {
-                    Ok(_) => text(13., MUTED).child(
-                        "A plain http:// address on this computer, such as http://127.0.0.1:3773.",
-                    ),
-                    Err(error) => {
-                        text(13., RED).child(format!("This address can't be used: {error:#}."))
-                    }
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .w(px(380.))
-                    .child(self.origin_field.clone())
-                    .child(hint)
-                    .into_any_element()
-            }
-            Some(origin) => text(14., TEXT).child(origin.clone()).into_any_element(),
-        };
-        // A deck without T3 Code keys has no connection: the section says
-        // so, with no dot and nothing to reconnect, and the address stays
-        // editable for the T3 Code keys about to be added.
-        let uses_t3 = self.deck.is_none() || self.state.t3;
-        let can_reconnect = self.deck.is_some() && self.state.t3;
-        let t3_section = section(
-            "T3 Code",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .when(uses_t3, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .size(px(8.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(if connected { 0x7ee4ca } else { AMBER })),
-                            )
-                        })
-                        .child(text(14., TEXT).child(t3)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(label("Address"))
-                        .child(choices)
-                        .child(address),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(
-                            button("reconnect", "Reconnect", Emphasis::Secondary)
-                                .when(!can_reconnect, |this| this.opacity(0.5))
-                                .when(can_reconnect, |this| {
-                                    this.on_click(
-                                        cx.listener(|app, _: &ClickEvent, _, _| app.reconnect()),
-                                    )
-                                }),
-                        )
-                        .when(can_reconnect, |this| {
-                            this.child(text(13., MUTED).child("Connects to T3 Code again now."))
-                        }),
-                ),
-        );
+        let Status { device, .. } = self.status();
 
         // Startup. Another login item starts BareDeck, so this one stays off
         // and the switch, showing the file's start_at_login, can't be flipped.
@@ -2004,7 +1723,6 @@ impl AppView {
                             .flex()
                             .flex_col()
                             .gap(px(22.))
-                            .child(t3_section)
                             .child(startup)
                             .child(stream_deck)
                             .child(plugins)
@@ -2182,26 +1900,6 @@ impl AppView {
         let plugins = self
             .shows_plugins()
             .then(|| self.render_plugin_list(index, action, availability, cx));
-        let parameter = keys::parameter(&key).map(|(name, choices)| {
-            let mut row = div().flex().flex_wrap().gap(px(6.));
-            for (position, (choice, value)) in choices.into_iter().enumerate() {
-                let chosen = same_key(&value, &key);
-                let pick = if chosen { Pick::Chosen } else { Pick::Other };
-                let mut pill = pill(("parameter", position), choice, pick, availability);
-                if enabled && !chosen {
-                    pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                        app.edit(window, cx, |edits| edits.keys[index] = value.clone())
-                    }));
-                }
-                row = row.child(pill);
-            }
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(label(name))
-                .child(row)
-        });
         panel
             .child(label(format!(
                 "Key {} · row {}, column {}",
@@ -2243,9 +1941,6 @@ impl AppView {
                     .child(kinds),
             )
             .children(plugins)
-            // The key's own parameter goes while a plugin action is picked in
-            // its place.
-            .children(parameter.filter(|_| !self.picking_plugin))
             .when(!enabled, |this| {
                 this.child(
                     text(13., MUTED)
@@ -2271,18 +1966,18 @@ mod tests {
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     use tokio::sync::{mpsc, watch};
 
-    use super::*;
+    use super::{deck_file::same_key, *};
     use crate::plugin::install::tests::{Entry, archive, good, release_of};
 
     /// The deck the app starts in a test, which has no thread: what it was
     /// told, and its state sender, kept so the app keeps following it.
     #[derive(Default)]
     struct FakeDeck {
-        origins: Vec<Option<String>>,
+        /// How many configs the deck was started with or told to use so far.
+        uses: usize,
         /// The plugins' settings for all their keys, in the config the deck
         /// was last started with or told to use.
         plugins: PluginSettings,
-        reconnects: usize,
         /// The plugins the deck was told to restart, oldest first.
         restarts: Vec<String>,
         received: Option<mpsc::UnboundedReceiver<Command>>,
@@ -2301,10 +1996,9 @@ mod tests {
             while let Ok(command) = received.try_recv() {
                 match command {
                     Command::Use(config) => {
-                        self.origins.push(config.origin);
+                        self.uses += 1;
                         self.plugins = config.plugins;
                     }
-                    Command::Reconnect => self.reconnects += 1,
                     Command::Restart(uuid) => self.restarts.push(uuid),
                     Command::Quit => {}
                 }
@@ -2317,17 +2011,10 @@ mod tests {
             self.plugins.clone()
         }
 
-        /// The origin of every config the deck was started with or told to
-        /// use so far, oldest first.
-        fn origins(&mut self) -> Vec<Option<String>> {
+        /// How many configs the deck was started with or told to use so far.
+        fn uses(&mut self) -> usize {
             self.receive();
-            self.origins.clone()
-        }
-
-        /// How many times the deck was told to reconnect so far.
-        fn reconnects(&mut self) -> usize {
-            self.receive();
-            self.reconnects
+            self.uses
         }
 
         /// The plugins the deck was told to restart so far, oldest first.
@@ -2338,8 +2025,8 @@ mod tests {
     }
 
     /// The default deck, written by BareDeck's own code to deck.toml in a
-    /// fresh directory, without the icon, and with `origin` when given.
-    fn scratch_deck(name: &str, origin: Option<&str>) -> PathBuf {
+    /// fresh directory, without the icon.
+    fn scratch_deck(name: &str) -> PathBuf {
         let directory =
             std::env::temp_dir().join(format!("baredeck-settings-{name}-{}", std::process::id()));
         if directory.exists() {
@@ -2350,11 +2037,6 @@ mod tests {
         let mut file = DeckFile::load(&path).expect("load the scratch deck");
         file.set(Switch::ShowMenuBarIcon, Turn::Off)
             .expect("turn the icon off");
-        if let Some(origin) = origin {
-            let mut edits = file.saved.clone();
-            edits.origin = Some(origin.into());
-            file.save(&edits).expect("save the origin");
-        }
         path
     }
 
@@ -2392,9 +2074,9 @@ mod tests {
         let deck_path = path.to_owned();
         let effects = Effects {
             start_deck: Box::new(move |config| {
-                let (running, received, state) = deck::Running::for_test(&config);
+                let (running, received, state) = deck::Running::for_test();
                 let mut fake = started.borrow_mut();
-                fake.origins.push(config.origin);
+                fake.uses += 1;
                 fake.plugins = config.plugins;
                 fake.received = Some(received);
                 fake._state = Some(state);
@@ -2452,102 +2134,11 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn edited_origin(app: &Entity<AppView>, cx: &mut VisualTestContext) -> Option<String> {
-        app.read_with(cx, |app, _| match &app.screen {
-            Screen::Deck(deck) => deck.edits.origin.clone(),
-            _ => None,
-        })
-    }
-
-    fn saved_origin(path: &Path) -> Option<String> {
-        Config::load(path).expect("load the saved deck").origin
-    }
-
-    /// Custom, then the address typed into the field.
-    fn type_custom(address: &str, cx: &mut VisualTestContext) {
-        click("Custom", cx);
-        cx.simulate_keystrokes("secondary-a");
-        cx.simulate_input(address);
-    }
-
-    #[gpui::test]
-    fn a_custom_address_is_saved_and_only_then_used(cx: &mut TestAppContext) {
-        let path = scratch_deck("custom", None);
-        let (app, cx, fake) = open(cx, &path);
-        assert_eq!(fake.borrow_mut().origins(), [None]);
-
-        type_custom("http://127.0.0.1:4000", cx);
-        assert_eq!(
-            edited_origin(&app, cx).as_deref(),
-            Some("http://127.0.0.1:4000")
-        );
-        // Not saved, so neither written nor used.
-        assert_eq!(saved_origin(&path), None);
-        assert!(fake.borrow_mut().origins().iter().all(Option::is_none));
-
-        click("save", cx);
-        let custom = Some("http://127.0.0.1:4000".to_owned());
-        assert_eq!(saved_origin(&path), custom);
-        assert_eq!(fake.borrow_mut().origins().last(), Some(&custom));
-    }
-
-    #[gpui::test]
-    fn automatic_and_save_remove_the_address(cx: &mut TestAppContext) {
-        let custom = Some("http://127.0.0.1:4000".to_owned());
-        let path = scratch_deck("automatic", custom.as_deref());
-        let (app, cx, fake) = open(cx, &path);
-        assert_eq!(fake.borrow_mut().origins(), std::slice::from_ref(&custom));
-
-        click("Automatic", cx);
-        assert_eq!(edited_origin(&app, cx), None);
-        // The deck keeps the saved address until Save.
-        assert!(
-            fake.borrow_mut()
-                .origins()
-                .iter()
-                .all(|origin| *origin == custom)
-        );
-
-        click("save", cx);
-        assert_eq!(saved_origin(&path), None);
-        assert_eq!(fake.borrow_mut().origins().last(), Some(&None));
-    }
-
-    #[gpui::test]
-    fn an_address_off_this_computer_is_not_saved(cx: &mut TestAppContext) {
-        let path = scratch_deck("invalid", None);
-        let (app, cx, fake) = open(cx, &path);
-        let before = fs::read(&path).expect("read the deck");
-
-        type_custom("http://192.168.1.2:3773", cx);
-        click("save", cx);
-        assert_eq!(fs::read(&path).expect("read the deck"), before);
-        let notice = app.read_with(cx, |app, _| match &app.screen {
-            Screen::Deck(deck) => deck.notice.clone(),
-            _ => None,
-        });
-        assert!(
-            notice.is_some_and(|(_, color)| color == RED),
-            "Save did not warn that the address can't be saved"
-        );
-        assert!(fake.borrow_mut().origins().iter().all(Option::is_none));
-    }
-
-    #[gpui::test]
-    fn reconnect_tells_the_deck_to_connect_again(cx: &mut TestAppContext) {
-        let path = scratch_deck("reconnect", None);
-        let (_, cx, fake) = open(cx, &path);
-        assert_eq!(fake.borrow_mut().reconnects(), 0);
-
-        click("reconnect", cx);
-        assert_eq!(fake.borrow_mut().reconnects(), 1);
-    }
-
     /// Each plugin BareDeck runs has a Restart that names it to the deck,
     /// whatever it is doing; one BareDeck can't run has none.
     #[gpui::test]
     fn restart_tells_the_deck_which_plugin_to_start_again(cx: &mut TestAppContext) {
-        let path = scratch_deck("restart", None);
+        let path = scratch_deck("restart");
         let (_, cx, fake) = open(cx, &path);
         let plugin = |uuid: &str, condition| crate::plugin::InUse {
             uuid: uuid.into(),
@@ -2596,7 +2187,7 @@ mod tests {
 
     #[gpui::test]
     fn a_running_plugins_cost_is_read_only_while_the_window_is_open(cx: &mut TestAppContext) {
-        let path = scratch_deck("plugins", None);
+        let path = scratch_deck("plugins");
         let (app, cx, fake) = open(cx, &path);
         assert!(cx.debug_bounds("plugins").is_none());
         // This test's own process stands in for the plugin's.
@@ -2635,7 +2226,7 @@ mod tests {
 
     #[gpui::test]
     fn a_key_made_a_plugin_key_in_the_window_is_saved(cx: &mut TestAppContext) {
-        let path = scratch_deck("plugin-key", None);
+        let path = scratch_deck("plugin-key");
         let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
         fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
         fs::write(folder.join("bin/net"), "").expect("write the plugin's program");
@@ -2653,22 +2244,18 @@ mod tests {
         cx.run_until_parked();
 
         // Looking at the plugins and going back to the key's own type leaves
-        // the key as it was: still the count of threads that need you.
-        let needs = Key::Count {
-            state: crate::config::Count::Needs,
-        };
-        click("key 2", cx);
+        // the key as it was: still empty.
+        click("key 15", cx);
+        assert!(!app.read_with(cx, |app, _| app.shows_plugins()));
         click("Plugin", cx);
         assert!(cx.debug_bounds("com.example.net.clients").is_some());
-        click("Thread count", cx);
+        click("Empty", cx);
         assert!(app.read_with(cx, |app, _| !app.shows_plugins()
             && matches!(
                 &app.screen,
-                Screen::Deck(deck) if same_key(&deck.edits.keys[1], &needs)
+                Screen::Deck(deck) if same_key(&deck.edits.keys[14], &Key::Empty)
             )));
 
-        click("key 1", cx);
-        assert!(!app.read_with(cx, |app, _| app.shows_plugins()));
         click("Plugin", cx);
         click("com.example.net.clients", cx);
         let wanted = Key::Plugin {
@@ -2678,10 +2265,10 @@ mod tests {
         // An edit, not saved yet.
         assert!(app.read_with(cx, |app, _| matches!(
             &app.screen,
-            Screen::Deck(deck) if same_key(&deck.edits.keys[0], &wanted)
+            Screen::Deck(deck) if same_key(&deck.edits.keys[14], &wanted)
         )));
         assert!(!same_key(
-            &DeckFile::load(&path).expect("load the deck").saved.keys[0],
+            &DeckFile::load(&path).expect("load the deck").saved.keys[14],
             &wanted
         ));
 
@@ -2693,9 +2280,9 @@ mod tests {
         );
         let saved = DeckFile::load(&path).expect("load the saved deck");
         assert!(
-            same_key(&saved.saved.keys[0], &wanted),
+            same_key(&saved.saved.keys[14], &wanted),
             "{:?}",
-            saved.saved.keys[0]
+            saved.saved.keys[14]
         );
     }
 
@@ -2727,7 +2314,7 @@ mod tests {
 
     #[gpui::test]
     fn a_plugin_keys_fields_are_edited_in_the_window_and_saved(cx: &mut TestAppContext) {
-        let path = scratch_deck("plugin-fields", None);
+        let path = scratch_deck("plugin-fields");
         let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
         fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
         fs::write(folder.join("bin/net"), "").expect("write the plugin's program");
@@ -2758,7 +2345,6 @@ mod tests {
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
         click("key 1", cx);
-        click("Plugin", cx);
         click("com.example.net.clients", cx);
 
         // Unset, the default shows as chosen, so clicking it writes
@@ -2962,7 +2548,7 @@ mod tests {
 
     #[gpui::test]
     fn a_plugin_looked_up_in_the_window_is_installed_once_confirmed(cx: &mut TestAppContext) {
-        let path = scratch_deck("install", None);
+        let path = scratch_deck("install");
         let (app, cx, fake, _) = open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
 
         look_up("github.com/example/net", cx);
@@ -2991,7 +2577,7 @@ mod tests {
         );
         // Shown, not installed.
         assert_eq!(plugins_folder(&path), Vec::<String>::new());
-        let used = fake.borrow_mut().origins().len();
+        let used = fake.borrow_mut().uses();
 
         click("install", cx);
         step(&app, cx);
@@ -3009,12 +2595,12 @@ mod tests {
             Some(Ok(installed)) if installed.iter().any(|plugin| plugin.uuid == "com.example.net" && plugin.source)
         )));
         assert!(cx.debug_bounds("update com.example.net").is_some());
-        assert!(fake.borrow_mut().origins().len() > used);
+        assert!(fake.borrow_mut().uses() > used);
     }
 
     #[gpui::test]
     fn cancel_and_a_refused_archive_write_nothing(cx: &mut TestAppContext) {
-        let path = scratch_deck("install-cancel", None);
+        let path = scratch_deck("install-cancel");
         let (app, cx, _, releases) =
             open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
 
@@ -3045,7 +2631,7 @@ mod tests {
 
     #[gpui::test]
     fn a_lookup_under_way_is_not_started_again(cx: &mut TestAppContext) {
-        let path = scratch_deck("install-twice", None);
+        let path = scratch_deck("install-twice");
         let (app, cx, _, releases) =
             open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
         let held = releases.held.lock().expect("hold the downloads");
@@ -3077,7 +2663,7 @@ mod tests {
 
     #[gpui::test]
     fn an_installed_plugin_is_offered_an_update_which_replaces_it(cx: &mut TestAppContext) {
-        let path = scratch_deck("install-update", None);
+        let path = scratch_deck("install-update");
         let (app, cx, fake, releases) =
             open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
         look_up("github.com/example/net", cx);
@@ -3121,7 +2707,7 @@ mod tests {
                 .expect("read the manifest")
                 .contains("\"1.2.0\"")
         );
-        let used = fake.borrow_mut().origins().len();
+        let used = fake.borrow_mut().uses();
 
         click("install", cx);
         step(&app, cx);
@@ -3138,12 +2724,12 @@ mod tests {
         assert_eq!(plugins_folder(&path), ["com.example.net.sdPlugin"]);
         // The deck looks its plugins up again, which has the host start the
         // new version (`host::replaced`).
-        assert!(fake.borrow_mut().origins().len() > used);
+        assert!(fake.borrow_mut().uses() > used);
     }
 
     #[gpui::test]
     fn replacing_a_copy_from_elsewhere_is_warned_of_and_a_link_is_refused(cx: &mut TestAppContext) {
-        let path = scratch_deck("install-elsewhere", None);
+        let path = scratch_deck("install-elsewhere");
         let (app, cx, _, _) = open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
         look_up("github.com/example/net", cx);
         step(&app, cx);
@@ -3207,7 +2793,7 @@ mod tests {
 
     #[gpui::test]
     fn closing_the_window_forgets_a_release_waiting_to_be_confirmed(cx: &mut TestAppContext) {
-        let path = scratch_deck("install-close", None);
+        let path = scratch_deck("install-close");
         let (app, cx, _, releases) =
             open_to_install(cx, &path, good("1.2.0", &[]).expect("archive"));
         look_up("github.com/example/net", cx);

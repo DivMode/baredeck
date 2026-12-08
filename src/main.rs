@@ -5,7 +5,6 @@ use clap::{Parser, Subcommand};
 use tokio::sync::{mpsc, watch};
 
 mod config;
-mod controls;
 mod deck;
 mod device;
 mod instance;
@@ -13,7 +12,6 @@ mod plugin;
 mod render;
 mod service;
 mod state;
-mod t3;
 mod window;
 
 use config::ConfigFile;
@@ -46,8 +44,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Mode {
-    /// Show live T3 Code state on a Stream Deck MK.2, with no window or icon:
-    /// for a machine without a desktop, under its own service manager.
+    /// Drive a Stream Deck MK.2 with no window or icon: for a machine without
+    /// a desktop, under its own service manager.
     Run {
         #[arg(long)]
         config: PathBuf,

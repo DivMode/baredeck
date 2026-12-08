@@ -3,6 +3,14 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends: ADR 0002 decision 5 (`origin` is now written by the window).
+- Amended: 2026-12-08, T3 Code moved into its plugin (#59; ADR 0006 decision 8).
+  This ADR's T3 Code connection, address field, Reconnect and T3 Code status
+  lines are superseded: the T3 Code plugin (`com.divmode.t3code`) finds T3 Code
+  the same way, its settings are the plugin's `baredeck.json` fields under
+  `[plugins."com.divmode.t3code"]`, Restart lives in the Settings screen's
+  Plugins section, and the T3 Code keys' Offline faces report connection
+  problems. The Settings screen keeps Startup, Stream Deck and Plugins, and
+  `src/window/input.rs` stays for plugin fields and installing from GitHub.
 
 ## Context
 
@@ -48,6 +56,13 @@ the address it serves on, for example
      Amended: with no T3 Code key on the deck, BareDeck doesn't connect, so
      the section says so, shows no connection dot and turns Reconnect off;
      the address stays editable for keys still to come.
+     Amended (2026-12-08, #59): superseded when T3 Code moved into its plugin
+     (ADR 0006 decision 8). The T3 Code section, its address field, Reconnect,
+     and the T3 Code status lines in the window and icon menu are gone; the
+     plugin finds T3 Code the same way (`server-runtime.json`, loopback check),
+     its `origin` and `token_file` are edited through the plugin's
+     `baredeck.json` fields, and restarting a plugin lives in the Plugins
+     section.
    - **Startup:** "Start when I log in" and the icon's switch, moved from the
      deck screen with their behaviour unchanged.
    - **Stream Deck:** whether a Stream Deck MK.2 is connected, and the

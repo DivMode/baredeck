@@ -5,9 +5,9 @@ Node.js, no window running in the background: one small program that talks to
 the deck over USB, draws each key itself, and redraws a key only when what it
 shows has changed.
 
-> Status: early. The first integration being built is T3 Code (live thread
+> Status: early. First-party plugins come with it for T3 Code (live thread
 > status, keys that blink when an agent is waiting on you, new thread, model,
-> effort, weekly usage).
+> effort, weekly usage), UniFi Network and Grafana.
 
 ## Why
 
@@ -41,10 +41,10 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
   Keys are drawn in Rust and sent as the small JPEGs the device expects.
 - **Declarative configuration.** A config file says what each key does, so a
   deck can live in version control or a Nix configuration.
-- **Integrations in Rust.** T3 Code is built in. Other integrations are
-  native plugins that speak the OpenAction protocol, with no web view or
-  JavaScript runtime. A deck without plugin keys runs no plugin code: no
-  thread, socket or timer.
+- **Integrations as native plugins.** Integrations — including T3 Code, UniFi
+  Network and Grafana, which ship as first-party plugins — are native programs
+  that speak the OpenAction protocol, with no web view or JavaScript runtime. A
+  deck without plugin keys runs no plugin code: no thread, socket or timer.
 - **Nothing heavy in the background.** One process drives the deck and shows
   a menu bar or tray icon; its window (GPUI) exists only while you have it
   open.
@@ -57,10 +57,10 @@ independent project that works with their hardware.
 
 ## Running it
 
-You need macOS, Linux or Windows, a 15-key Stream Deck MK.2, a Rust toolchain,
-and the T3 Code desktop app running on the same computer. BareDeck finds T3
-Code by itself. The easiest way in is to open BareDeck (below), which does
-steps 2 and 3 for you.
+You need macOS, Linux or Windows, a 15-key Stream Deck MK.2, and for the T3
+Code deck the T3 Code desktop app running on the same computer. The T3 Code
+plugin finds T3 Code by itself. The easiest way in is to open BareDeck (below),
+which does steps 2 and 3 for you.
 
 1. Install BareDeck:
 
@@ -110,9 +110,12 @@ steps 2 and 3 for you.
    SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0fd9", TAG+="uaccess"
    ```
 
-2. Give it a T3 Code token. The T3 Code desktop app installs a `t3` command in
-   `~/.t3/bin` (`t3.cmd` on Windows); it issues the token and prints only the
-   token, so it never appears on screen if you redirect it:
+2. Give the T3 Code plugin a token, or let it issue one itself. When
+   `token_file` is missing or T3 Code rejects the token, the plugin runs T3
+   Code's own `~/.t3/bin/t3 auth session issue` (`t3.cmd` on Windows) and
+   writes the new token there (mode 0600). If you prefer to issue the token
+   yourself (for example, to omit `orchestration:operate` for a read-only
+   deck), redirect `t3` into the token file so it never appears on screen:
 
    ```sh
    mkdir -p ~/.config/baredeck
@@ -137,19 +140,24 @@ steps 2 and 3 for you.
    `operate` for a read-only deck. The session appears in T3 Code's settings,
    where you can revoke it; issue a new one before it expires.
 3. Copy [the example config](examples/t3-deck.toml) to
-   `~/.config/baredeck/deck.toml` and set `token_file = "token"`; a relative
-   path is resolved beside the config, and `~/` is your home folder, so a
-   deck kept in a shared repository can say `token_file =
-   "~/.config/baredeck/token"`.
+   `~/.config/baredeck/deck.toml`. Its `[plugins."com.divmode.t3code"]` table
+   sets `token_file = "~/.config/baredeck/token"` (an absolute path, or `~/`
+   for your home folder, so a deck kept in a shared repository needs no user
+   name) and leaves `origin` unset so the plugin finds T3 Code automatically:
+   each time it connects it reads the address T3 Code wrote when it started, in
+   `~/.t3/userdata/server-runtime.json`, and follows T3 Code to a new port. The
+   plugin only reads that file. To use a fixed address instead, set
+   `origin = "http://127.0.0.1:3773"`, or `[::1]` for IPv6. Either way the
+   address must be plain `http` on this computer (a loopback address); the
+   plugin refuses any other, from `deck.toml` or from T3 Code's runtime file,
+   so the token never leaves the computer.
 
-   Leave `origin` unset, as the example does, and BareDeck finds T3 Code
-   automatically: each time it connects it reads the address T3 Code wrote
-   when it started, in `~/.t3/userdata/server-runtime.json`, so it follows T3
-   Code to a new port. BareDeck only reads that file. To use a fixed address
-   instead, set `origin = "http://127.0.0.1:3773"`, or `[::1]` for IPv6. Either
-   way the address must be plain `http` on this computer (a loopback
-   address); BareDeck refuses any other, from the file or from T3 Code's
-   runtime file, so the token never leaves the computer.
+   If you installed BareDeck with `cargo install`, also install the T3 Code
+   plugin (the release archives, Homebrew and `BareDeck.app` bring it):
+
+   ```sh
+   baredeck plugin install github.com/DivMode/baredeck/com.divmode.t3code
+   ```
 4. Quit any other application using the Stream Deck, such as Elgato's app or
    OpenDeck, then open BareDeck (below).
 
@@ -165,18 +173,16 @@ baredeck --config path/to/deck.toml
 ```
 
 Without a config, BareDeck writes a starting `deck.toml`, from the example,
-with `token_file = "token"` and `start_at_login = true`. When the token file
-is missing, or T3 Code rejects the token, BareDeck runs T3 Code's own
+with `start_at_login = true` and the T3 Code plugin configured with
+`token_file = "~/.config/baredeck/token"`. When that token file is missing, or
+T3 Code rejects the token, the T3 Code plugin runs T3 Code's own
 `~/.t3/bin/t3 auth session issue` and writes the new token there (mode 0600),
-so `deck.toml` is all there is to set up. A new token that T3 Code rejects
-too is logged, not replaced again, until the token file changes. Then it
-drives the deck and shows its
-window and an icon in the menu bar (macOS) or the system tray (Linux,
+so `deck.toml` is all there is to set up. Then BareDeck drives the deck and
+shows its window and an icon in the menu bar (macOS) or the system tray (Linux,
 Windows). Clicking the icon shows the window, and so does pressing it with
 VoiceOver or the keyboard on macOS; right-clicking it opens its menu, which
-says what the deck is doing (such as "Deck connected to 127.0.0.1:3773
-(automatic)", "T3 Code isn't running" or "Stream Deck unplugged") and has
-Show BareDeck and Quit BareDeck.
+says what the deck is doing (such as "Deck running" or "Stream Deck unplugged")
+and has Show BareDeck and Quit BareDeck.
 
 Closing the window leaves the deck running, with the icon; on Linux the window
 minimizes instead. Show BareDeck, or opening BareDeck again, brings the
@@ -192,46 +198,37 @@ Linux the icon is a StatusNotifierItem: KDE, most other desktops and GNOME
 with the AppIndicator extension show it; a desktop with no tray shows none.
 See [`docs/adr/0004-one-app.md`](docs/adr/0004-one-app.md).
 
-If the deck stays dark, the status line at the bottom of the window says why:
-T3 Code not running, the address it connects to and why that failed, a token
-file that can't be used, or no Stream Deck (another app may be holding it).
-When connected it says which T3 Code, at which address, and whether that
-address was found automatically. Run `baredeck` in a terminal to read the
-details, such as a refused token.
+If the deck stays dark, the status line at the bottom of the window says why
+(for example, no Stream Deck — another app may be holding it — or a
+`deck.toml` that can't be read). When a plugin cannot connect, its keys say
+why on the deck itself (see [T3 Code plugin](#t3-code-plugin)), and its log in
+`~/.config/baredeck/plugin-state/<uuid>.log` has the details.
 
 ### Editing the deck
 
 `deck.toml` is the deck. The window shows the 15 keys exactly as the Stream
-Deck draws them, live from T3 Code, explains what each key shows and does,
-and lets you change a key's type. It has no settings of its own: everything
-it shows comes from the file, and everything it changes is a line you could
-also edit by hand.
+Deck draws them, live from their plugins, explains what each key shows and
+does, and lets you change a key's type and settings. It has no settings of its
+own: everything it shows comes from the file, and everything it changes is a
+line you could also edit by hand.
 
-The Settings button at the top of the window opens the rest of `deck.toml`;
-"Back to the deck" returns to the keys:
+The Settings button at the top of the window opens the rest of `deck.toml` and
+the plugin controls; "Back to the deck" returns to the keys:
 
-- **T3 Code.** Whether BareDeck is connected, to which T3 Code and where.
-  Address: Automatic finds T3 Code by itself and shows the address it found
-  (no `origin` line); Custom takes an address you type (`origin`), checked as
-  you type, and an address BareDeck can't use says why and can't be saved.
-  Reconnect connects to T3 Code again now, with the token file as it is,
-  instead of waiting for the next retry (up to 30 seconds). If T3 Code
-  rejects the token, BareDeck issues a new one, unless it issued that token
-  itself since it started. A deck with no T3 Code keys, only plugin or empty
-  ones, doesn't connect to T3 Code or issue a token at all: this section then
-  says so and Reconnect is off, while the address can still be set. Adding a
-  T3 Code key connects; removing the last one disconnects.
 - **Startup.** "Start when I log in" and the icon's switch.
 - **Stream Deck.** Whether one is connected, and the brightness.
+- **Plugins.** Each plugin the deck's keys use, whether it is running, its
+  memory and CPU use, a Restart button, and installing or updating plugins from
+  GitHub.
 
-Edits show on the Stream Deck as you make them, except the address, which
-BareDeck connects to once it is saved; Save writes them to `deck.toml`,
-changing only the edited values and keeping your comments and layout.
-Choosing Automatic removes the `origin` line. Unsaved edits stay when you
-close the window, until you save them, reload the file or quit. If the file
-changed since the window read it, Save refuses and offers to reload it. The
-two switches take effect and are written to the file as soon as you flip
-them, without Save. See [`docs/adr/0005-settings.md`](docs/adr/0005-settings.md).
+Edits show on the Stream Deck as you make them, except plugin-wide settings
+(such as a server address or token file), which take effect once saved; Save
+writes them to `deck.toml`, changing only the edited values and keeping your
+comments and layout. Unsaved edits stay when you close the window, until you
+save them, reload the file or quit. If the file changed since the window read
+it, Save refuses and offers to reload it. The two switches take effect and are
+written to the file as soon as you flip them, without Save. See
+[`docs/adr/0005-settings.md`](docs/adr/0005-settings.md).
 
 BareDeck checks the file every 500 ms and applies changes made in a text
 editor. If an edit is invalid or the file is temporarily unavailable, the deck
@@ -300,18 +297,18 @@ unit you write.
 
 ### T3 Code controls
 
-The five controls in the example use Turnkey's default thread selection. They
-follow the last thread opened in T3 Code. When it leaves the board, the most
-recently opened remaining thread takes over, followed by the first thread in
-Turnkey's attention order if none has an open stamp.
+The five control actions in the example use Turnkey's default thread selection.
+They follow the last thread opened in T3 Code. When it leaves the board, the
+most recently opened remaining thread takes over, followed by the first thread
+in Turnkey's attention order if none has an open stamp.
 
 | Position (0-based) | TOML key | What it does |
 |---|---|---|
-| 7 | `{ type = "new" }` | Opens a blank thread in the selected thread's project, or in the scratch project when the board is empty. |
-| 8 | `{ type = "model" }` | Shows the selected thread's model and cycles through visible favorites, or through its provider's visible models. |
-| 9 | `{ type = "effort" }` | Shows and cycles through the current model's effort levels. Claude's Ultrathink, when offered, prefixes prompts sent by this deck. |
-| 10 | `{ type = "send", template = "continue" }` | Reviews `Continue.` and its target on release. Press again 750 ms to 10 seconds later to send. A tap starts, steers, or queues as T3 Code decides. A first press held for at least 500 ms reviews a restart. |
-| 11 | `{ type = "plan" }` | Switches the selected thread between Build and Plan when the provider supports Plan. |
+| 7 | `{ type = "plugin", action = "com.divmode.t3code.new" }` | Opens a blank thread in the selected thread's project, or in the scratch project when the board is empty. |
+| 8 | `{ type = "plugin", action = "com.divmode.t3code.model" }` | Shows the selected thread's model and cycles through visible favorites, or through its provider's visible models. |
+| 9 | `{ type = "plugin", action = "com.divmode.t3code.effort" }` | Shows and cycles through the current model's effort levels. Claude's Ultrathink, when offered, prefixes prompts sent by this deck. |
+| 10 | `{ type = "plugin", action = "com.divmode.t3code.send", settings = { template = "continue" } }` | Reviews `Continue.` and its target on release. Press again 750 ms to 10 seconds later to send. A tap starts, steers, or queues as T3 Code decides. A first press held for at least 500 ms reviews a restart. |
+| 11 | `{ type = "plugin", action = "com.divmode.t3code.plan" }` | Switches the selected thread between Build and Plan when the provider supports Plan. |
 
 Give the token both `orchestration:read` and `orchestration:operate` to use
 these controls. A scope refusal briefly shows **Read-only** on the key
@@ -323,16 +320,13 @@ that was pressed. T3 Code assigns these RPC scopes in `RpcAuthorization.ts`.
 | `orchestration.launchThread`, `projects.ensureScratch` | `orchestration:operate` |
 | `orchestration.dispatchCommand` (model, effort, send, plan, and the New key's visit when the row is already listed) | `orchestration:operate` |
 
-The controls use the existing WebSocket. A queued button press signals a
-local Unix socket pair, waking the synchronous reader even if T3 Code is
-between heartbeats. The same thread sends the command and matches its reply.
-
 ### Weekly limit keys
 
-A `weekly-limit` key shows the share of the provider's weekly usage left. When
-the provider cannot run or its limits cannot be read, it says why instead,
-first match wins. A provider that cannot run shows even if a hub still reports
-fresh numbers for it:
+A `com.divmode.t3code.weekly` key shows the share of the provider's weekly
+usage left (`settings = { provider = "codex" }` or `"claudeAgent"`). When the
+provider cannot run or its limits cannot be read, it says why instead, first
+match wins. A provider that cannot run shows even if a hub still reports fresh
+numbers for it:
 
 | Key says | When |
 |---|---|
@@ -345,8 +339,8 @@ A provider is fine when any enabled instance is installed, ready or in warning,
 and signed in. An old figure alone reads **WEEKLY STALE**.
 
 Pressing the key sends `server.refreshProviders` at once. A press while its
-last refresh is unanswered starts no second one. The deck also asks T3 Code to
-rescan limits every five minutes, and every third of those asks is a full
+last refresh is unanswered starts no second one. The plugin also asks T3 Code
+to rescan limits every five minutes, and every third of those asks is a full
 refresh that re-checks provider health, so health is at most 15 minutes old.
 
 ### Plugins
@@ -448,7 +442,7 @@ drawn. A PNG or JPEG whose sides are whole multiples of the key's, such as
 as an SVG is, so it stays sharp; one the key's size is drawn as it is, and
 any other size is resized. BareDeck adds one event of its own:
 `{"event":"setAttention","context":…,"payload":{"on":true}}` makes a key blink
-amber as T3 Code's waiting keys do, until `"on":false` or the plugin stops.
+amber until `"on":false` or the plugin stops.
 With `"image"`, taken as `setImage` takes one and within the same limits, the
 key instead alternates between its face and that image, the title over both,
 and keeps that image when `setImage` changes the face; an image BareDeck
@@ -526,6 +520,7 @@ left, it takes the one whose name ends in this system's target, such as
 `cargo install` users can install them, and OpenDeck can too:
 
 ```sh
+baredeck plugin install github.com/DivMode/baredeck/com.divmode.t3code
 baredeck plugin install github.com/DivMode/baredeck/com.divmode.grafana
 baredeck plugin install github.com/DivMode/baredeck/com.divmode.unifi
 ```
@@ -722,37 +717,35 @@ as `url`), `HTTP <status>` (another HTTP error), `BAD MATCHERS`, `NO UID`,
 #### T3 Code plugin
 
 [`plugins/t3code`](plugins/t3code) is a plugin, `com.divmode.t3code`, with
-T3 Code's monitoring and control keys, drawn as BareDeck's built-in keys draw
-them. It comes with BareDeck (see
-[Plugins that come with BareDeck](#plugins-that-come-with-baredeck)), but no
-default deck uses it yet: the example decks still use the built-in keys. Like
-them, it connects to T3 Code only while one of its keys is on the deck.
+T3 Code's monitoring and control keys. It comes with BareDeck (see
+[Plugins that come with BareDeck](#plugins-that-come-with-baredeck)), and
+[the example deck](examples/t3-deck.toml) and default `deck.toml` use it. It
+connects to T3 Code only while one of its keys is on the deck.
 
-| Action | Shows and does, as the built-in key |
+| Action | Shows and does |
 | --- | --- |
-| `com.divmode.t3code.count` | `count`: `settings = { state = "needs" }` counts `working` (the default), `needs`, `plan` or `failed`. |
-| `com.divmode.t3code.unseen` | `unseen`. A press opens the newest unseen thread in T3 Code. |
-| `com.divmode.t3code.urgent` | `most-urgent`. A press opens that thread in T3 Code. |
-| `com.divmode.t3code.overview` | `overview`. |
-| `com.divmode.t3code.weekly` | `weekly-limit`: `settings = { provider = "claudeAgent" }` or `"codex"` (the default). A press refreshes the limits, as on the built-in key ([Weekly limit keys](#weekly-limit-keys)). |
-| `com.divmode.t3code.new` | `new`: starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
-| `com.divmode.t3code.model` | `model`: shows and cycles the selected thread's model. |
-| `com.divmode.t3code.effort` | `effort`: shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |
-| `com.divmode.t3code.send` | `send`: `settings = { template = "continue" }` (the default). Reviews `Continue.` on release; press again 750 ms to 10 seconds later to send, or hold the first press for at least 500 ms to review a restart. |
-| `com.divmode.t3code.plan` | `plan`: switches the selected thread between Build and Plan when the provider supports it. |
+| `com.divmode.t3code.count` | How many threads are in a state: `settings = { state = "working" }` (the default, with waiting threads beneath), `"needs"` (blinks while any are waiting), `"plan"` or `"failed"`. |
+| `com.divmode.t3code.unseen` | How many finished threads you have not looked at yet, and the newest one's title. Press to open it in T3 Code. |
+| `com.divmode.t3code.urgent` | The thread that needs you most: an approval, a question, a failure or a finished run, blinking while it waits on you. Press to open it in T3 Code. |
+| `com.divmode.t3code.overview` | Working, needs, new and failed thread counts on one key; the needs quadrant blinks while any thread waits on you. |
+| `com.divmode.t3code.weekly` | The share of a provider's weekly usage left and when it resets: `settings = { provider = "codex" }` (the default) or `"claudeAgent"`. Press to refresh the limits ([Weekly limit keys](#weekly-limit-keys)). |
+| `com.divmode.t3code.new` | Starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
+| `com.divmode.t3code.model` | Shows and cycles the selected thread's model. |
+| `com.divmode.t3code.effort` | Shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |
+| `com.divmode.t3code.send` | Sends a message: `settings = { template = "continue" }` (the default). Reviews `Continue.` on release; press again 750 ms to 10 seconds later to send, or hold the first press for at least 500 ms to review a restart. |
+| `com.divmode.t3code.plan` | Switches the selected thread between Build and Plan when the provider supports it. |
 
 A press acts only on the thread the key showed when it went down: opening
 that thread on `unseen` and `urgent`, or refusing with **Thread changed** on a
-control key if another thread took over before the face updated. Keys blink,
-as the built-in ones do, only under BareDeck, the one host with
-`setAttention`.
+control key if another thread took over before the face updated. Keys blink
+only under BareDeck, the one host with `setAttention`.
 
 ```toml
 [plugins."com.divmode.t3code"]
 # The T3 Code token, which the plugin writes itself with T3 Code's own t3
 # command (mode 0600) when the file is missing or T3 Code rejects the token.
 # An absolute path, or one starting with ~/.
-token_file = "~/.config/baredeck/t3-token"
+token_file = "~/.config/baredeck/token"
 # Optional: a fixed loopback address. Left unset, the plugin finds T3 Code
 # each time it connects, in ~/.t3/userdata/server-runtime.json.
 # origin = "http://127.0.0.1:3773"
@@ -765,6 +758,13 @@ issued that T3 Code rejects is not replaced until a day after it was issued,
 so a plugin that keeps restarting doesn't issue one each time; after that,
 one T3 Code revoked or let expire is replaced. Delete the file to have a new token issued at once.
 A token file that is a symbolic link is never replaced.
+
+**Older deck files.** Existing `deck.toml` files that use the older `type = "count"`,
+`"unseen"`, `"most-urgent"`, `"overview"`, `"weekly-limit"`, `"new"`, `"model"`,
+`"effort"`, `"send"` or `"plan"` key forms, or top-level `origin` and
+`token_file` fields, still load as these plugin keys and this
+`[plugins."com.divmode.t3code"]` table. BareDeck never writes the old forms
+back, and leaves them in place so older versions can still read the file.
 
 When the plugin cannot connect, every key shows `T3` with a second line
 saying why; the full message is in the plugin's log
@@ -799,11 +799,11 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 
 Third-party material, with its license text in [`LICENSES/`](LICENSES):
 
-- The T3 Code control keys adapt Turnkey v1.3.0, copyright Alejandro
+- The T3 Code plugin adapts Turnkey v1.3.0, copyright Alejandro
   Martinez ([MIT](LICENSES/turnkey.txt)).
-- The control key glyphs follow Lucide icons, as Turnkey's do
+- The T3 Code plugin's control key glyphs follow Lucide icons, as Turnkey's do
   ([ISC](LICENSES/lucide.txt)).
-- The address field in Settings adapts GPUI's text input example,
+- The text fields in the window adapt GPUI's text input example,
   copyright Zed Industries, Inc. ([Apache-2.0](LICENSES/gpui.txt)).
-- Attention, usage pooling and protocol rules follow T3 Code, copyright T3
-  Tools Inc. ([MIT](LICENSES/t3code.txt)).
+- The T3 Code plugin's attention, usage pooling and protocol rules follow T3
+  Code, copyright T3 Tools Inc. ([MIT](LICENSES/t3code.txt)).

@@ -341,6 +341,13 @@ There were four ways to add integrations without growing the core:
      `controls.rs` and `t3/` leave the core, and the Settings screen's
      T3 Code section (ADR 0005) becomes that plugin's `baredeck.json`.
    - Until then, T3 Code keys stay built in beside plugin keys.
+   - Amended (2026-12-08, #59): done. The core's T3 Code code (`t3/`,
+     `controls.rs`, `render/controls.rs`, built-in key variants and faces, and
+     the Settings screen's T3 Code section and status lines) is gone, the
+     example and default deck use `com.divmode.t3code`, and a read-only alias
+     (`src/config/legacy.rs`) keeps existing deck.toml files loading as plugin
+     keys and `[plugins."com.divmode.t3code"]` without writing the old forms
+     back.
 
 9. **A plugin installs from any GitHub repository.** This is how an ecosystem
    grows without BareDeck hosting anyone's code.
@@ -574,15 +581,19 @@ There were four ways to add integrations without growing the core:
   opening Grafana by a long one (`openUrl`), so with UniFi the protocol has
   now carried live state, long presses and blinking (decision 8).
 
-  Step 5 has begun (#59). The T3 Code plugin (`plugins/t3code`,
-  `com.divmode.t3code`) is built and bundled like the others, with
-  T3 Code's monitoring keys: the counts, unseen, most urgent, overview and
-  weekly limits, drawn at 216 pixels exactly as the window previews the
-  built-in keys (the golden test checks both), which the host reduces to the
-  key by averaging. It connects only while one of its keys is on the deck and
-  keeps only the issued token's SHA-256 and its time in the plugin state.
-  It also has the control actions (`new`, `model`, `effort`, `send` and
-  `plan`), drawn and sending exactly what the core's controls do, with a
-  press acting only on the thread whose face the key showed when it went
-  down. No default deck uses it yet: the built-in T3 Code keys stay in the
-  core until the last step of #59 switches the decks to it.
+  Step 5 is done (2026-12-08, #59). The T3 Code plugin (`plugins/t3code`,
+  `com.divmode.t3code`) carries all of T3 Code's monitoring keys (counts,
+  unseen, most urgent, overview and weekly limits) and control actions (`new`,
+  `model`, `effort`, `send` and `plan`), drawn at 216 pixels (checked by the
+  plugin's golden test) and reduced to the key by averaging, with presses
+  acting only on the thread whose face the key showed when it went down. It
+  connects only while one of its keys is on the deck and keeps only the issued
+  token's SHA-256 and its time in the plugin state. All built-in T3 Code code
+  (`t3/`, `controls.rs`, `render/controls.rs`, `config::Key`'s T3 Code
+  variants, `state::Face`'s T3 Code faces, and ADR 0005's T3 Code settings
+  section, address field, Reconnect and status lines) has left the core, and
+  the example and default deck use `com.divmode.t3code`. Existing deck.toml
+  files using the old key types or top-level `origin` and `token_file` keep
+  loading through a read-only alias (`src/config/legacy.rs`) that maps them to
+  `com.divmode.t3code` plugin keys and `[plugins."com.divmode.t3code"]` without
+  ever writing the old forms back.

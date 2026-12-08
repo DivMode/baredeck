@@ -1,24 +1,18 @@
 use std::{
     sync::{Arc, Mutex, PoisonError},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
 use elgato_streamdeck::{StreamDeck, StreamDeckInput, info::Kind, list_devices, new_hidapi};
 use tokio::sync::mpsc;
 
-use crate::{config::KEYS, controls::Control};
+use crate::config::KEYS;
 
 pub trait Deck {
     fn set_brightness(&mut self, brightness: u8) -> Result<()>;
     fn set_key_image(&mut self, index: u8, jpeg: &[u8]) -> Result<()>;
-}
-
-#[derive(Clone)]
-pub struct ThreadLink {
-    pub environment_id: String,
-    pub thread_id: String,
 }
 
 #[derive(Clone, Default)]
@@ -30,36 +24,22 @@ impl ButtonTargets {
     }
 
     pub fn capture(&self, index: usize) -> Option<ButtonTarget> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)[index].clone()
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)[index]
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub enum ButtonTarget {
-    Open(ThreadLink),
-    Control(Control, Option<String>),
-    Refresh,
     /// A plugin key: its plugin hears both the press and the release.
     Plugin,
 }
 
 pub enum ButtonEvent {
-    Open(ThreadLink),
-    Refresh,
-    Plugin {
-        index: usize,
-        press: Press,
-    },
-    Control {
-        index: usize,
-        control: Control,
-        thread: Option<String>,
-        held: Duration,
-    },
+    Plugin { index: usize, press: Press },
 }
 
 #[derive(Default)]
-pub(crate) struct ButtonState([Option<Instant>; KEYS]);
+struct ButtonState([bool; KEYS]);
 
 /// Whether a key went down or came up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,41 +49,30 @@ pub(crate) enum Press {
 }
 
 impl ButtonState {
-    pub(crate) fn transition(
+    fn transition(
         &mut self,
         index: usize,
         press: Press,
-        now: Instant,
         targets: &ButtonTargets,
     ) -> Option<ButtonEvent> {
         match (press, self.0[index]) {
-            (Press::Down, None) => {
-                self.0[index] = Some(now);
-                match targets.capture(index)? {
-                    ButtonTarget::Open(link) => Some(ButtonEvent::Open(link)),
-                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin {
+            (Press::Down, false) => {
+                self.0[index] = true;
+                targets
+                    .capture(index)
+                    .map(|ButtonTarget::Plugin| ButtonEvent::Plugin {
                         index,
                         press: Press::Down,
-                    }),
-                    ButtonTarget::Control(..) | ButtonTarget::Refresh => None,
-                }
+                    })
             }
-            (Press::Up, Some(start)) => {
-                self.0[index] = None;
-                match targets.capture(index)? {
-                    ButtonTarget::Control(control, thread) => Some(ButtonEvent::Control {
-                        index,
-                        control,
-                        thread,
-                        held: now - start,
-                    }),
-                    ButtonTarget::Refresh => Some(ButtonEvent::Refresh),
-                    ButtonTarget::Plugin => Some(ButtonEvent::Plugin {
+            (Press::Up, true) => {
+                self.0[index] = false;
+                targets
+                    .capture(index)
+                    .map(|ButtonTarget::Plugin| ButtonEvent::Plugin {
                         index,
                         press: Press::Up,
-                    }),
-                    ButtonTarget::Open(_) => None,
-                }
+                    })
             }
             _ => None,
         }
@@ -138,10 +107,9 @@ pub fn connect(brightness: u8, targets: ButtonTargets) -> Result<(impl Deck, But
             loop {
                 match reader.read_input(Some(BLOCKING)) {
                     Ok(StreamDeckInput::ButtonStateChange(buttons)) => {
-                        let now = Instant::now();
                         for (index, down) in buttons.into_iter().take(KEYS).enumerate() {
                             let press = if down { Press::Down } else { Press::Up };
-                            if let Some(event) = previous.transition(index, press, now, &targets)
+                            if let Some(event) = previous.transition(index, press, &targets)
                                 && send.blocking_send(Ok(event)).is_err()
                             {
                                 return;

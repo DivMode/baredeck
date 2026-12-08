@@ -1,4 +1,4 @@
-//! A single-line text field, for T3 Code's address on the Settings screen.
+//! A single-line text field, for plugin settings and installing plugins.
 //!
 //! Adapted from GPUI's own example, `examples/input.rs` in gpui 0.2.2,
 //! copyright 2022 - 2025 Zed Industries, Inc., licensed under the Apache

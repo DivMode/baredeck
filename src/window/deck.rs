@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    config::{Config, KEYS, Key, loopback_origin},
+    config::{Config, KEYS, Key, legacy},
     service::StartAtLogin,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -23,9 +23,6 @@ use toml_edit::{Decor, DocumentMut, Item, Table, Value};
 pub struct Edits {
     pub keys: [Key; KEYS],
     pub brightness: u8,
-    /// `origin` as written or typed, which may not be valid yet; `None`
-    /// finds T3 Code automatically.
-    pub origin: Option<String>,
     /// Each plugin's settings for all its keys, by plugin UUID:
     /// `[plugins."<uuid>"]`.
     pub plugins: BTreeMap<String, Map<String, serde_json::Value>>,
@@ -34,7 +31,6 @@ pub struct Edits {
 impl Edits {
     pub fn same(&self, other: &Self) -> bool {
         self.brightness == other.brightness
-            && self.origin == other.origin
             && self
                 .keys
                 .iter()
@@ -123,11 +119,6 @@ impl DeckFile {
             saved: Edits {
                 keys: config.keys.clone(),
                 brightness: config.brightness,
-                // As written: `config.origin` is the address it names.
-                origin: document
-                    .get("origin")
-                    .and_then(Item::as_str)
-                    .map(str::to_owned),
                 plugins: config.plugins.clone(),
             },
             document,
@@ -158,9 +149,6 @@ impl DeckFile {
                 set_key(&mut document, index, key)?;
             }
         }
-        if edits.origin != self.saved.origin {
-            set_origin(&mut document, edits.origin.as_deref())?;
-        }
         let none = Map::new();
         let uuids: std::collections::BTreeSet<&String> = edits
             .plugins
@@ -170,12 +158,15 @@ impl DeckFile {
         for uuid in uuids {
             let (before, after) = (self.saved.plugin(uuid), edits.plugin(uuid));
             if before != after {
-                set_plugin(
-                    &mut document,
-                    uuid,
-                    before.unwrap_or(&none),
-                    after.unwrap_or(&none),
-                )?;
+                // When the table was built from old top-level fields, write the
+                // whole effective table against an empty base so a partial
+                // table doesn't hide the remaining top-level field.
+                let base = if self.config.t3code_from_top_level && uuid == legacy::T3CODE {
+                    &none
+                } else {
+                    before.unwrap_or(&none)
+                };
+                set_plugin(&mut document, uuid, base, after.unwrap_or(&none))?;
             }
         }
         self.write(&document)
@@ -213,25 +204,6 @@ fn replace_value(item: &mut Item, mut value: Value) -> Result<()> {
         .context("deck config value is not a plain value")?;
     *value.decor_mut() = old.decor().clone();
     *old = value;
-    Ok(())
-}
-
-/// Writes `origin`, checked as loading checks it, or removes the line, so
-/// BareDeck finds T3 Code automatically. A new line goes first in the file,
-/// before the token file, where the example describes it.
-fn set_origin(document: &mut DocumentMut, origin: Option<&str>) -> Result<()> {
-    let Some(origin) = origin else {
-        remove_keeping_comments(document, "origin");
-        return Ok(());
-    };
-    loopback_origin(origin)?;
-    match document.get_mut("origin") {
-        Some(item) => replace_value(item, origin.into())?,
-        None => {
-            document["origin"] = toml_edit::value(origin);
-            document.sort_values_by(|a, _, b, _| (b.get() == "origin").cmp(&(a.get() == "origin")));
-        }
-    }
     Ok(())
 }
 
@@ -360,7 +332,9 @@ fn set_key(document: &mut DocumentMut, index: usize, key: &Key) -> Result<()> {
                 old.remove(&name);
             }
             for (name, value) in table.iter() {
-                if let (Some(item), Some(new)) = (old.get_mut(name), value.as_value()) {
+                if let (Some(item), Some(new)) = (old.get_mut(name), value.as_value())
+                    && item.is_value()
+                {
                     replace_value(item, new.clone())?;
                     continue;
                 }
@@ -374,12 +348,9 @@ fn set_key(document: &mut DocumentMut, index: usize, key: &Key) -> Result<()> {
 
 /// The layout every new deck starts from, the same file the README points to.
 const EXAMPLE: &str = include_str!("../../examples/t3-deck.toml");
-/// The token file a new deck names, beside deck.toml.
-pub const TOKEN_FILE: &str = "token";
 
-/// Writes a new deck.toml with the example layout, its comments, and the
-/// token file beside it, which the deck's T3 Code connection issues. A new
-/// directory for it is private to its owner, as the token will be there.
+/// Writes a new deck.toml with the example layout and its comments. A new
+/// directory for it is private to its owner.
 pub fn write_default_config(path: &Path, start_at_login: StartAtLogin) -> Result<()> {
     ensure!(!path.exists(), "{} already exists", path.display());
     let directory = path.parent().context("the config path has no directory")?;
@@ -391,12 +362,6 @@ pub fn write_default_config(path: &Path, start_at_login: StartAtLogin) -> Result
         .create(directory)
         .with_context(|| format!("create {}", directory.display()))?;
     let mut document: DocumentMut = EXAMPLE.parse().context("parse the example deck")?;
-    let token_file = document["token_file"]
-        .as_value_mut()
-        .context("the example deck has no token_file")?;
-    let decor = token_file.decor().clone();
-    *token_file = TOKEN_FILE.into();
-    *token_file.decor_mut() = decor;
     if start_at_login == StartAtLogin::On {
         document["start_at_login"] = toml_edit::value(true);
     }
@@ -460,8 +425,6 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    use crate::config::{Count, Provider};
-
     use super::*;
 
     fn scratch(name: &str) -> Result<PathBuf> {
@@ -481,9 +444,7 @@ mod tests {
         let directory = scratch("plugin-key")?;
         let path = directory.join("deck.toml");
         let plugin = r#"{ type = "plugin", action = "com.example.net.clients", settings = { site = "default", limit = 5, tags = ["a", "b"], view = { compact = true } } }"#;
-        let original = EXAMPLE
-            .replace("/path/to/t3-token", "token")
-            .replace(r#"{ type = "empty" }"#, plugin);
+        let original = EXAMPLE.replace(r#"{ type = "empty" }"#, plugin);
         ensure!(original.contains(plugin), "the example has an empty key");
         fs::write(&path, &original)?;
 
@@ -492,7 +453,9 @@ mod tests {
             .saved
             .keys
             .iter()
-            .position(|key| matches!(key, Key::Plugin { .. }))
+            .position(
+                |key| matches!(key, Key::Plugin { action, .. } if action == "com.example.net.clients"),
+            )
             .context("the plugin key loads")?;
         let Key::Plugin { action, settings } = &deck.saved.keys[index] else {
             bail!("the key found above is not a plugin key");
@@ -607,17 +570,18 @@ mod tests {
     fn save_changes_only_the_edited_values_and_loads_back() -> Result<()> {
         let directory = scratch("round-trip")?;
         let path = directory.join("deck.toml");
-        let original = EXAMPLE.replace("/path/to/t3-token", "token");
-        fs::write(&path, &original)?;
+        fs::write(&path, EXAMPLE)?;
         let before = Config::load(&path)?;
 
         let mut deck = DeckFile::load(&path)?;
         let mut edits = deck.saved.clone();
-        edits.keys[0] = Key::WeeklyLimit {
-            provider: Provider::ClaudeAgent,
+        edits.keys[0] = Key::Plugin {
+            action: "com.example.net.clients".into(),
+            settings: settings(serde_json::json!({ "kind": "wired" })),
         };
-        edits.keys[14] = Key::Count {
-            state: Count::Failed,
+        edits.keys[14] = Key::Plugin {
+            action: "com.example.net.speed".into(),
+            settings: Map::new(),
         };
         edits.brightness = 35;
         deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
@@ -625,27 +589,27 @@ mod tests {
         let text = fs::read_to_string(&path)?;
         // The hand-written comment survives.
         assert!(text.contains("# Five keys per row, left to right."));
-        assert!(text.contains(r#"token_file = "token""#));
-        assert!(text.contains(r#"{ type = "weekly-limit", provider = "claudeAgent" },"#));
+        assert!(text.contains(
+            r#"{ type = "plugin", action = "com.example.net.clients", settings = { kind = "wired" } },"#
+        ));
         assert!(!directory.join("deck.toml.new").exists());
         // Apart from the three edited values, the file is byte for byte what
         // was there.
-        let expected = original
+        let expected = EXAMPLE
             .replace("brightness = 60", "brightness = 35")
             .replace(
-                r#"{ type = "count", state = "working" }"#,
-                r#"{ type = "weekly-limit", provider = "claudeAgent" }"#,
+                r#"{ type = "plugin", action = "com.divmode.t3code.count", settings = { state = "working" } }"#,
+                r#"{ type = "plugin", action = "com.example.net.clients", settings = { kind = "wired" } }"#,
             )
             .replace(
                 r#"{ type = "empty" }"#,
-                r#"{ type = "count", state = "failed" }"#,
+                r#"{ type = "plugin", action = "com.example.net.speed" }"#,
             );
         assert_eq!(text, expected);
 
         let after = Config::load(&path)?;
         assert_eq!(after.brightness, 35);
-        assert_eq!(after.origin, before.origin);
-        assert_eq!(after.token_file, before.token_file);
+        assert_eq!(after.plugins, before.plugins);
         assert_eq!(format!("{:?}", after.keys), format!("{:?}", edits.keys));
         Ok(())
     }
@@ -701,12 +665,10 @@ mod tests {
     fn keys_written_as_tables_keep_their_comments_and_mode() -> Result<()> {
         let directory = scratch("tables")?;
         let path = directory.join("deck.toml");
-        let mut original = String::from(
-            "origin = \"http://127.0.0.1:3773\"\ntoken_file = \"token\"\nbrightness = 60\n",
-        );
+        let mut original = String::from("brightness = 60\n");
         for key in 0..KEYS {
             original.push_str(&format!(
-                "\n# Key {}\n[[keys]]\ntype = \"count\" # what it counts\nstate = \"working\"\n",
+                "\n# Key {}\n[[keys]]\ntype = \"plugin\" # what it does\naction = \"com.example.net.clients\"\n",
                 key + 1
             ));
         }
@@ -716,16 +678,20 @@ mod tests {
 
         let mut deck = DeckFile::load(&path)?;
         let mut edits = deck.saved.clone();
-        edits.keys[1] = Key::WeeklyLimit {
-            provider: Provider::Codex,
+        edits.keys[1] = Key::Plugin {
+            action: "com.example.net.speed".into(),
+            settings: Map::new(),
         };
         deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
 
         let text = fs::read_to_string(&path)?;
         assert!(text.contains(
-            "# Key 2\n[[keys]]\ntype = \"weekly-limit\" # what it counts\nprovider = \"codex\"\n"
+            "# Key 2\n[[keys]]\ntype = \"plugin\" # what it does\naction = \"com.example.net.speed\"\n"
         ));
-        assert_eq!(text.matches("state = \"working\"").count(), KEYS - 1);
+        assert_eq!(
+            text.matches("action = \"com.example.net.clients\"").count(),
+            KEYS - 1
+        );
         #[cfg(unix)]
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         let after = Config::load(&path)?;
@@ -823,10 +789,13 @@ mod tests {
         let text = fs::read_to_string(&path)?;
         assert!(text.contains("# Five keys per row, left to right."));
         let config = Config::load(&path)?;
-        assert_eq!(config.token_file, directory.join(TOKEN_FILE));
+        assert_eq!(
+            config.plugins[legacy::T3CODE].get("token_file"),
+            Some(&serde_json::json!("~/.config/baredeck/token"))
+        );
+        assert_eq!(config.plugins[legacy::T3CODE].get("origin"), None);
+        assert!(!config.t3code_from_top_level);
         assert!(config.start_at_login);
-        // A new deck finds T3 Code automatically.
-        assert_eq!(config.origin, None);
         #[cfg(unix)]
         assert_eq!(
             fs::metadata(&directory)?.permissions().mode() & 0o777,
@@ -835,57 +804,140 @@ mod tests {
         Ok(())
     }
 
+    const LEGACY_EXAMPLE: &str = include_str!("../../tests/fixtures/legacy-deck.toml");
+
     #[test]
-    fn save_writes_a_custom_origin_and_removes_it_for_automatic() -> Result<()> {
-        let directory = scratch("origin")?;
+    fn saving_other_edits_leaves_old_forms_byte_for_byte() -> Result<()> {
+        let directory = scratch("legacy-untouched")?;
         let path = directory.join("deck.toml");
-        fs::write(&path, EXAMPLE)?;
-        let mut deck = DeckFile::load(&path)?;
-        assert_eq!(deck.saved.origin, None);
-
-        let mut edits = deck.saved.clone();
-        edits.origin = Some("http://localhost:4000".into());
-        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
-        let text = fs::read_to_string(&path)?;
-        assert!(text.starts_with("origin = \"http://localhost:4000\"\n"));
-        assert_eq!(
-            Config::load(&path)?.origin.as_deref(),
-            Some("http://127.0.0.1:4000")
+        let original = format!(
+            "origin = \"http://127.0.0.1:3773\"\n{}",
+            LEGACY_EXAMPLE.replace("/path/to/t3-token", "token")
         );
-        assert_eq!(deck.saved.origin.as_deref(), Some("http://localhost:4000"));
+        fs::write(&path, &original)?;
 
-        // An address loading would refuse is never written.
-        let mut invalid = deck.saved.clone();
-        invalid.origin = Some("http://example.com:4000".into());
-        assert!(deck.save(&invalid).is_err());
-        assert_eq!(fs::read_to_string(&path)?, text);
+        let mut deck = DeckFile::load(&path)?;
+        assert!(deck.config.t3code_from_top_level);
+        let mut edits = deck.saved.clone();
+        edits.brightness = 35;
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
 
-        let mut automatic = deck.saved.clone();
-        automatic.origin = None;
-        deck.save(&automatic)
-            .map_err(|error| anyhow!("{error:?}"))?;
-        assert_eq!(fs::read_to_string(&path)?, EXAMPLE);
-        assert_eq!(Config::load(&path)?.origin, None);
+        assert_eq!(
+            fs::read_to_string(&path)?,
+            original.replace("brightness = 60", "brightness = 35")
+        );
         Ok(())
     }
 
-    /// A deck from before 0.6 has `origin` set, often under the file's own
-    /// comments; choosing Automatic removes the line but keeps them.
     #[test]
-    fn automatic_keeps_the_comments_above_origin() -> Result<()> {
-        let directory = scratch("origin-comments")?;
+    fn an_edited_old_key_is_written_in_the_new_form() -> Result<()> {
+        // Inline keys = [...].
+        let directory = scratch("legacy-key-inline")?;
         let path = directory.join("deck.toml");
-        let header = "# My deck, for the studio Mac.\n# T3 Code runs on its usual port.\n";
-        fs::write(
-            &path,
-            format!("{header}origin = \"http://127.0.0.1:3773\"\n{EXAMPLE}"),
-        )?;
+        fs::write(&path, LEGACY_EXAMPLE)?;
         let mut deck = DeckFile::load(&path)?;
-        let mut automatic = deck.saved.clone();
-        automatic.origin = None;
-        deck.save(&automatic)
-            .map_err(|error| anyhow!("{error:?}"))?;
-        assert_eq!(fs::read_to_string(&path)?, format!("{header}{EXAMPLE}"));
+        let mut edits = deck.saved.clone();
+        edits.keys[0] = Key::Plugin {
+            action: "com.divmode.t3code.count".into(),
+            settings: settings(serde_json::json!({ "state": "failed" })),
+        };
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let text = fs::read_to_string(&path)?;
+        assert_eq!(
+            text,
+            LEGACY_EXAMPLE.replace(
+                r#"{ type = "count", state = "working" }"#,
+                r#"{ type = "plugin", action = "com.divmode.t3code.count", settings = { state = "failed" } }"#,
+            )
+        );
+        assert_eq!(Config::load(&path)?.keys, edits.keys);
+
+        // [[keys]] table form with settings, which becomes a sub-table.
+        let path = directory.join("tables.toml");
+        let mut original = String::from("token_file = \"token\"\nbrightness = 60\n");
+        for key in 0..KEYS {
+            original.push_str(&format!(
+                "\n# Key {}\n[[keys]]\ntype = \"count\" # what it counts\nstate = \"working\"\n",
+                key + 1
+            ));
+        }
+        fs::write(&path, &original)?;
+        let mut deck = DeckFile::load(&path)?;
+        let mut edits = deck.saved.clone();
+        edits.keys[1] = Key::Plugin {
+            action: "com.divmode.t3code.weekly".into(),
+            settings: settings(serde_json::json!({ "provider": "codex" })),
+        };
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let text = fs::read_to_string(&path)?;
+        assert!(
+            text.contains(
+                "# Key 2\n[[keys]]\ntype = \"plugin\" # what it counts\naction = \"com.divmode.t3code.weekly\"\nsettings = { provider = \"codex\" }\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(text.matches("state = \"working\"").count(), KEYS - 1);
+        assert_eq!(Config::load(&path)?.keys, edits.keys);
+        Ok(())
+    }
+
+    #[test]
+    fn editing_t3code_settings_on_an_old_deck_writes_the_whole_table() -> Result<()> {
+        let directory = scratch("legacy-settings")?;
+        let path = directory.join("deck.toml");
+        let original = LEGACY_EXAMPLE.replace("/path/to/t3-token", "token");
+        fs::write(&path, &original)?;
+
+        let mut deck = DeckFile::load(&path)?;
+        assert!(deck.config.t3code_from_top_level);
+        let resolved = std::path::absolute(&path)?
+            .parent()
+            .context("deck has parent")?
+            .join("token")
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow!("non-UTF-8 temp dir"))?;
+        assert_eq!(
+            deck.saved.plugins[legacy::T3CODE].get("token_file"),
+            Some(&serde_json::json!(resolved))
+        );
+
+        let mut edits = deck.saved.clone();
+        edits
+            .plugins
+            .get_mut(legacy::T3CODE)
+            .context("the built table loads")?
+            .insert("origin".into(), "http://127.0.0.1:4000".into());
+        deck.save(&edits).map_err(|error| anyhow!("{error:?}"))?;
+
+        let text = fs::read_to_string(&path)?;
+        // Old top-level token_file stays for older BareDeck versions.
+        assert!(text.contains("token_file = \"token\"\n"), "{text}");
+        // The written table carries both the resolved token_file and the new origin.
+        let table = text
+            .split("[plugins.\"com.divmode.t3code\"]")
+            .nth(1)
+            .context("the plugin table was written")?;
+        assert!(
+            table.contains("origin = \"http://127.0.0.1:4000\""),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("token_file = \"{resolved}\"")),
+            "{table}"
+        );
+
+        let reloaded = Config::load(&path)?;
+        assert!(!reloaded.t3code_from_top_level);
+        assert_eq!(
+            serde_json::Value::Object(reloaded.plugins[legacy::T3CODE].clone()),
+            serde_json::json!({
+                "origin": "http://127.0.0.1:4000",
+                "token_file": resolved,
+            })
+        );
         Ok(())
     }
 }

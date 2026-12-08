@@ -1,7 +1,5 @@
 use std::sync::{Arc, OnceLock};
 
-mod controls;
-
 use anyhow::{Result, anyhow};
 use elgato_streamdeck::{images::convert_image, info::Kind};
 use image::{DynamicImage, ImageBuffer};
@@ -16,9 +14,8 @@ use skrifa::{
 use tiny_skia::{Color, ColorU8, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
 use crate::{
-    config::{Count, Provider},
     plugin::{Image, ImageKind},
-    state::{Alert, Attention, Face, PluginFace, PluginNote, Shown, Trouble},
+    state::{Alert, Face, PluginFace, PluginNote, Shown},
 };
 
 /// BareDeck's one font: its own text, and the text of plugins' SVG images.
@@ -29,9 +26,7 @@ type Rgb = [u8; 3];
 const BLACK: Rgb = [0, 0, 0];
 const TEXT: Rgb = [246, 248, 252];
 const MUTED: Rgb = [155, 171, 193];
-const BLUE: Rgb = [130, 178, 255];
 const AMBER: Rgb = [255, 194, 96];
-const VIOLET: Rgb = [211, 173, 255];
 const MINT: Rgb = [126, 228, 202];
 const RED: Rgb = [255, 129, 137];
 
@@ -111,14 +106,6 @@ impl Renderer {
         let mut tile = Pixmap::new(side, side).ok_or_else(|| anyhow!("invalid tile dimensions"))?;
         match face {
             Face::Empty => tile.fill(color(BLACK)),
-            Face::Offline => {
-                self.panel(&mut tile, RED, Flash::Steady);
-                self.text(&mut tile, "T3", 25.0, (36, 37), 62.0, TEXT);
-                self.text(&mut tile, "OFFLINE", 11.0, (36, 59), 62.0, RED);
-            }
-            Face::Control(control) => self.control(&mut tile, control),
-            Face::ControlResult(label) => self.control_result(&mut tile, label),
-            Face::ControlReview(review) => self.control_review(&mut tile, review),
             Face::Plugin(PluginFace {
                 shown: Some(shown), ..
             }) => self.plugin(&mut tile, shown, phase.flash(face)),
@@ -134,173 +121,6 @@ impl Renderer {
                 self.title(&mut tile, &plugin.name, 28);
                 self.text(&mut tile, note, 9.0, (36, 62), 64.0, accent);
             }
-            Face::Working { working, waiting } if *waiting > 0 => {
-                self.panel(&mut tile, BLUE, Flash::Steady);
-                self.text(&mut tile, &working.to_string(), 32.0, (36, 34), 61.0, TEXT);
-                self.text(&mut tile, "WORKING", 10.0, (36, 48), 64.0, BLUE);
-                self.text(
-                    &mut tile,
-                    &format!("{waiting} WAITING"),
-                    10.0,
-                    (36, 63),
-                    64.0,
-                    MUTED,
-                );
-            }
-            Face::Working { working, .. } => {
-                self.panel(&mut tile, BLUE, Flash::Steady);
-                self.text(&mut tile, &working.to_string(), 42.0, (36, 44), 61.0, TEXT);
-                self.text(&mut tile, "WORKING", 11.0, (36, 61), 64.0, BLUE);
-            }
-            Face::Count(state, count) => {
-                let (label, accent) = match state {
-                    Count::Working => ("WORKING", BLUE),
-                    Count::Needs => ("NEEDS", AMBER),
-                    Count::Plan => ("PLAN", VIOLET),
-                    Count::Failed => ("FAILED", RED),
-                };
-                let flash = phase.flash(face);
-                self.panel(&mut tile, accent, flash);
-                self.text(
-                    &mut tile,
-                    &count.to_string(),
-                    42.0,
-                    (36, 44),
-                    61.0,
-                    if flash == Flash::Flashing {
-                        AMBER
-                    } else {
-                        TEXT
-                    },
-                );
-                self.text(&mut tile, label, 11.0, (36, 61), 64.0, accent);
-            }
-            Face::Unseen(count, title) => {
-                self.panel(&mut tile, MINT, Flash::Steady);
-                self.text(&mut tile, "UNSEEN", 9.0, (36, 14), 64.0, MINT);
-                let baseline = if title.is_some() { 39 } else { 54 };
-                self.text(
-                    &mut tile,
-                    &count.to_string(),
-                    if title.is_some() { 30.0 } else { 40.0 },
-                    (36, baseline),
-                    62.0,
-                    TEXT,
-                );
-                if let Some(title) = title {
-                    self.title(&mut tile, title, 53);
-                }
-            }
-            Face::Urgent(target) => {
-                let (label, accent) = match target.as_ref().map(|(_, state, _)| state) {
-                    Some(Attention::Approval) => ("APPROVAL", AMBER),
-                    Some(Attention::Question) => ("QUESTION", AMBER),
-                    Some(Attention::Failed) => ("FAILED", RED),
-                    Some(Attention::Done) => ("DONE", MINT),
-                    None => ("URGENT", MUTED),
-                };
-                self.panel(&mut tile, accent, phase.flash(face));
-                self.text(&mut tile, label, 10.0, (36, 20), 64.0, accent);
-                if let Some((title, _, _)) = target {
-                    self.title(&mut tile, title, 42);
-                } else {
-                    self.text(&mut tile, "All quiet", 12.0, (36, 48), 64.0, TEXT);
-                }
-            }
-            Face::Overview {
-                working,
-                needs,
-                done,
-                failed,
-            } => {
-                tile.fill(color([10, 14, 22]));
-                for ((label, count, accent), index) in [
-                    ("WORK", working, BLUE),
-                    ("NEED", needs, AMBER),
-                    ("NEW", done, MINT),
-                    ("FAIL", failed, RED),
-                ]
-                .into_iter()
-                .zip(0_i32..)
-                {
-                    let x = 2 + index % 2 * 36;
-                    let y = 2 + index / 2 * 36;
-                    let flash = phase == Phase::Alternate && index == 1 && *needs > 0;
-                    rectangle(
-                        &mut tile,
-                        x as f32,
-                        y as f32,
-                        32.0,
-                        32.0,
-                        tint(accent, if flash { 0.35 } else { 0.12 }),
-                    );
-                    self.text(
-                        &mut tile,
-                        &count.to_string(),
-                        20.0,
-                        (x + 16, y + 19),
-                        29.0,
-                        if flash { AMBER } else { TEXT },
-                    );
-                    self.text(&mut tile, label, 8.0, (x + 16, y + 29), 30.0, accent);
-                }
-            }
-            Face::WeeklyTrouble(provider, trouble) => {
-                let (text, accent) = match trouble {
-                    Trouble::SignedOut => ("SIGNED OUT", AMBER),
-                    Trouble::Error => ("ERROR", RED),
-                    Trouble::Down => ("DOWN", RED),
-                    Trouble::NoAccess => ("NO ACCESS", AMBER),
-                };
-                self.panel(&mut tile, accent, Flash::Steady);
-                self.text(
-                    &mut tile,
-                    provider_label(*provider),
-                    10.0,
-                    (36, 15),
-                    64.0,
-                    accent,
-                );
-                self.text(&mut tile, text, 14.0, (36, 43), 60.0, TEXT);
-                self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
-            }
-            Face::Weekly(provider, weekly) => {
-                let label = provider_label(*provider);
-                let accent = match weekly
-                    .as_ref()
-                    .filter(|weekly| !weekly.stale)
-                    .map(|weekly| weekly.left)
-                {
-                    Some(0..=15) => RED,
-                    Some(16..=35) => AMBER,
-                    Some(_) => MINT,
-                    None => MUTED,
-                };
-                self.panel(&mut tile, accent, Flash::Steady);
-                self.text(&mut tile, label, 10.0, (36, 15), 64.0, accent);
-                if let Some(weekly) = weekly {
-                    self.text(
-                        &mut tile,
-                        &format!("{}%", weekly.left),
-                        27.0,
-                        (36, 39),
-                        64.0,
-                        TEXT,
-                    );
-                    let label = if weekly.stale {
-                        "WEEKLY STALE"
-                    } else {
-                        "WEEKLY LEFT"
-                    };
-                    self.text(&mut tile, label, 8.0, (36, 50), 64.0, accent);
-                    if let Some(date) = &weekly.reset_date {
-                        self.text(&mut tile, &format!("↻ {date}"), 10.0, (36, 64), 64.0, TEXT);
-                    }
-                } else {
-                    self.text(&mut tile, "No data", 12.0, (36, 43), 64.0, TEXT);
-                    self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
-                }
-            }
         }
         Ok(tile)
     }
@@ -309,8 +129,8 @@ impl Renderer {
     /// over it, or an alert in their place while one is shown. A key the
     /// plugin asked to blink (`setAttention`) shows on the blink the image
     /// the plugin gave for it, its title over it as on the face; without
-    /// one, or when it can't be drawn, it flashes amber as T3 Code's waiting
-    /// keys do, its title alone on the flash.
+    /// one, or when it can't be drawn, it flashes amber, its title alone on
+    /// the flash.
     fn plugin(&self, tile: &mut Pixmap, shown: &Shown, flash: Flash) {
         match shown.alert {
             Some(Alert::Ok) => {
@@ -711,13 +531,6 @@ fn svg(tile: &mut Pixmap, drawn: &[u8]) -> bool {
     true
 }
 
-fn provider_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "CODEX",
-        Provider::ClaudeAgent => "CLAUDE",
-    }
-}
-
 fn color([r, g, b]: Rgb) -> Color {
     Color::from_rgba8(r, g, b, 255)
 }
@@ -757,8 +570,6 @@ fn rectangle(tile: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use anyhow::Context;
 
     use super::*;
@@ -1116,372 +927,6 @@ mod tests {
         let filtered =
             image::imageops::resize(&source, SIZE, SIZE, image::imageops::FilterType::Triangle);
         assert_eq!(drawn(&tile), filtered.into_raw());
-        Ok(())
-    }
-
-    /// A control face: `icon` and `label`, with nothing else shown.
-    fn control(icon: crate::controls::Icon, label: &str) -> crate::controls::ControlFace {
-        crate::controls::ControlFace {
-            icon,
-            label: label.to_owned(),
-            color: None,
-            disabled: None,
-            cue: None,
-            active: false,
-            ultrathink: false,
-            badge: None,
-        }
-    }
-
-    /// The T3 Code control faces whose goldens `plugins/t3code` made: every
-    /// control face's parts, the result flashes and the Send review. The
-    /// plugin's `render.rs` tests hold the same list.
-    fn t3code_control_goldens() -> Vec<(&'static str, Face)> {
-        use crate::controls::{Badge, ControlFace, Cue, Icon, ReviewFace, ULTRATHINK_COLORS};
-        let codex = [47, 157, 234];
-        let palette = [[100, 143, 253], [173, 123, 249], [139, 132, 251]];
-        let review = |title: &str, text, restart| {
-            Face::ControlReview(ReviewFace {
-                title: title.to_owned(),
-                text,
-                restart,
-            })
-        };
-        let mut faces = vec![
-            ("control-new", control(Icon::Compose, "")),
-            (
-                "control-new-unavailable",
-                ControlFace {
-                    disabled: Some("No scratch project"),
-                    ..control(Icon::Compose, "")
-                },
-            ),
-            (
-                "control-model-codex",
-                ControlFace {
-                    color: Some(codex),
-                    cue: Some(Cue::Models(3, 1)),
-                    badge: Some(Badge {
-                        initials: "CO".to_owned(),
-                        accent: Some(codex),
-                    }),
-                    ..control(Icon::Codex, "Atlas 6")
-                },
-            ),
-            (
-                "control-model-claude",
-                ControlFace {
-                    color: Some([217, 119, 87]),
-                    cue: Some(Cue::Models(3, 0)),
-                    ..control(Icon::Claude, "Cinder 4")
-                },
-            ),
-            (
-                "control-model-second-instance",
-                ControlFace {
-                    color: Some([76, 155, 255]),
-                    badge: Some(Badge {
-                        initials: "WO".to_owned(),
-                        accent: None,
-                    }),
-                    ..control(Icon::Codex, "Nova 5")
-                },
-            ),
-            (
-                "control-model-initials",
-                ControlFace {
-                    color: Some([91, 135, 191]),
-                    cue: Some(Cue::Models(10, 9)),
-                    ..control(Icon::Initials("AG".to_owned()), "Gemini 3 Pro")
-                },
-            ),
-            (
-                "control-model-two-lines",
-                control(Icon::Model, "Claude Opus 4.5 Extended Thinking"),
-            ),
-            (
-                "control-model-no-thread",
-                ControlFace {
-                    disabled: Some("No thread"),
-                    ..control(Icon::Model, "Model")
-                },
-            ),
-            (
-                "control-effort-medium",
-                ControlFace {
-                    color: Some([173, 123, 249]),
-                    cue: Some(Cue::Efforts(3, 1, palette)),
-                    ..control(Icon::Effort, "Medium")
-                },
-            ),
-            (
-                "control-effort-ultrathink",
-                ControlFace {
-                    cue: Some(Cue::Efforts(3, 2, ULTRATHINK_COLORS)),
-                    ultrathink: true,
-                    ..control(Icon::Effort, "Ultrathink")
-                },
-            ),
-            (
-                "control-effort-none",
-                ControlFace {
-                    disabled: Some("No effort"),
-                    ..control(Icon::Effort, "Effort")
-                },
-            ),
-            ("control-send", control(Icon::Spark, "Continue")),
-            (
-                "control-send-ultrathink",
-                ControlFace {
-                    ultrathink: true,
-                    ..control(Icon::Spark, "Continue")
-                },
-            ),
-            (
-                "control-send-update",
-                ControlFace {
-                    disabled: Some("Update T3 Code"),
-                    ..control(Icon::Spark, "Continue")
-                },
-            ),
-            ("control-plan-build", control(Icon::Build, "Build")),
-            (
-                "control-plan-plan",
-                ControlFace {
-                    active: true,
-                    ..control(Icon::Plan, "Plan")
-                },
-            ),
-            (
-                "control-plan-unavailable",
-                ControlFace {
-                    active: true,
-                    disabled: Some("No plan mode"),
-                    ..control(Icon::Plan, "Plan")
-                },
-            ),
-        ]
-        .into_iter()
-        .map(|(name, face)| (name, Face::Control(face)))
-        .collect::<Vec<_>>();
-        faces.extend([
-            (
-                "result-thread-changed",
-                Face::ControlResult("Thread changed"),
-            ),
-            ("result-no-thread", Face::ControlResult("No thread")),
-            ("result-no-models", Face::ControlResult("No models")),
-            ("result-no-effort", Face::ControlResult("No effort")),
-            ("result-no-plan-mode", Face::ControlResult("No plan mode")),
-            (
-                "result-no-scratch-project",
-                Face::ControlResult("No scratch project"),
-            ),
-            (
-                "result-no-default-model",
-                Face::ControlResult("No default model"),
-            ),
-            ("result-update", Face::ControlResult("Update T3 Code")),
-            ("result-waiting", Face::ControlResult("Waiting")),
-            ("result-read-only", Face::ControlResult("Read-only")),
-            ("result-failed", Face::ControlResult("Failed")),
-            ("result-timed-out", Face::ControlResult("Timed out")),
-            (
-                "review-send",
-                review("Opened in T3 Code", "Continue.", false),
-            ),
-            (
-                "review-restart",
-                review("Opened in T3 Code", "Continue.", true),
-            ),
-            (
-                "review-ultrathink",
-                review("Opened in T3 Code", "Ultrathink:\nContinue.", false),
-            ),
-            (
-                "review-long-title",
-                review(
-                    "Fix the flaky login test that fails on CI",
-                    "Continue.",
-                    false,
-                ),
-            ),
-        ]);
-        faces
-    }
-
-    /// The T3 Code faces whose goldens `plugins/t3code` keeps: each
-    /// monitoring face and, for a blinking one, its blink frame as
-    /// `<name>-blink.png`, then the control faces. The plugin's `render.rs`
-    /// tests hold the same list.
-    fn t3code_goldens() -> Vec<(&'static str, Face)> {
-        use crate::state::Weekly;
-        let weekly = |left, reset: Option<&str>, stale| {
-            Some(Weekly {
-                left,
-                reset_date: reset.map(str::to_owned),
-                stale,
-            })
-        };
-        let urgent =
-            |title: &str, state, waiting| Face::Urgent(Some((title.to_owned(), state, waiting)));
-        vec![
-            ("offline", Face::Offline),
-            (
-                "working-0",
-                Face::Working {
-                    working: 0,
-                    waiting: 0,
-                },
-            ),
-            (
-                "working-3",
-                Face::Working {
-                    working: 3,
-                    waiting: 0,
-                },
-            ),
-            (
-                "working-2-waiting-1",
-                Face::Working {
-                    working: 2,
-                    waiting: 1,
-                },
-            ),
-            ("needs-0", Face::Count(Count::Needs, 0)),
-            ("needs-2", Face::Count(Count::Needs, 2)),
-            ("plan-0", Face::Count(Count::Plan, 0)),
-            ("plan-1", Face::Count(Count::Plan, 1)),
-            ("failed-0", Face::Count(Count::Failed, 0)),
-            ("failed-12", Face::Count(Count::Failed, 12)),
-            ("unseen-0", Face::Unseen(0, None)),
-            (
-                "unseen-1-short-title",
-                Face::Unseen(1, Some("Ship it".to_owned())),
-            ),
-            (
-                "unseen-3-long-title",
-                Face::Unseen(
-                    3,
-                    Some("Fix the flaky login test that fails on CI every other run".to_owned()),
-                ),
-            ),
-            ("urgent-none", Face::Urgent(None)),
-            (
-                "urgent-approval",
-                urgent("Approve the database migration", Attention::Approval, true),
-            ),
-            (
-                "urgent-question",
-                urgent("Which branch?", Attention::Question, true),
-            ),
-            (
-                "urgent-failed",
-                urgent("Release build", Attention::Failed, false),
-            ),
-            (
-                "urgent-done",
-                urgent("Refactor the parser", Attention::Done, false),
-            ),
-            (
-                "overview-0",
-                Face::Overview {
-                    working: 0,
-                    needs: 0,
-                    done: 0,
-                    failed: 0,
-                },
-            ),
-            (
-                "overview-calm",
-                Face::Overview {
-                    working: 5,
-                    needs: 0,
-                    done: 2,
-                    failed: 1,
-                },
-            ),
-            (
-                "overview-needs",
-                Face::Overview {
-                    working: 3,
-                    needs: 2,
-                    done: 1,
-                    failed: 0,
-                },
-            ),
-            (
-                "weekly-codex-72",
-                Face::Weekly(Provider::Codex, weekly(72, Some("Dec 8"), false)),
-            ),
-            (
-                "weekly-codex-30",
-                Face::Weekly(Provider::Codex, weekly(30, Some("Jan 12"), false)),
-            ),
-            (
-                "weekly-claude-10",
-                Face::Weekly(Provider::ClaudeAgent, weekly(10, None, false)),
-            ),
-            (
-                "weekly-codex-stale",
-                Face::Weekly(Provider::Codex, weekly(55, Some("Dec 8"), true)),
-            ),
-            ("weekly-codex-none", Face::Weekly(Provider::Codex, None)),
-            (
-                "weekly-claude-none",
-                Face::Weekly(Provider::ClaudeAgent, None),
-            ),
-            (
-                "weekly-codex-signed-out",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::SignedOut),
-            ),
-            (
-                "weekly-codex-error",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::Error),
-            ),
-            (
-                "weekly-codex-down",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::Down),
-            ),
-            (
-                "weekly-codex-no-access",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::NoAccess),
-            ),
-            (
-                "weekly-claude-down",
-                Face::WeeklyTrouble(Provider::ClaudeAgent, Trouble::Down),
-            ),
-        ]
-        .into_iter()
-        .chain(t3code_control_goldens())
-        .collect()
-    }
-
-    /// The T3 Code plugin draws these faces with its own copy of this
-    /// renderer, checked against the same goldens; this keeps the core's
-    /// drawing from drifting from them until the core's T3 Code keys go.
-    /// The folder may also hold faces the core does not draw (such as the
-    /// plugin's offline reason faces); the plugin's own golden test checks
-    /// the whole folder.
-    #[test]
-    fn t3_code_faces_match_the_t3code_plugins_goldens() -> Result<()> {
-        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/t3code/tests/golden");
-        let renderer = Renderer::new()?;
-        let rgba = |png: &[u8]| -> Result<image::RgbaImage> {
-            Ok(image::load_from_memory_with_format(png, image::ImageFormat::Png)?.to_rgba8())
-        };
-        for (name, face) in t3code_goldens() {
-            let mut frames = vec![(name.to_owned(), Phase::Normal)];
-            if face.blinks() {
-                frames.push((format!("{name}-blink"), Phase::Alternate));
-            }
-            for (file, phase) in frames {
-                let golden = std::fs::read(folder.join(format!("{file}.png")))
-                    .with_context(|| format!("read the golden {file}.png"))?;
-                let drawn = rgba(&renderer.png_bytes(&face, phase, PREVIEW_SCALE)?)?;
-                assert!(drawn.as_raw() == rgba(&golden)?.as_raw(), "{file} differs");
-            }
-        }
         Ok(())
     }
 }

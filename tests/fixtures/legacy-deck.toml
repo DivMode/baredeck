@@ -1,0 +1,35 @@
+# T3 Code's address. Left unset, BareDeck finds T3 Code by itself each time it
+# connects, in the file T3 Code writes when it starts
+# (~/.t3/userdata/server-runtime.json), and follows it to a new port. Set it
+# only to use a fixed loopback address; [::1] works for IPv6.
+# origin = "http://127.0.0.1:3773"
+# The T3 Code token: a relative path is beside this file, and ~/ is your home
+# folder. BareDeck writes the token there itself, with T3 Code's own t3
+# command (mode 0600), when the file is missing or T3 Code rejects the token.
+token_file = "/path/to/t3-token"
+brightness = 60
+
+# BareDeck's icon in the menu bar (macOS) or tray (Linux, Windows). With it
+# off, open BareDeck again to show its window.
+show_menu_bar_icon = true
+
+# Five keys per row, left to right.
+keys = [
+  { type = "count", state = "working" },
+  { type = "count", state = "needs" },
+  { type = "count", state = "plan" },
+  { type = "unseen" },
+  { type = "count", state = "failed" },
+
+  { type = "overview" },
+  { type = "most-urgent" },
+  { type = "new" },
+  { type = "model" },
+  { type = "effort" },
+
+  { type = "send", template = "continue" },
+  { type = "plan" },
+  { type = "weekly-limit", provider = "codex" },
+  { type = "weekly-limit", provider = "claudeAgent" },
+  { type = "empty" },
+]
