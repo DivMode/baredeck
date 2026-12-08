@@ -7,14 +7,21 @@ name: release
 # stored anywhere. crates.io accepts only this workflow file, in this repository,
 # running in the `release` environment, which only `v*` tags may use.
 #
-# A pull request that changes this file, the macOS app or a plugin's manifest
-# builds the binaries without releasing.
+# A pull request that changes this file, the macOS app, its signature check
+# or dependencies, or a plugin's manifest builds the binaries without releasing.
 on:
   push:
     tags: ["v*"]
   pull_request:
     paths:
-      [".github/workflows/release.yml", "macos/**", "assets/icon.svg", "plugins/*/manifest.json"]
+      [
+        ".github/workflows/release.yml",
+        "macos/**",
+        "src/signature.rs",
+        "Cargo.lock",
+        "assets/icon.svg",
+        "plugins/*/manifest.json",
+      ]
 
 permissions:
   contents: read
@@ -174,6 +181,11 @@ jobs:
             security delete-keychain "$keychain"
             codesign --verify --strict "$name/BareDeck.app"
             codesign -d -r- "$name/BareDeck.app" 2>&1 | grep -F 'designated => identifier "io.github.divmode.baredeck" and certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
+            # The app refuses to run without that signature (src/signature.rs),
+            # so the signed app must run. Only the runner's own architecture runs here.
+            if [[ "${{ matrix.target }}" == aarch64-* ]]; then
+              "$name/BareDeck.app/Contents/MacOS/baredeck" --version
+            fi
           else
             cp "$binary" "$name/"
             cp -R "$PLUGINS" "$name/plugins"

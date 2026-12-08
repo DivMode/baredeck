@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "baredeck"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -620,6 +620,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "resvg",
+ "security-framework",
  "serde",
  "serde_json",
  "skrifa",

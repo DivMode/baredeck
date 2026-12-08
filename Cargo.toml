@@ -1,6 +1,6 @@
 [package]
 name = "baredeck"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Lean, native Rust host for the Elgato Stream Deck MK.2"
@@ -53,6 +53,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 # A running plugin's footprint and CPU time for the window
 # (`proc_pid_rusage`, ADR 0006 decision 11), pinned as on Linux.
 libc = ">=0.2.189, <0.2.190"
+# BareDeck.app checks its own signature before it reads a file (src/signature.rs).
+security-framework = "3"
 # Hides the Dock icon while no window is open, and sends the Accessibility
 # press on the menu bar icon to the app.
 objc2 = "0.6"

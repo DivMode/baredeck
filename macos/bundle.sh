@@ -1,6 +1,7 @@
 #!/bin/sh
-# Wraps a built baredeck binary in BareDeck.app: the one layout the release and
-# Nix both install. Needs rsvg-convert (librsvg) and iconutil.
+# Wraps a built baredeck binary in BareDeck.app, as the release ships it. The
+# app runs only once signed with the release identity (src/signature.rs), which
+# the release workflow does next. Needs rsvg-convert (librsvg) and iconutil.
 # Usage: macos/bundle.sh <binary> <directory to put BareDeck.app in> [<plugins>]
 # <plugins> is a folder of <uuid>.sdPlugin folders, as they are installed; they
 # go in Contents/Resources/plugins, where the app installs them from (ADR 0006
