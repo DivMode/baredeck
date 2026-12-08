@@ -1,7 +1,4 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -19,11 +16,7 @@ mod state;
 mod t3;
 mod window;
 
-use config::{Config, ConfigFile};
-use render::{Phase, Renderer};
-use serde::Deserialize;
-use state::{Face, View};
-use t3::protocol::{ServerConfig, Shell, Snapshot, Stamp};
+use config::ConfigFile;
 
 // Without a command, baredeck is the app: the deck, its menu bar or tray icon,
 // and the window that shows the deck and edits deck.toml.
@@ -64,15 +57,6 @@ enum Mode {
         #[cfg(windows)]
         #[arg(long, hide = true)]
         keep_alive: bool,
-    },
-    /// Render a recorded shell snapshot to PNGs.
-    Preview {
-        #[arg(long)]
-        config: PathBuf,
-        #[arg(long)]
-        snapshot: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
     },
     /// Install or update a plugin from a GitHub release.
     Plugin {
@@ -121,11 +105,6 @@ fn main() -> Result<()> {
             keep_alive: true,
         } => service::supervise(&config),
         Mode::Run { config, .. } => run(config),
-        Mode::Preview {
-            config,
-            snapshot,
-            out,
-        } => preview(&Config::load(&config)?, &snapshot, &out),
         Mode::Plugin {
             command: PluginCommand::Install { repository },
         } => plugin::install::install(&repository),
@@ -162,80 +141,6 @@ fn run(path: PathBuf) -> Result<()> {
         .build()
         .context("start the deck's runtime")?
         .block_on(deck::run(config, Some(file), received, state))
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Recording {
-    WithConfig {
-        snapshot: Snapshot,
-        #[serde(rename = "serverConfig")]
-        server_config: Box<ServerConfig>,
-    },
-    Bare(Snapshot),
-}
-
-fn read_recording(bytes: &[u8]) -> Result<(Shell, Option<ServerConfig>)> {
-    let (snapshot, config) =
-        match serde_json::from_slice(bytes).context("parse recorded T3 Code snapshot")? {
-            Recording::Bare(snapshot) => (snapshot, None),
-            Recording::WithConfig {
-                snapshot,
-                server_config,
-            } => (snapshot, Some(*server_config)),
-        };
-    let mut shell = Shell::default();
-    shell.replace(snapshot)?;
-    Ok((shell, config))
-}
-
-fn preview(config: &Config, snapshot: &Path, out: &Path) -> Result<()> {
-    let (shell, server) =
-        read_recording(&fs::read(snapshot).context("read recorded T3 Code snapshot")?)?;
-    let recorded_at = shell
-        .threads
-        .values()
-        .map(|thread| thread.updated_at.stamp)
-        .chain(server.as_ref().and_then(ServerConfig::latest_usage_check))
-        .max()
-        .unwrap_or_else(Stamp::now);
-    let (mut view, _) = View::derive(&shell.threads, server.as_ref(), recorded_at);
-    if let Some(server) = &server {
-        let mut board = controls::Board::default();
-        board.refresh(&shell, server, recorded_at);
-        view.controls = Some(board.panel(&shell, server).view([None; config::KEYS]));
-    }
-    let actions = plugin::actions(&config.keys);
-    let lookups = if actions.is_empty() {
-        Default::default()
-    } else {
-        plugin::find(&plugin::directory()?, &actions)
-    };
-    let renderer = Renderer::new()?;
-    fs::create_dir_all(out).context("create preview directory")?;
-    for (index, key) in config.keys.iter().enumerate() {
-        let number = index + 1;
-        let face = match key {
-            config::Key::Plugin { action, .. } => {
-                Face::Plugin(plugin::face(action, lookups.get(action)))
-            }
-            key => Face::for_key(index, key, Some(&view)),
-        };
-        renderer.png(
-            &face,
-            Phase::Normal,
-            &out.join(format!("key-{number:02}.png")),
-        )?;
-        let alternate = out.join(format!("key-{number:02}-blink.png"));
-        if face.blinks() {
-            renderer.png(&face, Phase::Alternate, &alternate)?;
-        } else if let Err(error) = fs::remove_file(alternate)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error).context("remove stale preview frame");
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -497,24 +497,6 @@ pub struct ServerConfig {
     pub settings: ServerSettings,
 }
 
-impl ServerConfig {
-    pub fn latest_usage_check(&self) -> Option<Stamp> {
-        let native = self
-            .providers
-            .iter()
-            .filter_map(|provider| provider.usage_limits.as_ref());
-        let hub = self
-            .usage_limit_sources
-            .iter()
-            .flatten()
-            .flat_map(|source| source.accounts.iter().map(|account| &account.usage_limits));
-        native
-            .chain(hub)
-            .filter_map(|limits| Stamp::from_iso(&limits.checked_at))
-            .max()
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
