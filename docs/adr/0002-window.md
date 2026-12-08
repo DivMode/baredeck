@@ -21,6 +21,16 @@
 - Amended: 2026-12-06, plugins (ADR 0006): decision 2's "no workspace". The
   repository is a Cargo workspace so first-party plugins build beside the
   host, which is still one binary with no library target.
+- Amended: 2026-12-08, T3 Code moved into its plugin (#59; ADR 0006
+  decision 8): decisions 5, 10 and 12. The window's own T3 Code section is
+  gone. The plugin's Address and Token file fields are declared in its
+  `baredeck.json`, and their values are saved to
+  `[plugins."com.divmode.t3code"]`, so Save may now write
+  `token_file`; it still never touches the token file itself. The plugin
+  issues the token (`plugins/t3code/src/token.rs`, where the `~/.t3/bin/t3`
+  path now lives) and waits a day before replacing a token it issued that
+  T3 Code rejects. The default deck sets
+  `token_file = "~/.config/baredeck/token"` in that table.
 
 ## Context
 

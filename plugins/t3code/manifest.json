@@ -63,7 +63,7 @@
     {
       "UUID": "com.divmode.t3code.new",
       "Name": "New thread",
-      "Tooltip": "Starts a new thread in the same project as the thread you opened last, or in a scratch project when there is none, and opens it in T3 Code.",
+      "Tooltip": "Starts a new thread in the project of the thread you opened last in T3 Code (or, when none was opened, the first on the board: one waiting on you, then one running, and so on), or in a scratch project when there is none, and opens it in T3 Code.",
       "Icon": "imgs/new",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/new" }]
@@ -71,7 +71,7 @@
     {
       "UUID": "com.divmode.t3code.model",
       "Name": "Model",
-      "Tooltip": "The model of the thread you opened last. Press to switch to the next of your favorite models.",
+      "Tooltip": "The model of the thread you opened last in T3 Code (or, when none was opened, the first on the board: one waiting on you, then one running, and so on). Press to switch to the next of your favorite models.",
       "Icon": "imgs/model",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/model" }]
@@ -79,7 +79,7 @@
     {
       "UUID": "com.divmode.t3code.effort",
       "Name": "Effort",
-      "Tooltip": "The thinking effort of the thread you opened last. Press to step through the levels its model offers.",
+      "Tooltip": "The thinking effort of the thread you opened last in T3 Code (or, when none was opened, the first on the board: one waiting on you, then one running, and so on). Press to step through the levels its model offers.",
       "Icon": "imgs/effort",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/effort" }]
@@ -87,7 +87,7 @@
     {
       "UUID": "com.divmode.t3code.send",
       "Name": "Send a message",
-      "Tooltip": "Sends “Continue.” to the thread you opened last. The first press shows what goes where; press again within 10 seconds to send. Hold the first press half a second to restart the thread instead.",
+      "Tooltip": "Sends “Continue.” to the thread you opened last in T3 Code (or, when none was opened, the first on the board: one waiting on you, then one running, and so on). The first press shows what goes where; press again 0.75 to 10 seconds later to send. Hold the first press half a second to restart the thread instead.",
       "Icon": "imgs/send",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/send" }]
@@ -95,7 +95,7 @@
     {
       "UUID": "com.divmode.t3code.plan",
       "Name": "Build or Plan",
-      "Tooltip": "Whether the thread you opened last builds right away or plans first. Press to switch, when its provider supports planning.",
+      "Tooltip": "Whether the thread you opened last in T3 Code (or, when none was opened, the first on the board: one waiting on you, then one running, and so on) builds right away or plans first. Press to switch, when its provider supports planning.",
       "Icon": "imgs/plan",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plan" }]

@@ -11,7 +11,7 @@
       "name": "token_file",
       "label": "Token file",
       "type": "file",
-      "placeholder": "~/.config/baredeck/t3-token",
+      "placeholder": "~/.config/baredeck/token",
       "help": "Where the T3 Code token is kept. The plugin writes it there itself, with T3 Code's own t3 command (mode 0600), when the file is missing or T3 Code rejects the token. The token itself stays out of deck.toml."
     }
   ],

@@ -3,10 +3,10 @@ name = "baredeck"
 version = "0.6.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Live T3 Code state on a Stream Deck MK.2"
+description = "Lean, native Rust host for the Elgato Stream Deck MK.2"
 repository = "https://github.com/DivMode/baredeck"
 readme = "README.md"
-keywords = ["stream-deck", "streamdeck", "t3code", "elgato"]
+keywords = ["stream-deck", "streamdeck", "openaction", "elgato"]
 categories = ["command-line-utilities", "hardware-support"]
 exclude = [".github/"]
 
@@ -19,20 +19,18 @@ elgato-streamdeck = "0.14"
 # The plugin host's async WebSocket reads and writes; tokio-tungstenite already
 # depends on it.
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-# Random command IDs from the system: getentropy, BCryptGenRandom or getrandom.
+# Random names for the temporary folders plugins are installed through, from
+# the system: getentropy, BCryptGenRandom or getrandom.
 getrandom = "0.4"
 # The window. Metal shaders compile when the app starts, so building needs
 # only the Command Line Tools, not Xcode's `metal` compiler.
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-# Waits on the T3 Code socket until data, a deadline or a key press: kqueue,
-# epoll or IOCP.
-polling = "3"
 # SVG key images from plugins (ADR 0006 decision 5), with their text in the
 # embedded Inter. GPUI already builds it.
 resvg = { version = "0.45", default-features = false, features = ["text"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = "1"
 # Key text: Inter's glyph outlines, read only as drawn. GPUI uses it on Linux.
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
@@ -44,9 +42,8 @@ toml = "1"
 toml_edit = { version = "0.25.21", features = ["serde"] }
 # The menu bar or tray icon. GPUI has none (ADR 0004 decision 4).
 tray-icon = { version = "0.28", default-features = false }
-# HTTP to T3 Code, and HTTPS to GitHub for `baredeck plugin install` (ADR 0006
-# decision 9): rustls with ring, both already in the tree, and Mozilla's roots
-# compiled in.
+# HTTPS to GitHub for `baredeck plugin install` (ADR 0006 decision 9): rustls
+# with ring, both already in the tree, and Mozilla's roots compiled in.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Plugin archives (ADR 0006 decision 9): reading deflate with flate2 on
 # zlib-rs, both already in the tree; the tests write stored entries.
@@ -84,8 +81,8 @@ libc = ">=0.2.189, <0.2.190"
 
 [target.'cfg(windows)'.dependencies]
 # The login item (the Run registry key, a named stop event, no console window),
-# a second launch bringing the running window forward, the local calendar
-# day of a weekly-limit reset, and a running plugin's memory and CPU time.
+# a second launch bringing the running window forward, and a running plugin's
+# memory and CPU time.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -94,7 +91,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
-    "Win32_System_Time",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

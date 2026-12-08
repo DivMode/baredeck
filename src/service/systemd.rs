@@ -113,7 +113,7 @@ pub fn unit(program: &Path, config: &Path) -> Result<String> {
     Ok(format!(
         "# Written by BareDeck for \"Start when I log in\"; turning that off removes it.
 [Unit]
-Description=BareDeck: T3 Code on a Stream Deck
+Description=BareDeck: Stream Deck host
 # A desktop app: it starts with the graphical session and stops with it.
 PartOf=graphical-session.target
 After=graphical-session.target
