@@ -6,7 +6,8 @@
   consequence "Every new kind of key is Rust code in this repository". New
   integrations are OpenAction plugins; T3 Code stays built in until it
   becomes one. Decision 3 gains one exception: `plugin-state/`, where
-  BareDeck keeps what plugins write.
+  BareDeck keeps what plugins write. On 2026-12-08 it also closed decision
+  5: no JavaScript bridge will be built.
 
 ## Context
 
@@ -43,7 +44,8 @@ a native Rust UI framework such as GPUI.
 4. **Integrations are Rust modules in this repository**, starting with T3 Code.
 5. **Elgato JavaScript plugin compatibility is out of the core.** If added, it
    runs as an opt-in bridge that starts Node only when such a plugin is
-   configured, so users who do not use one pay nothing.
+   configured, so users who do not use one pay nothing. (Amended by ADR 0006:
+   no such bridge will be built. Every plugin is a native program.)
 6. **No resident UI.** A settings editor, if ever built, is a separate GPUI app
    that runs only while editing. (Amended by ADR 0002: the editor is
    BareDeck's own window, which runs only while it is open and ships in the

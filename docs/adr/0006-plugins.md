@@ -100,8 +100,12 @@ There were four ways to add integrations without growing the core:
    - A `manifest.<os>.json` overrides fields in `manifest.json`.
    - The program is chosen the way OpenDeck chooses it. BareDeck does not run
      `.js` or `.html` code paths, and does not run Windows-only plugins under
-     Wine. ADR 0001 decision 5 still applies: a Node bridge may come later as
-     an opt-in extra.
+     Wine.
+   - Amended: no Node bridge, web view or Wine layer will be built, opt-in or
+     not, because each brings back the weight BareDeck exists to avoid. Every
+     plugin is a native program. First-party plugins are native Rust programs
+     held to decision 11's budgets, and Rust on the `openaction` crate is the
+     way to write one.
    - The window lists any plugin it cannot run, with the reason.
    - Amended: a key finds its plugin by Elgato's naming rule. BareDeck reads
      the folders whose plugin UUID prefixes the action UUID, longest prefix
