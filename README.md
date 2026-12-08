@@ -490,7 +490,7 @@ built for the same system:
 - the Linux archives hold them in `plugins/` beside the binary;
 - the Homebrew formula (Linux) installs them in `share/baredeck/plugins`
   under its prefix, beside `bin/`;
-- `cargo install` brings none: from the release after 0.6.2, install each
+- `cargo install` brings none: from 0.7.0 on, install each
   with `baredeck plugin install github.com/DivMode/baredeck/<uuid>` (see
   [Installing and updating plugins](#installing-and-updating-plugins)),
   which takes the `<uuid>-<target>.streamDeckPlugin` file of the
@@ -529,8 +529,8 @@ plugin's UUID after the repository, BareDeck keeps only
 `<uuid>.streamDeckPlugin` and `<uuid>-….streamDeckPlugin`, and the plugin it
 installs must then be the one named. Either way, when more than one file is
 left, it takes the one whose name ends in this system's target, such as
-`-aarch64-apple-darwin.streamDeckPlugin`. BareDeck's own releases after
-0.6.2 carry each of its plugins this way, as
+`-aarch64-apple-darwin.streamDeckPlugin`. BareDeck's own releases from 0.7.0 on
+carry each of its plugins this way, as
 `<uuid>-<target>.streamDeckPlugin` for each system they are built for, so
 `cargo install` users can install them, and OpenDeck can too:
 
