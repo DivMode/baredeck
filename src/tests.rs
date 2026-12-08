@@ -1261,3 +1261,133 @@ fn a_plugin_key_shows_its_plugin_whether_or_not_t3_code_is_connected() {
         Face::Offline
     );
 }
+
+/// `count` real plugin faces, as the T3 Code plugin sends them: its golden
+/// 216x216 PNGs, in name order and repeated, so no two in a row are the same.
+/// For the ignored latency measurements.
+pub fn plugin_faces(count: usize) -> Result<Vec<Vec<u8>>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/t3code/tests/golden");
+    let mut paths = fs::read_dir(&folder)
+        .with_context(|| format!("read {}", folder.display()))?
+        .map(|entry| Ok(entry?.path()))
+        .filter(|path| {
+            path.as_ref().map_or(true, |path: &std::path::PathBuf| {
+                path.extension().is_some_and(|ext| ext == "png")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    paths.sort();
+    let goldens = paths
+        .iter()
+        .map(fs::read)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    anyhow::ensure!(
+        goldens.len() > 1,
+        "no plugin goldens in {}",
+        folder.display()
+    );
+    for golden in &goldens {
+        let decoded = image::load_from_memory_with_format(golden, image::ImageFormat::Png)?;
+        anyhow::ensure!(decoded.dimensions() == (216, 216), "a golden isn't 216x216");
+    }
+    // A face the same as the one before would change nothing, and its sample
+    // would time nothing.
+    anyhow::ensure!(
+        goldens
+            .iter()
+            .zip(goldens.iter().cycle().skip(1))
+            .all(|(face, next)| face != next),
+        "two goldens in a row are the same"
+    );
+    Ok(goldens.iter().cycle().take(count).cloned().collect())
+}
+
+/// Prints `samples`' nearest-rank p50 and p99 and their maximum, in
+/// microseconds.
+pub fn report_latency(label: &str, samples: &mut [Duration]) {
+    let percentile = |sorted: &[Duration], percent: usize| {
+        sorted[(sorted.len() * percent).div_ceil(100).saturating_sub(1)].as_micros()
+    };
+    samples.sort_unstable();
+    let (p50, p99) = (percentile(samples, 50), percentile(samples, 99));
+    let max = samples.last().map_or(0, Duration::as_micros);
+    println!(
+        "{label} ({} samples): p50={p50} us p99={p99} us max={max} us",
+        samples.len()
+    );
+}
+
+/// Measures the time from `Controller::set_plugins` plus `update` until a
+/// changed 216x216 plugin PNG is downscaled, JPEG-encoded and handed to the
+/// deck (ADR 0006 decision 11). The USB transfer to a real deck isn't in it.
+///
+/// Run with:
+/// `cargo test --release --locked -- --ignored --nocapture plugin_face_write_latency`
+#[test]
+#[ignore]
+fn plugin_face_write_latency() -> Result<()> {
+    const SAMPLES: usize = 500;
+    const ACTION: &str = "com.example.net.clients";
+
+    let pngs = plugin_faces(SAMPLES + 1)?;
+
+    let mut images = pngs.into_iter().map(|png| {
+        Image::raster(png)
+            .ok()
+            .context("216x216 PNG was not recognized as a raster image")
+    });
+    let initial = images.next().context("initial image")??;
+    let images: Vec<Image> = images.collect::<Result<_>>()?;
+    assert_eq!(images.len(), SAMPLES);
+
+    let face_with = |image: Image| PluginFace {
+        action: ACTION.to_owned(),
+        name: "Clients".to_owned(),
+        note: PluginNote::Running,
+        shown: Some(Shown {
+            image: Some(image),
+            title: None,
+            alert: None,
+            attention: false,
+            flash: None,
+        }),
+    };
+
+    let mut keys: [Key; KEYS] = std::array::from_fn(|_| Key::Empty);
+    keys[0] = plugin_key(ACTION);
+    let deck = RecordingDeck::default();
+    let mut controller = Controller::new(deck.clone(), keys, ButtonTargets::default())?;
+    let now = Instant::now();
+
+    let mut plugins: [Option<PluginFace>; KEYS] = Default::default();
+    plugins[0] = Some(face_with(initial));
+    controller.set_plugins(plugins);
+    controller.update(None, now)?;
+    let initial_writes = deck.take();
+    assert_eq!(initial_writes.len(), KEYS);
+    let mut previous_jpeg = initial_writes[0].1.clone();
+
+    let mut samples = Vec::with_capacity(SAMPLES);
+    for image in images {
+        let mut plugins: [Option<PluginFace>; KEYS] = Default::default();
+        plugins[0] = Some(face_with(image));
+        let started = std::time::Instant::now();
+        controller.set_plugins(plugins);
+        controller.update(None, now)?;
+        let elapsed = started.elapsed();
+
+        let writes = deck.take();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, 0);
+        assert_ne!(writes[0].1, previous_jpeg);
+        if samples.is_empty() {
+            let jpeg = image::load_from_memory_with_format(&writes[0].1, image::ImageFormat::Jpeg)?;
+            assert_eq!(jpeg.dimensions(), (72, 72));
+        }
+        previous_jpeg = writes[0].1.clone();
+        samples.push(elapsed);
+    }
+
+    report_latency("plugin face -> device write", &mut samples);
+    Ok(())
+}
