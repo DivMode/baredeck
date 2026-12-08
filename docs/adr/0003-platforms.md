@@ -5,10 +5,11 @@
 - Superseded in part: 2026-12-04, ADR 0004 decision 8: login items restart
   BareDeck only after a crash.
 - Amended: 2026-12-08, T3 Code moved into its plugin (#59; ADR 0006
-  decision 8): decisions 1 to 3 now describe the T3 Code plugin's reader
-  (`plugins/t3code`), which keeps `polling` and `getrandom`. BareDeck itself
-  no longer uses `polling`, and uses `getrandom` only to name the temporary
-  folders of `baredeck plugin install`.
+  decision 8): decisions 1 to 3, and decision 6's `t3.cmd`, now describe the
+  T3 Code plugin (`plugins/t3code`), which keeps `polling` and `getrandom`
+  and runs `t3.cmd` without a console. BareDeck itself no longer uses
+  `polling`, and uses `getrandom` only to name the temporary folders it
+  installs plugins through (`src/plugin/install.rs`).
 
 ## Context
 

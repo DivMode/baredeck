@@ -19,7 +19,7 @@ elgato-streamdeck = "0.14"
 # The plugin host's async WebSocket reads and writes; tokio-tungstenite already
 # depends on it.
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-# Random temporary folder names for `baredeck plugin install` from the system:
+# Random names for the temporary folders plugins are installed through, from the system:
 # getentropy, BCryptGenRandom or getrandom.
 getrandom = "0.4"
 # The window. Metal shaders compile when the app starts, so building needs

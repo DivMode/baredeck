@@ -35,7 +35,8 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 | Processes | 2: BareDeck and the T3 Code plugin | 2 |
 
 BareDeck's figures were taken while T3 Code was still built in; moving it into
-its plugin left BareDeck's own CPU unchanged and lowered its own memory. The
+its plugin left BareDeck's own CPU unchanged and lowered its memory (the
+headless deck, `baredeck run`, from 4.8 MB to 3.6 MB). The
 plugin's were taken with the same keys against the same server. A blinking key
 costs the plugin nothing: it asks once, and BareDeck alternates the two frames
 itself.
@@ -147,9 +148,9 @@ install the T3 Code plugin first, as step 3 shows).
    `orchestration:operate` lets the control keys act (see below). The session
    appears in T3 Code's settings, where you can revoke it. When a token
    expires or is revoked, the plugin replaces it with one that has both
-   scopes; for a read-only deck, leave out `operate` and make the token file a
-   symbolic link to your token, which the plugin never replaces, and issue a
-   new one before it expires.
+   scopes. For a read-only deck, leave out `operate`, keep the token in another
+   private file, and make the token file a symbolic link to it; the plugin
+   never replaces a link, so issue a new token before it expires.
 3. Copy [the example config](examples/t3-deck.toml) to
    `~/.config/baredeck/deck.toml`. Its `[plugins."com.divmode.t3code"]` table
    sets `token_file = "~/.config/baredeck/token"` (an absolute path, or `~/`
@@ -778,7 +779,8 @@ A token file that is a symbolic link is never replaced.
 `token_file` fields, still load as these plugin keys and this
 `[plugins."com.divmode.t3code"]` table. The top-level fields are used only
 while that table is absent or empty; once it has any setting, as it does
-after you save one in the window, the table wins. An old relative
+after you save one in the window, only the table is read, and a top-level
+field it leaves out is ignored. An old relative
 `token_file` still means a file beside `deck.toml`. BareDeck never writes the
 old forms back, and leaves them in place so older versions can still read
 the file.

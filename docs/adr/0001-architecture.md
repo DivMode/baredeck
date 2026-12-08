@@ -5,8 +5,8 @@
 - Superseded in part: 2026-12-06, by ADR 0006 (plugins): decision 4 and the
   consequence "Every new kind of key is Rust code in this repository". New
   integrations are OpenAction plugins; T3 Code stays built in until it
-  becomes one, which it did on 2026-12-08 (#59). Decision 3 gains one exception: `plugin-state/`, where
-  BareDeck keeps what plugins write. On 2026-12-08 it also closed decision
+  becomes one, which it did on 2026-12-08 (#59). Decision 3 gains one
+  exception: `plugin-state/`, where BareDeck keeps what plugins write. On 2026-12-08 it also closed decision
   5: no JavaScript bridge will be built.
 
 ## Context
