@@ -34,10 +34,11 @@ the equivalent monitoring keys (CPU time over 60 seconds, memory as the
 | Memory | 19 MB, plus 4 MB for the T3 Code plugin | 19 MB, plus 4 MB |
 | Processes | 2: BareDeck and the T3 Code plugin | 2 |
 
-BareDeck's figures were taken while T3 Code was still built in; moving it into
-its plugin left BareDeck's own CPU unchanged and lowered its memory (the
-headless deck, `baredeck run`, from 4.8 MB to 3.6 MB). The
-plugin's were taken with the same keys against the same server. A blinking key
+BareDeck's figures were taken while T3 Code was still built in, with the deck
+attached. Moving T3 Code into its plugin left BareDeck's own CPU unchanged and
+lowered its memory: with no Stream Deck attached, the headless deck
+(`baredeck run`) went from 4.8 MB to 3.6 MB. The plugin's were taken with the
+same keys against the same server. A blinking key
 costs the plugin nothing: it asks once, and BareDeck alternates the two frames
 itself.
 
