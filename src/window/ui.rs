@@ -1425,8 +1425,14 @@ impl AppView {
         } else {
             Emphasis::Secondary
         };
+        // A fixed height, and at most two lines of message: the deck is
+        // centred together with this row, so a row that grew when its
+        // message changed (the path, then "Unsaved changes…", in another
+        // system's font) would move the deck.
         div()
             .w(px(5. * KEY + 4. * GAP + 52.))
+            .h(px(40.))
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(12.))
@@ -1444,7 +1450,7 @@ impl AppView {
                     ),
                 )
             })
-            .child(div().flex_1().min_w(px(0.)).child(message))
+            .child(div().flex_1().min_w(px(0.)).line_clamp(2).child(message))
     }
 
     /// The status line at the bottom of the window.
