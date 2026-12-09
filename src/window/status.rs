@@ -1,6 +1,5 @@
 //! What BareDeck says about itself, decided in one place: the window's status
-//! line, the icon's menu line, and the Settings screen's line on the Stream
-//! Deck. Plain facts in, every sentence out.
+//! line and the icon's menu line. Plain facts in, every sentence out.
 
 use std::path::Path;
 
@@ -46,8 +45,6 @@ pub struct Line {
 pub struct Status {
     /// The window's status line.
     pub line: Line,
-    /// The Settings screen's Stream Deck line.
-    pub device: String,
     /// The icon's menu line.
     pub short: String,
     /// What the window and the log say while a read of deck.toml is slow.
@@ -79,11 +76,6 @@ pub fn describe(facts: &Facts) -> Status {
     };
     Status {
         line,
-        device: match facts.deck_error {
-            Some(error) => not_running(error),
-            None if facts.device => PLUGGED_IN.into(),
-            None => UNPLUGGED.into(),
-        },
         short: short(facts),
         waiting,
     }
@@ -199,7 +191,6 @@ mod tests {
         });
         let sentence = "The deck is not running: the deck stopped; BareDeck's log says why.";
         assert_eq!(stopped.line, line(sentence, Health::Problem));
-        assert_eq!(stopped.device, sentence);
         assert_eq!(stopped.short, "Deck stopped");
     }
 
@@ -210,7 +201,6 @@ mod tests {
             connected.line,
             line("A Stream Deck MK.2 is connected.", Health::Ok)
         );
-        assert_eq!(connected.device, "A Stream Deck MK.2 is connected.");
         assert_eq!(connected.short, "Deck running");
 
         let unplugged = describe(&Facts {
@@ -218,7 +208,6 @@ mod tests {
             ..facts()
         });
         assert_eq!(unplugged.line, line(UNPLUGGED_TEXT, Health::Problem));
-        assert_eq!(unplugged.device, UNPLUGGED_TEXT);
         assert_eq!(unplugged.short, "Stream Deck unplugged");
     }
 }

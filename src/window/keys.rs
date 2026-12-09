@@ -2,37 +2,12 @@
 
 use crate::config::Key;
 
-/// A choice in the key type picker. `key` is what choosing it sets when the
-/// key had another type.
-pub struct Kind {
-    pub name: &'static str,
-    pub key: Key,
-}
-
-pub const KINDS: [Kind; 1] = [Kind {
-    name: "Empty",
-    key: Key::Empty,
-}];
-
-/// The position of `key`'s type in `KINDS`. The match has no wildcard, so a
-/// new key type does not compile until it has a place in the picker. A
-/// plugin key is `PLUGIN`, the pill after `KINDS`: it has no key to set
-/// until one of the installed plugins' actions is chosen.
-pub fn kind_of(key: &Key) -> usize {
-    match key {
-        Key::Empty => 0,
-        Key::Plugin { .. } => PLUGIN,
-    }
-}
-
-/// The key type picker's Plugin pill, after `KINDS`.
-pub const PLUGIN: usize = KINDS.len();
-
-/// The key's name, what it shows, and what pressing it does.
+/// The key's name, what it shows, and what pressing it does (only when it has
+/// something useful to say, such as a missing plugin).
 pub struct About {
     pub name: String,
     pub shows: String,
-    pub press: String,
+    pub press: Option<String>,
 }
 
 /// What the window knows of a plugin key's action.
@@ -57,7 +32,7 @@ pub fn about(key: &Key, offer: Offer<'_>) -> About {
         Key::Empty => About {
             name: "Empty".to_owned(),
             shows: "A dark key.".to_owned(),
-            press: "Pressing it does nothing.".to_owned(),
+            press: None,
         },
         Key::Plugin { action, .. } => plugin_about(action, offer),
     }
@@ -83,7 +58,7 @@ fn plugin_about(action: &str, offer: Offer<'_>) -> About {
                     },
                     str::to_owned,
                 ),
-                press: format!("Pressing it tells {plugin}, which decides what happens."),
+                press: None,
             }
         }
         Offer::Missing => About {
@@ -91,14 +66,14 @@ fn plugin_about(action: &str, offer: Offer<'_>) -> About {
             shows: format!(
                 "No installed plugin has the action {action}, so the key shows NOT INSTALLED. Its plugin's .sdPlugin folder goes in the plugins folder."
             ),
-            press: "Pressing it does nothing until its plugin is installed.".to_owned(),
+            press: Some("Pressing it does nothing until its plugin is installed.".to_owned()),
         },
         Offer::Unknown => About {
             name: action.to_owned(),
             shows: format!(
                 "What the plugin with the action {action} draws on it. BareDeck is still looking for that plugin."
             ),
-            press: "Pressing it tells the plugin, which decides what happens.".to_owned(),
+            press: None,
         },
     }
 }

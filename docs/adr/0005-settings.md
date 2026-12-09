@@ -3,6 +3,8 @@
 - Status: accepted
 - Date: 2026-12-06
 - Amends: ADR 0002 decision 5 (`origin` is now written by the window).
+- Amended: 2026-12-08, Settings is laid out by section and edits save
+  themselves (ADR 0007): decision 3.
 - Amended: 2026-12-08, T3 Code moved into its plugin (#59; ADR 0006 decision 8).
   This ADR's T3 Code connection, address field, Reconnect and T3 Code status
   lines are superseded: the T3 Code plugin (`com.divmode.t3code`) finds T3 Code

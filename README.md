@@ -206,16 +206,17 @@ and has Show BareDeck and Quit BareDeck.
 Closing the window leaves the deck running, with the icon; on Linux the window
 minimizes instead. Show BareDeck, or opening BareDeck again, brings the
 window back: only one BareDeck runs at a time. Quit BareDeck, from the icon,
-the button at the top right of the window, or Cmd-Q on macOS, clears the keys,
-turns the deck's backlight off and exits. An unplugged Stream Deck does not
-stop BareDeck: it finds the deck again within a few seconds of plugging it in.
+the app menu or Cmd-Q on macOS, or from the window's title bar on Linux and
+Windows, clears the keys, turns the deck's backlight
+off and exits. An unplugged Stream Deck does not stop BareDeck: it finds the
+deck again within a few seconds of plugging it in.
 
 The "Show the icon in the menu bar" switch in Settings ("in the tray" on Linux
 and Windows; `show_menu_bar_icon` in `deck.toml`) hides the icon. Without it,
-open BareDeck again to show the window, and quit with the window's button. On
-Linux the icon is a StatusNotifierItem: KDE, most other desktops and GNOME
-with the AppIndicator extension show it; a desktop with no tray shows none.
-See [`docs/adr/0004-one-app.md`](docs/adr/0004-one-app.md).
+open BareDeck again to show the window. On Linux the icon is a
+StatusNotifierItem: KDE, most other desktops and GNOME with the AppIndicator
+extension show it; a desktop with no tray shows none. See
+[`docs/adr/0004-one-app.md`](docs/adr/0004-one-app.md).
 
 If the deck stays dark, the window says why: a `deck.toml` that can't be read
 fills the window with the reason, and the status line at the bottom says when
@@ -226,40 +227,46 @@ why on the deck itself (see [T3 Code plugin](#t3-code-plugin)), and its log in
 
 ### Editing the deck
 
-`deck.toml` is the deck. The window shows the 15 keys exactly as the Stream
-Deck draws them, live from their plugins, explains what each key shows and
-does, and lets you change a key's type and settings. It has no settings of its
-own: everything it shows comes from the file, and everything it changes is a
-line you could also edit by hand.
+`deck.toml` is the deck. The window shows the 15 keys in the middle exactly as
+the Stream Deck draws them, live from their plugins, the selected key's name,
+description, settings and Clear key underneath, and every installed plugin's
+actions on the right. Select a key and click an action, drag an action onto any
+key, or drag one key onto another to swap them, settings and all. It has no
+settings of its own: everything it shows comes from the file, and everything it
+changes is a line you could also edit by hand.
 
-The Settings button at the top of the window opens the rest of `deck.toml` and
-the plugin controls; "Back to the deck" returns to the keys:
+The Settings button at the top of the window (or Cmd-, on macOS, Ctrl-, on
+Linux and Windows) opens Settings in the same window, with a section list on
+the left; Done returns to the keys:
 
-- **Startup.** "Start when I log in" and the icon's switch.
-- **Stream Deck.** Whether one is connected, and the brightness.
-- **A section for each plugin** with settings that all its keys share, such
-  as UniFi Network's console and API key file or T3 Code's address and token
-  file, under the plugin's name, whether or not its keys are on the deck.
-- **Plugins.** Each plugin the deck's keys use, whether it is running, its
-  memory and CPU use, a Settings button that scrolls to its section when it
-  has one, a Restart button, and installing or updating plugins from GitHub.
+- **General.** "Start when I log in", the icon's switch, and the deck file's
+  path.
+- **Stream Deck.** Brightness.
+- **One section per installed plugin**, whether or not a key uses it: whether
+  the deck runs it, its memory and CPU use and Restart (or that no key uses
+  it), the settings all its keys share (such as UniFi Network's console and API
+  key file or T3 Code's address and token file), and Update when it came from
+  GitHub. Each plugin's heading in the action list has a Settings link straight
+  to its section.
+- **Install a plugin.** Installing plugins from GitHub.
 
-Edits show on the Stream Deck as you make them, except plugin-wide settings
-(such as a server address or token file), which take effect once saved; Save
-writes them to `deck.toml`, changing only the edited values and keeping your
-comments and layout. Unsaved edits stay when you close the window, until you
-save them, reload the file or quit. If the file changed since the window read
-it, Save refuses and offers to reload it. The two switches take effect and are
-written to the file as soon as you flip them, without Save. See
-[`docs/adr/0005-settings.md`](docs/adr/0005-settings.md).
-
-BareDeck checks the file every 500 ms and applies changes made in a text
-editor. If an edit is invalid or the file is temporarily unavailable, the deck
-keeps the last valid version. Save follows symbolic links and writes to the
-final target. Both the target file and its directory must be writable, so a
-deck in the read-only Nix store still opens read-only. Opened from Explorer on
-Windows, BareDeck closes the console window Windows gives it. See
-[`docs/adr/0002-window.md`](docs/adr/0002-window.md).
+There is no Save button: every finished edit writes `deck.toml` at once,
+changing only the edited values and keeping your comments and layout. Clicks,
+drops, swaps, Clear key and switches write immediately; the brightness slider
+previews on the deck while dragged and writes on release; text fields wait for
+Return, or for you to leave the key, the Settings section or the window (the
+field says when what you typed is not saved yet), so a half-typed address or
+file path reaches neither `deck.toml` nor the deck nor a plugin. If the file
+changed since the window read it, the write refuses and offers "Reload from
+file". Whenever there is no unwritten edit, BareDeck checks the file every
+500 ms and reloads changes made in a text editor automatically. If an edit is
+invalid or the file is
+temporarily unavailable, the deck keeps the last valid version. Writes follow
+symbolic links to the final target. Both the target file and its directory must
+be writable, so a deck in the read-only Nix store still opens read-only. Opened
+from Explorer on Windows, BareDeck closes the console window Windows gives it.
+See [`docs/adr/0002-window.md`](docs/adr/0002-window.md) and
+[`docs/adr/0007-deck-editor.md`](docs/adr/0007-deck-editor.md).
 
 ### Start at login
 
@@ -398,21 +405,23 @@ keys = [
 token_file = "~/.config/example/token"
 ```
 
-The window makes a plugin key too: select a key, pick Plugin as its type,
-and choose one of the installed plugins' actions, then Save. The list shows
-every plugin in the plugins folder, read when it is shown, including the ones
+The window makes a plugin key too: select a key and click one of the installed
+plugins' actions on the right, or drag an action onto any key; drag one key
+onto another to swap them, settings and all. The action list shows every plugin
+in the plugins folder, read when the window is open, including the ones
 BareDeck can't run, with why. Actions a plugin hides from its list, or makes
-only for dials, are not offered. Choosing another action drops the key's
-settings, since they belong to the action they were written for.
+only for dials, are not offered. Putting another action on a key starts with no
+settings, since the old ones belonged to the action they were written for.
 
 A plugin describes its settings for the window in a `baredeck.json` beside
 its `manifest.json`. The window then draws them as fields: the action's own
-settings under "This key" when one of its keys is selected, and the ones
-every key of the plugin shares in the plugin's section of the Settings
-screen, which the key panel's "<Plugin> settings" button opens. Save writes
-them to `deck.toml`. A key's own settings reach the plugin at once, like any other
-edit; the shared ones only once saved, as they usually name a server and a
-key, and a server address half typed is another server:
+settings under "This key" beneath the deck when one of its keys is selected,
+and the ones every key of the plugin shares in the plugin's section of Settings,
+which the Settings link beside the plugin in the action list opens. Each
+finished edit writes `deck.toml` at once; text, number and file fields stay in
+the field while typing and apply only on Return, or when you leave the key, the
+section or the window, so a half-typed server address or key path reaches
+neither `deck.toml` nor the plugin:
 
 ```json
 {
@@ -458,12 +467,12 @@ system (`CodePathMac`, `CodePathWin` or `CodePathLin`, or `CodePaths` by
 target) and lets it connect only from this computer, only once, and only
 under the UUID it was started with. A plugin that exits is started again after
 1 second, doubling to at most 30. Its output goes to
-`plugin-state/<uuid>.log` beside the plugins folder. The Settings screen's
-Plugins section lists the plugins the deck uses, whether each is running, and
-each running one's memory and CPU, read every 2 seconds only while the window
-is open; each plugin BareDeck can run has a Restart, which stops it and starts
-it again at once, without the pause after a stop. It also installs and
-updates plugins from GitHub (see
+`plugin-state/<uuid>.log` beside the plugins folder. Each plugin's section in
+Settings shows whether the deck runs it and, while it runs, its memory and CPU,
+read every 2 seconds only while the window is open; each plugin BareDeck can
+run has a Restart, which stops it and starts it again at once, without the
+pause after a stop, and Update when it was installed from GitHub. Settings'
+"Install a plugin" section installs plugins from GitHub (see
 [Installing and updating plugins](#installing-and-updating-plugins)). A
 plugin whose program is replaced on disk, as an update replaces it, is
 stopped and its new program started the next time BareDeck looks plugins up.
@@ -587,7 +596,7 @@ once; on Windows, quit it before updating. Releases marked as pre-releases
 install only when named with `@<tag>`. BareDeck never checks for updates by
 itself.
 
-The window does the same from the Settings screen's Plugins section: type
+The window does the same from Settings' "Install a plugin" section: type
 `github.com/<owner>/<repo>`, with `/<plugin uuid>` for one plugin of several
 and `@<tag>` for one release, and click Look up. It checks the release exactly as the command does, then shows the same
 facts and the same warning, with Install and Cancel; nothing is written
@@ -598,8 +607,8 @@ release you looked up. The confirmation then says where the installed copy
 came from, and warns in red when that isn't the repository you looked up,
 since the release would get the plugin's settings and any key in them. A
 plugin folder that is a link, such as to a build of your own, is never
-replaced. Each plugin with a `baredeck-source.json` has Update
-beside it, which looks up the latest release of the repository it came from,
+replaced. Each plugin with a `baredeck-source.json` has Update in its Settings
+section, which looks up the latest release of the repository it came from,
 as `baredeck plugin update` does. The download and the install run on a
 thread of their own only while you wait for them; while one runs, the
 section says so and another can't start. Afterwards the deck uses the

@@ -1,12 +1,13 @@
 //! Installing and updating plugins from GitHub in the window (ADR 0006
-//! decision 9). The Settings screen's Plugins section takes a repository,
-//! looks its release up and checks the archive, shows what it would install
-//! with the trust statement, and installs only once the user confirms; each
-//! plugin installed from GitHub has Update. Every step, check and message is
-//! the command's own (`plugin::install`). Each step runs on a thread of its
-//! own, started by the user's click and gone when the step ends: never on
-//! the window's thread, GPUI's background executor or the deck's loop
-//! (ADR 0004), and nothing runs until the user asks.
+//! decision 9, ADR 0007 decision 3). Settings' "Install a plugin" section
+//! takes a repository, looks its release up and checks the archive, shows
+//! what it would install with the trust statement, and installs only once the
+//! user confirms; each plugin installed from GitHub has Update in its own
+//! Settings section. Every step, check and message is the command's own
+//! (`plugin::install`). Each step runs on a thread of its own, started by the
+//! user's click and gone when the step ends: never on the window's thread,
+//! GPUI's background executor or the deck's loop (ADR 0004), and nothing runs
+//! until the user asks.
 
 use std::thread;
 
@@ -16,7 +17,15 @@ use crate::plugin::install::{self, Kind, Offer};
 
 use super::*;
 
-/// What the Plugins section's install is doing.
+/// Which Settings section owns the active install or update step.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum InstallTarget {
+    #[default]
+    Install,
+    Plugin(String),
+}
+
+/// What the install or update is doing.
 #[derive(Default)]
 pub(super) enum Install {
     #[default]
@@ -35,6 +44,10 @@ pub(super) enum Install {
 impl AppView {
     /// Look up: the release of the repository typed into the field.
     fn look_up(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.install, Install::Working(_)) {
+            return;
+        }
+        self.install_target = InstallTarget::Install;
         let argument = self.install_field.read(cx).text().trim().to_owned();
         let directory = self.effects.plugins.clone();
         let fetch = Arc::clone(&self.effects.fetch);
@@ -66,12 +79,17 @@ impl AppView {
     pub(super) fn forget_install(&mut self) {
         if !matches!(self.install, Install::Working(_)) {
             self.install = Install::Idle;
+            self.install_target = InstallTarget::Install;
         }
     }
 
-    /// Update, beside a plugin installed from GitHub: the latest release of
-    /// the repository it came from, which must hold the same plugin.
+    /// Update, in a plugin's Settings section: the latest release of the
+    /// repository it came from, which must hold the same plugin.
     fn look_up_update(&mut self, uuid: String, cx: &mut Context<Self>) {
+        if matches!(self.install, Install::Working(_)) {
+            return;
+        }
+        self.install_target = InstallTarget::Plugin(uuid.clone());
         let directory = self.effects.plugins.clone();
         let fetch = Arc::clone(&self.effects.fetch);
         self.work(
@@ -173,8 +191,8 @@ impl AppView {
         cx.notify();
     }
 
-    /// The Plugins section's install from GitHub, then Update beside each
-    /// plugin installed from there.
+    /// The "Install a plugin" section's body: repository input, Look up, and
+    /// status or confirmation for lookups started here.
     pub(super) fn render_install(&self, cx: &mut Context<Self>) -> gpui::Div {
         let working = matches!(self.install, Install::Working(_));
         let look_up = button("look up", "Look up", Emphasis::Secondary)
@@ -182,90 +200,105 @@ impl AppView {
             .when(!working, |this| {
                 this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.look_up(cx)))
             });
-        let part = div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(label("Install from GitHub"))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .w(px(380.))
-                            .debug_selector(|| "install field".into())
-                            .child(self.install_field.clone()),
-                    )
-                    .child(look_up),
-            );
-        let part = match &self.install {
-            Install::Idle => part.child(text(13., MUTED).line_height(relative(1.5)).child(
+        let part = div().flex().flex_col().gap(px(10.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(260.))
+                        .debug_selector(|| "install field".into())
+                        .child(self.install_field.clone()),
+                )
+                .child(look_up),
+        );
+        if self.install_target == InstallTarget::Install {
+            part.child(self.render_install_state(
                 "A repository whose releases hold a plugin, as github.com/<owner>/<repo>, \
                  with /<plugin UUID> for one of several plugins and @<tag> for one release. \
                  Nothing is installed until you confirm.",
-            )),
-            Install::Working(doing) => part.child(text(13., MUTED).child(doing.clone())),
-            Install::Failed(error) => part.child(
-                text(13., RED)
-                    .line_height(relative(1.5))
-                    .child(error.clone()),
-            ),
-            Install::Done(said) => part.child(
-                text(13., TEXT)
-                    .line_height(relative(1.5))
-                    .child(said.clone()),
-            ),
-            Install::Confirm(offer) => part.child(render_offer(offer, cx)),
-        };
-        part.children(self.render_updates(cx))
+                cx,
+            ))
+        } else if let Install::Working(doing) = &self.install {
+            part.child(text(13., MUTED).child(doing.clone()))
+        } else {
+            part.child(text(13., MUTED).line_height(relative(1.5)).child(
+                "A repository whose releases hold a plugin, as github.com/<owner>/<repo>, \
+                 with /<plugin UUID> for one of several plugins and @<tag> for one release. \
+                 Nothing is installed until you confirm.",
+            ))
+        }
     }
 
-    /// Update beside each listed plugin installed from GitHub; `None` when
-    /// there is none, or the list isn't read.
-    fn render_updates(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let Some(Ok(installed)) = &self.installed else {
+    /// Update card for a plugin's Settings section, shown when the plugin was
+    /// installed from GitHub (`plugin.source`) or an update for it is active.
+    pub(super) fn render_plugin_update(
+        &self,
+        plugin: &plugin::Installed,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let active = self.install_target == InstallTarget::Plugin(plugin.uuid.clone());
+        if !plugin.source && !active {
             return None;
-        };
+        }
         let working = matches!(self.install, Install::Working(_));
         let availability = if working {
             Availability::Disabled
         } else {
             Availability::Enabled
         };
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(label("Installed from GitHub"));
-        let mut any = false;
-        for (position, plugin) in installed.iter().filter(|plugin| plugin.source).enumerate() {
-            any = true;
+        let mut body = div().flex().flex_col().gap(px(12.));
+        if plugin.source {
             let selector = format!("update {}", plugin.uuid);
-            let mut update = pill(("update", position), "Update", Pick::Other, availability)
-                .debug_selector(move || selector);
+            let mut update = pill(
+                SharedString::from(format!("update {}", plugin.uuid)),
+                "Update",
+                Pick::Other,
+                availability,
+            )
+            .debug_selector(move || selector);
             if !working {
                 let uuid = plugin.uuid.clone();
                 update = update.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
                     app.look_up_update(uuid.clone(), cx)
                 }));
             }
-            rows = rows.child(
+            body = body.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
                     .child(
-                        text(14., TEXT)
+                        text(13., MUTED)
                             .flex_1()
                             .min_w(px(0.))
-                            .child(plugin.name.clone()),
+                            .child("Installed from GitHub."),
                     )
                     .child(update),
             );
         }
-        any.then_some(rows)
+        if active && !matches!(self.install, Install::Idle) {
+            body = body.child(self.render_install_state("", cx));
+        }
+        Some(section("Update", body))
+    }
+
+    fn render_install_state(&self, idle: &str, cx: &mut Context<Self>) -> gpui::Div {
+        match &self.install {
+            Install::Idle => text(13., MUTED)
+                .line_height(relative(1.5))
+                .child(idle.to_owned()),
+            Install::Working(doing) => text(13., MUTED).child(doing.clone()),
+            Install::Failed(error) => text(13., RED)
+                .line_height(relative(1.5))
+                .child(error.clone()),
+            Install::Done(said) => text(13., TEXT)
+                .line_height(relative(1.5))
+                .child(said.clone()),
+            Install::Confirm(offer) => render_offer(offer, cx),
+        }
     }
 }
 

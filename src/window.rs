@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::{instance, plugin, service};
 
-actions!(baredeck, [Quit]);
+actions!(baredeck, [Quit, Settings]);
 
 /// What the icon's menu, another launch of BareDeck and the Dock ask for.
 pub enum Request {
@@ -116,16 +116,26 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
         }
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys(input::bindings());
+        cx.bind_keys([gpui::KeyBinding::new("secondary-,", Settings, None)]);
         #[cfg(target_os = "macos")]
         {
             cx.bind_keys([gpui::KeyBinding::new("cmd-q", Quit, None)]);
             cx.set_menus(vec![gpui::Menu {
                 name: "BareDeck".into(),
-                items: vec![gpui::MenuItem::action("Quit BareDeck", Quit)],
+                items: vec![
+                    gpui::MenuItem::action("Settings…", Settings),
+                    gpui::MenuItem::separator(),
+                    gpui::MenuItem::action("Quit BareDeck", Quit),
+                ],
             }]);
         }
         tray::forward_events(requests);
         let view = cx.new(|cx| ui::AppView::new(path, program, ui::Effects::real(), cx));
+        let open_settings = view.clone();
+        cx.on_action(move |_: &Settings, cx| {
+            open_settings.update(cx, |app, cx| app.open_settings(cx));
+            show(&open_settings, cx);
+        });
         let closed = view.clone();
         cx.on_window_closed(move |cx| {
             let gone = closed.read(cx).window.is_some_and(|handle| {
@@ -142,7 +152,7 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
         .detach();
         let quitting = view.clone();
         cx.on_app_quit(move |cx| {
-            quitting.update(cx, |app, _| app.quit());
+            quitting.update(cx, |app, cx| app.quit(cx));
             async {}
         })
         .detach();
@@ -197,7 +207,7 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
     }
     #[cfg(target_os = "macos")]
     show_in_dock(Dock::Shown);
-    let bounds = Bounds::centered(None, size(px(1080.), px(760.)), cx);
+    let bounds = Bounds::centered(None, size(px(1120.), px(840.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -205,15 +215,19 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.), px(14.))),
         }),
-        window_min_size: Some(size(px(1000.), px(740.))),
+        window_min_size: Some(size(px(1060.), px(760.))),
         ..Default::default()
     };
     let root = view.clone();
+    #[cfg(target_os = "linux")]
+    let closing = view.clone();
     if let Err(error) = cx.open_window(options, |window, cx| {
         // GPUI on Linux ends its event loop when the last window closes, so
-        // closing the window minimizes it instead.
+        // closing the window minimizes it instead. That is still leaving the
+        // window, which finishes any field being typed (ADR 0007).
         #[cfg(target_os = "linux")]
-        window.on_window_should_close(cx, |window, _| {
+        window.on_window_should_close(cx, move |window, cx| {
+            closing.update(cx, |app, cx| app.commit_dirty_fields(cx));
             window.minimize_window();
             false
         });
