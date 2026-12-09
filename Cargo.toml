@@ -1,6 +1,6 @@
 [package]
 name = "baredeck"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Lean, native Rust host for the Elgato Stream Deck MK.2"
