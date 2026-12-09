@@ -600,7 +600,12 @@ the window can't update a plugin that a key is using: quit BareDeck and run
 a UniFi Network console's status through its local Network Integration API. It
 asks only while one of its keys is on the deck, and only for what those keys
 show: the clients every 15 seconds, the WAN rate every 5, the gateway and
-devices every 30. A press fetches that key's figure at once. It speaks the
+devices every 30. A press fetches that key's figure at once. To find the
+gateway, the plugin looks for a device carrying the Integration API's
+`gateway` feature and, on consoles whose device list omits it, matches the MAC
+against the console's `stat/device-basic` list. That fallback is one extra
+small request, made only while the gateway isn't known: once on a console
+that has one, and with every device poll on a site that has none. It speaks the
 protocol OpenDeck uses, but it has no property inspector, so its settings
 come only from BareDeck's `deck.toml`: edited there, or in the window through
 its `baredeck.json`.

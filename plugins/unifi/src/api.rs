@@ -1,6 +1,8 @@
-//! The console's local Network Integration API (UniFi Network 11.1.61):
-//! only the requests and fields the keys use. Every request is a GET with
-//! the `X-API-KEY` header, follows no redirect, gives up after 8 seconds and
+//! The console's local Network Integration API (UniFi Network 11.1.61) —
+//! plus `/proxy/network/api/s/<site>/stat/device-basic` when the device list
+//! omits the `gateway` feature and the gateway is not yet known: only the
+//! requests and fields the keys use. Every request is a GET with the
+//! `X-API-KEY` header, follows no redirect, gives up after 8 seconds and
 //! reads at most 2 MB.
 
 use std::{sync::Arc, time::Duration};
@@ -50,8 +52,30 @@ pub struct Site {
 #[serde(rename_all = "camelCase")]
 pub struct Device {
     pub id: String,
+    pub mac_address: String,
     pub state: String,
     pub features: Vec<String>,
+}
+
+/// One entry of `/proxy/network/api/s/<site>/stat/device-basic`.
+#[derive(Debug, Deserialize)]
+struct BasicDevice {
+    mac: String,
+    #[serde(rename = "type")]
+    kind: String,
+    in_gateway_mode: Option<bool>,
+}
+
+impl BasicDevice {
+    fn is_gateway(&self) -> bool {
+        matches!(self.kind.as_str(), "udm" | "ugw" | "uxg") && self.in_gateway_mode != Some(false)
+    }
+}
+
+/// The `{ "data": [...] }` envelope of `stat/device-basic`.
+#[derive(Debug, Deserialize)]
+struct BasicDevices {
+    data: Vec<BasicDevice>,
 }
 
 /// `Latest statistics for a device`.
@@ -111,6 +135,29 @@ pub struct Gateway {
     pub state: String,
 }
 
+impl From<&Device> for Gateway {
+    fn from(device: &Device) -> Self {
+        Self {
+            id: device.id.clone(),
+            state: device.state.clone(),
+        }
+    }
+}
+
+/// The single Integration API device whose `macAddress` matches a gateway
+/// entry from `stat/device-basic`, if there is exactly one.
+fn gateway_by_mac(devices: &[Device], basic: &[BasicDevice]) -> Option<Gateway> {
+    let mut matches = devices.iter().filter(|device| {
+        basic
+            .iter()
+            .any(|entry| entry.is_gateway() && device.mac_address.eq_ignore_ascii_case(&entry.mac))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(device), None) => Some(Gateway::from(device)),
+        _ => None,
+    }
+}
+
 impl From<Vec<Device>> for Devices {
     fn from(devices: Vec<Device>) -> Self {
         Self {
@@ -160,9 +207,16 @@ impl From<LatestStatistics> for Statistics {
     }
 }
 
+/// The chosen site: its Integration API `id` and its `internalReference`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenSite {
+    pub id: String,
+    pub internal_reference: String,
+}
+
 /// The site `wanted` names by id or `internalReference`; without one, the
 /// site whose `internalReference` is `default`, else the first.
-pub fn choose_site(sites: &[Site], wanted: Option<&str>) -> Result<String, Failure> {
+pub fn choose_site(sites: &[Site], wanted: Option<&str>) -> Result<ChosenSite, Failure> {
     let chosen = match wanted {
         Some(wanted) => sites
             .iter()
@@ -172,19 +226,24 @@ pub fn choose_site(sites: &[Site], wanted: Option<&str>) -> Result<String, Failu
             .find(|site| site.internal_reference == "default")
             .or(sites.first()),
     };
-    chosen.map(|site| site.id.clone()).ok_or_else(|| {
-        let known: Vec<String> = sites
-            .iter()
-            .map(|site| format!("{} ({})", site.internal_reference, site.name))
-            .collect();
-        Failure::NoSite(match wanted {
-            Some(wanted) if !known.is_empty() => format!(
-                "no site has the id or internalReference {wanted}; the console has {}",
-                known.join(", ")
-            ),
-            _ => "the console has no sites".to_owned(),
+    chosen
+        .map(|site| ChosenSite {
+            id: site.id.clone(),
+            internal_reference: site.internal_reference.clone(),
         })
-    })
+        .ok_or_else(|| {
+            let known: Vec<String> = sites
+                .iter()
+                .map(|site| format!("{} ({})", site.internal_reference, site.name))
+                .collect();
+            Failure::NoSite(match wanted {
+                Some(wanted) if !known.is_empty() => format!(
+                    "no site has the id or internalReference {wanted}; the console has {}",
+                    known.join(", ")
+                ),
+                _ => "the console has no sites".to_owned(),
+            })
+        })
 }
 
 /// A client for one console, trusting only the pinned certificate.
@@ -192,6 +251,7 @@ pub fn choose_site(sites: &[Site], wanted: Option<&str>) -> Result<String, Failu
 pub struct Console {
     http: reqwest::Client,
     base: Url,
+    origin: Url,
     pin: Arc<Pin>,
 }
 
@@ -210,43 +270,126 @@ impl Console {
             .map_err(|error| {
                 Failure::Offline(format!("HTTP can't be set up: {}", chain(&error)))
             })?;
-        Ok(Self { http, base, pin })
+        let mut origin = base.clone();
+        origin.set_path("");
+        origin.set_query(None);
+        origin.set_fragment(None);
+        Ok(Self {
+            http,
+            base,
+            origin,
+            pin,
+        })
     }
 
     pub async fn sites(&self, key: &HeaderValue) -> Result<Vec<Site>, Failure> {
-        let page: Page<Site> = self.get(key, &["sites"], &[("limit", PAGE)]).await?;
+        let page: Page<Site> = self
+            .get(&self.base, key, &["sites"], &[("limit", PAGE)])
+            .await?;
         Ok(page.data)
     }
 
     pub async fn clients(&self, key: &HeaderValue, site: &str, kind: Kind) -> Result<u64, Failure> {
         let mut query = vec![("limit", "1")];
         query.extend(kind.filter().map(|filter| ("filter", filter)));
-        let count: Count = self.get(key, &["sites", site, "clients"], &query).await?;
+        let count: Count = self
+            .get(&self.base, key, &["sites", site, "clients"], &query)
+            .await?;
         Ok(count.total_count)
     }
 
     /// Every adopted device, page by page until `totalCount` of them have
-    /// come or a page is empty.
-    pub async fn devices(&self, key: &HeaderValue, site: &str) -> Result<Devices, Failure> {
+    /// come or a page is empty. When no device carries the `gateway` feature
+    /// and `known_gateway` is not among them, falls back to `stat/device-basic`.
+    pub async fn devices(
+        &self,
+        key: &HeaderValue,
+        site: &ChosenSite,
+        known_gateway: Option<&str>,
+    ) -> Result<Devices, Failure> {
         let mut devices: Vec<Device> = Vec::new();
         for _ in 0..MOST_PAGES {
             let offset = devices.len().to_string();
             let page: Page<Device> = self
                 .get(
+                    &self.base,
                     key,
-                    &["sites", site, "devices"],
+                    &["sites", &site.id, "devices"],
                     &[("limit", PAGE), ("offset", &offset)],
                 )
                 .await?;
             let ended = page.data.is_empty();
             devices.extend(page.data);
             if ended || devices.len() as u64 >= page.total_count {
-                return Ok(devices.into());
+                return self
+                    .summarize_devices(key, site, known_gateway, devices)
+                    .await;
             }
         }
         Err(Failure::BadReply(format!(
             "the device list did not end within {MOST_PAGES} pages"
         )))
+    }
+
+    async fn summarize_devices(
+        &self,
+        key: &HeaderValue,
+        site: &ChosenSite,
+        known_gateway: Option<&str>,
+        devices: Vec<Device>,
+    ) -> Result<Devices, Failure> {
+        let fallback_gateway = if devices
+            .iter()
+            .any(|device| device.features.iter().any(|feature| feature == "gateway"))
+        {
+            None
+        } else if let Some(known) = known_gateway.and_then(|id| {
+            devices
+                .iter()
+                .find(|device| device.id == id)
+                .map(Gateway::from)
+        }) {
+            Some(known)
+        } else if devices.is_empty() {
+            None
+        } else {
+            self.gateway_from_basic(key, &site.internal_reference, &devices)
+                .await?
+        };
+        let mut summary = Devices::from(devices);
+        if summary.gateway.is_none() {
+            summary.gateway = fallback_gateway;
+        }
+        Ok(summary)
+    }
+
+    async fn gateway_from_basic(
+        &self,
+        key: &HeaderValue,
+        site_reference: &str,
+        devices: &[Device],
+    ) -> Result<Option<Gateway>, Failure> {
+        let path = [
+            "proxy",
+            "network",
+            "api",
+            "s",
+            site_reference,
+            "stat",
+            "device-basic",
+        ];
+        // The device list has just accepted the key, so a refusal here means
+        // the key can't read this list, not that it is wrong: like a missing
+        // or unreadable list, it leaves the site without a gateway rather
+        // than failing the devices key.
+        match self
+            .get::<BasicDevices>(&self.origin, key, &path, &[])
+            .await
+        {
+            Ok(basic) => Ok(gateway_by_mac(devices, &basic.data)),
+            Err(Failure::Status(_) | Failure::BadReply(_) | Failure::BadKey(_)) => Ok(None),
+            Err(failure) => Err(failure),
+        }
     }
 
     pub async fn statistics(
@@ -256,17 +399,18 @@ impl Console {
         device: &str,
     ) -> Result<Statistics, Failure> {
         let path = ["sites", site, "devices", device, "statistics", "latest"];
-        let latest: LatestStatistics = self.get(key, &path, &[]).await?;
+        let latest: LatestStatistics = self.get(&self.base, key, &path, &[]).await?;
         Ok(latest.into())
     }
 
     async fn get<T: DeserializeOwned>(
         &self,
+        base: &Url,
         key: &HeaderValue,
         path: &[&str],
         query: &[(&str, &str)],
     ) -> Result<T, Failure> {
-        let mut url = self.base.clone();
+        let mut url = base.clone();
         url.path_segments_mut()
             .map_err(|()| Failure::BadConsole("it can't hold a path".to_owned()))?
             .pop_if_empty()
@@ -431,7 +575,13 @@ pub(crate) mod tests {
     #[test]
     fn replies_shaped_as_the_spec_documents_them_decode() -> Result<()> {
         let sites: Page<Site> = serde_json::from_str(&sites_reply())?;
-        assert_eq!(choose_site(&sites.data, None), Ok(SITE.to_owned()));
+        assert_eq!(
+            choose_site(&sites.data, None),
+            Ok(ChosenSite {
+                id: SITE.to_owned(),
+                internal_reference: "default".to_owned(),
+            })
+        );
 
         let count: Count = serde_json::from_str(&clients_reply(42))?;
         assert_eq!(count.total_count, 42);
@@ -480,15 +630,18 @@ pub(crate) mod tests {
     #[test]
     fn a_site_is_chosen_by_id_or_reference_else_the_default() -> Result<()> {
         let sites: Page<Site> = serde_json::from_str(&sites_reply())?;
-        let lab = "6a8c1f0e-2b7d-4c3a-9e5f-0d1c2b3a4f5e";
-        assert_eq!(choose_site(&sites.data, Some("lab")), Ok(lab.to_owned()));
-        assert_eq!(choose_site(&sites.data, Some(lab)), Ok(lab.to_owned()));
+        let lab = ChosenSite {
+            id: "6a8c1f0e-2b7d-4c3a-9e5f-0d1c2b3a4f5e".to_owned(),
+            internal_reference: "lab".to_owned(),
+        };
+        assert_eq!(choose_site(&sites.data, Some("lab")), Ok(lab.clone()));
+        assert_eq!(choose_site(&sites.data, Some(&lab.id)), Ok(lab.clone()));
         assert!(matches!(
             choose_site(&sites.data, Some("home")),
             Err(Failure::NoSite(_))
         ));
         // Without a site called default, the first.
-        assert_eq!(choose_site(&sites.data[..1], None), Ok(lab.to_owned()));
+        assert_eq!(choose_site(&sites.data[..1], None), Ok(lab));
         assert!(matches!(choose_site(&[], None), Err(Failure::NoSite(_))));
         Ok(())
     }
@@ -508,6 +661,14 @@ pub(crate) mod tests {
         certified: &Certified,
         key: &'static str,
     ) -> Result<(Url, tokio::sync::mpsc::UnboundedReceiver<Seen>)> {
+        fake_console_with(certified, key, reply).await
+    }
+
+    pub async fn fake_console_with(
+        certified: &Certified,
+        key: &'static str,
+        responder: fn(&str) -> (&'static str, String),
+    ) -> Result<(Url, tokio::sync::mpsc::UnboundedReceiver<Seen>)> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let base = Url::parse(&format!("https://{}/", listener.local_addr()?))?;
         let acceptor = certified.acceptor()?;
@@ -521,7 +682,7 @@ pub(crate) mod tests {
                         clippy::let_underscore_must_use,
                         reason = "a client that hangs up, or refuses the certificate, ends only its own connection"
                     )]
-                    let _ = answer(acceptor, stream, key, report).await;
+                    let _ = answer(acceptor, stream, key, responder, report).await;
                 });
             }
         });
@@ -533,6 +694,7 @@ pub(crate) mod tests {
         acceptor: tokio_rustls::TlsAcceptor,
         stream: tokio::net::TcpStream,
         key: &str,
+        responder: fn(&str) -> (&'static str, String),
         report: tokio::sync::mpsc::UnboundedSender<Seen>,
     ) -> Result<()> {
         let mut stream = acceptor.accept(stream).await?;
@@ -553,7 +715,7 @@ pub(crate) mod tests {
             .collect();
         let given = headers.get("x-api-key").cloned();
         let (status, body) = if given.as_deref() == Some(key) {
-            reply(&target)
+            responder(&target)
         } else {
             (
                 "401 Unauthorized",
@@ -575,7 +737,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    fn reply(target: &str) -> (&'static str, String) {
+    pub fn reply(target: &str) -> (&'static str, String) {
         const API: &str = "/proxy/network/integration/v1";
         let site = format!("{API}/sites/{SITE}");
         let body = match target {
@@ -603,6 +765,34 @@ pub(crate) mod tests {
         ("200 OK", body)
     }
 
+    /// A console whose single device omits the `gateway` feature and is
+    /// identified through `stat/device-basic` instead.
+    pub fn unmarked_gateway_reply(target: &str) -> (&'static str, String) {
+        const API: &str = "/proxy/network/integration/v1";
+        if target == format!("{API}/sites/{SITE}/devices?limit=200&offset=0") {
+            return (
+                "200 OK",
+                format!(
+                    r#"{{ "offset": 0, "limit": 200, "count": 1, "totalCount": 1, "data": [
+                      {{ "id": "{GATEWAY}", "macAddress": "94:2a:6f:26:c6:c0",
+                         "ipAddress": "192.168.1.1", "name": "Gateway", "model": "UCG",
+                         "state": "ONLINE", "supported": true, "firmwareVersion": "4.1.13",
+                         "firmwareUpdatable": false, "features": ["switching", "accessPoint"],
+                         "interfaces": ["ports", "radios"] }}
+                    ] }}"#
+                ),
+            );
+        }
+        if target == "/proxy/network/api/s/default/stat/device-basic" {
+            return (
+                "200 OK",
+                r#"{"meta":{"rc":"ok"},"data":[{"mac":"94:2a:6f:26:c6:c0","state":1,"adopted":true,"disabled":false,"type":"udm","model":"UCG","in_gateway_mode":true,"name":"Gateway"}]}"#
+                    .to_owned(),
+            );
+        }
+        reply(target)
+    }
+
     fn api(base: &Url) -> Result<Url> {
         Ok(base.join("proxy/network/integration/v1/")?)
     }
@@ -625,31 +815,31 @@ pub(crate) mod tests {
         assert_eq!(pin.take_learned(), Some(certified.fingerprint()));
         assert_eq!(
             console
-                .clients(&key, &site, Kind::All)
+                .clients(&key, &site.id, Kind::All)
                 .await
                 .map_err(fail)?,
             42
         );
         assert_eq!(
             console
-                .clients(&key, &site, Kind::Wired)
+                .clients(&key, &site.id, Kind::Wired)
                 .await
                 .map_err(fail)?,
             17
         );
         assert_eq!(
             console
-                .clients(&key, &site, Kind::Wireless)
+                .clients(&key, &site.id, Kind::Wireless)
                 .await
                 .map_err(fail)?,
             25
         );
         // Two pages: the offline access point is only on the second.
-        let devices = console.devices(&key, &site).await.map_err(fail)?;
+        let devices = console.devices(&key, &site, None).await.map_err(fail)?;
         assert_eq!((devices.online, devices.total), (2, 3));
         let gateway = devices.gateway.ok_or_else(|| anyhow!("no gateway"))?;
         let statistics = console
-            .statistics(&key, &site, &gateway.id)
+            .statistics(&key, &site.id, &gateway.id)
             .await
             .map_err(fail)?;
         assert_eq!(statistics.download, Some(94_200_000));
@@ -720,7 +910,115 @@ pub(crate) mod tests {
         let failure = console.sites(&key).await.err();
         assert!(matches!(failure, Some(Failure::Offline(_))), "{failure:?}");
         // One outage is one problem, logged once, whichever request met it.
-        assert_eq!(console.devices(&key, SITE).await.err(), failure);
+        let site = ChosenSite {
+            id: SITE.to_owned(),
+            internal_reference: "default".to_owned(),
+        };
+        assert_eq!(console.devices(&key, &site, None).await.err(), failure);
+        Ok(())
+    }
+
+    fn non_gateway_udm_reply(target: &str) -> (&'static str, String) {
+        if target == "/proxy/network/api/s/default/stat/device-basic" {
+            return (
+                "200 OK",
+                r#"{"meta":{"rc":"ok"},"data":[{"mac":"94:2a:6f:26:c6:c0","state":1,"adopted":true,"disabled":false,"type":"udm","model":"UCG","in_gateway_mode":false,"name":"Gateway"}]}"#
+                    .to_owned(),
+            );
+        }
+        unmarked_gateway_reply(target)
+    }
+
+    #[tokio::test]
+    async fn a_udm_not_in_gateway_mode_gives_no_gateway() -> Result<()> {
+        let certified = Certified::new()?;
+        let (base, _seen) = fake_console_with(&certified, "the-key", non_gateway_udm_reply).await?;
+        let console =
+            Console::new(api(&base)?, Arc::new(Pin::default())).map_err(|f| anyhow!("{f}"))?;
+        let key = key("the-key")?;
+        let site = ChosenSite {
+            id: SITE.to_owned(),
+            internal_reference: "default".to_owned(),
+        };
+        let devices = console
+            .devices(&key, &site, None)
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
+        assert_eq!(devices.gateway, None);
+        assert_eq!((devices.online, devices.total), (1, 1));
+        Ok(())
+    }
+
+    fn refused_basic_reply(target: &str) -> (&'static str, String) {
+        if target == "/proxy/network/api/s/default/stat/device-basic" {
+            return ("403 Forbidden", r#"{"meta":{"rc":"error"}}"#.to_owned());
+        }
+        unmarked_gateway_reply(target)
+    }
+
+    fn missing_basic_reply(target: &str) -> (&'static str, String) {
+        if target == "/proxy/network/api/s/default/stat/device-basic" {
+            return ("404 Not Found", "{}".to_owned());
+        }
+        unmarked_gateway_reply(target)
+    }
+
+    /// A console that refuses or lacks `stat/device-basic` still lists its
+    /// devices: the site only has no gateway.
+    #[tokio::test]
+    async fn a_device_basic_list_that_cannot_be_read_leaves_the_devices() -> Result<()> {
+        for responder in [refused_basic_reply, missing_basic_reply] {
+            let certified = Certified::new()?;
+            let (base, _seen) = fake_console_with(&certified, "the-key", responder).await?;
+            let console =
+                Console::new(api(&base)?, Arc::new(Pin::default())).map_err(|f| anyhow!("{f}"))?;
+            let site = ChosenSite {
+                id: SITE.to_owned(),
+                internal_reference: "default".to_owned(),
+            };
+            let devices = console
+                .devices(&key("the-key")?, &site, None)
+                .await
+                .map_err(|f| anyhow!("{f}"))?;
+            assert_eq!(devices.gateway, None);
+            assert_eq!((devices.online, devices.total), (1, 1));
+        }
+        Ok(())
+    }
+
+    /// A known gateway gone from the list, as when it is replaced, is looked
+    /// up again.
+    #[tokio::test]
+    async fn a_known_gateway_gone_from_the_list_is_looked_up_again() -> Result<()> {
+        let certified = Certified::new()?;
+        let (base, mut seen) =
+            fake_console_with(&certified, "the-key", unmarked_gateway_reply).await?;
+        let console =
+            Console::new(api(&base)?, Arc::new(Pin::default())).map_err(|f| anyhow!("{f}"))?;
+        let site = ChosenSite {
+            id: SITE.to_owned(),
+            internal_reference: "default".to_owned(),
+        };
+        let devices = console
+            .devices(
+                &key("the-key")?,
+                &site,
+                Some("1a2b3c4d-0000-4000-8000-0000000000ff"),
+            )
+            .await
+            .map_err(|f| anyhow!("{f}"))?;
+        assert_eq!(
+            devices.gateway.map(|gateway| gateway.id),
+            Some(GATEWAY.to_owned())
+        );
+        let mut targets = Vec::new();
+        while let Ok(request) = seen.try_recv() {
+            targets.push(request.target);
+        }
+        assert_eq!(
+            targets.last().map(String::as_str),
+            Some("/proxy/network/api/s/default/stat/device-basic")
+        );
         Ok(())
     }
 }
