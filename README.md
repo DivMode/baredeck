@@ -237,9 +237,12 @@ the plugin controls; "Back to the deck" returns to the keys:
 
 - **Startup.** "Start when I log in" and the icon's switch.
 - **Stream Deck.** Whether one is connected, and the brightness.
+- **A section for each plugin** with settings that all its keys share, such
+  as UniFi Network's console and API key file or T3 Code's address and token
+  file, under the plugin's name, whether or not its keys are on the deck.
 - **Plugins.** Each plugin the deck's keys use, whether it is running, its
-  memory and CPU use, a Restart button, and installing or updating plugins from
-  GitHub.
+  memory and CPU use, a Settings button that scrolls to its section when it
+  has one, a Restart button, and installing or updating plugins from GitHub.
 
 Edits show on the Stream Deck as you make them, except plugin-wide settings
 (such as a server address or token file), which take effect once saved; Save
@@ -392,10 +395,11 @@ only for dials, are not offered. Choosing another action drops the key's
 settings, since they belong to the action they were written for.
 
 A plugin describes its settings for the window in a `baredeck.json` beside
-its `manifest.json`. The window then draws them as fields when one of its
-keys is selected: under "This key" the action's own settings, and under the
-plugin's name the ones every key of the plugin shares. Save writes them to
-`deck.toml`. A key's own settings reach the plugin at once, like any other
+its `manifest.json`. The window then draws them as fields: the action's own
+settings under "This key" when one of its keys is selected, and the ones
+every key of the plugin shares in the plugin's section of the Settings
+screen, which the key panel's "<Plugin> settings" button opens. Save writes
+them to `deck.toml`. A key's own settings reach the plugin at once, like any other
 edit; the shared ones only once saved, as they usually name a server and a
 key, and a server address half typed is another server:
 
@@ -432,8 +436,9 @@ A `secret` field is not supported yet: it shows read-only, as does a field
 of a type BareDeck doesn't know. Settings in `deck.toml` that no field
 describes show read-only beneath the fields. A `baredeck.json` that can't be
 used, such as a choice with no options or two fields of one name, shows the
-key's settings read-only with the reason, as does a plugin with no
-`baredeck.json`; those are edited in `deck.toml`. Other hosts ignore the
+key's settings read-only with the reason, and the plugin's Settings section
+gives the same reason; a plugin with no `baredeck.json` shows its settings
+read-only too. Those are edited in `deck.toml`. Other hosts ignore the
 file.
 
 BareDeck starts a plugin when a key of the deck uses it and stops it when

@@ -28,8 +28,8 @@ use anyhow::Result;
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla,
     Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div,
-    img, prelude::*, px, relative, rgb, rgba,
+    Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Styled, Task, Window,
+    WindowHandle, canvas, div, img, prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{
@@ -84,6 +84,11 @@ pub struct AppView {
     screen: Screen,
     /// Which of the deck's screens the window shows.
     page: Page,
+    /// Where the Settings screen is scrolled to.
+    settings_scroll: ScrollHandle,
+    /// The plugin whose Settings section is to be brought into view, once
+    /// the screen has been laid out.
+    reveal: Option<String>,
     /// The repository to install a plugin from, on the Settings screen.
     install_field: Entity<TextInput>,
     /// What installing or updating a plugin from GitHub is doing.
@@ -235,6 +240,8 @@ impl AppView {
         let install_field = cx.new(|cx| TextInput::new("github.com/<owner>/<repo>", cx));
         let mut app = Self {
             page: Page::Deck,
+            settings_scroll: ScrollHandle::new(),
+            reveal: None,
             install_field,
             install: install::Install::Idle,
             reading: None,
@@ -390,6 +397,50 @@ impl AppView {
             self.list_plugins(cx);
         } else {
             self.find_plugins_again();
+        }
+    }
+
+    /// Opens the Settings screen at its top.
+    fn show_settings(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::Settings;
+        self.reveal = None;
+        self.settings_scroll.set_offset(Point::default());
+        self.list_plugins(cx);
+        cx.notify();
+    }
+
+    /// "<Plugin> settings" in the key panel, or Settings beside a plugin in
+    /// the Plugins section: the Settings screen, with that plugin's section
+    /// brought into view.
+    fn show_plugin_settings(&mut self, uuid: String, cx: &mut Context<Self>) {
+        if self.page != Page::Settings {
+            self.show_settings(cx);
+        }
+        self.reveal = Some(uuid);
+        cx.notify();
+    }
+
+    /// Scrolls the Settings screen to the section of the plugin in
+    /// `reveal`. Called once a frame has laid the screen out, so the
+    /// scroll handle knows where the screen and its sections are.
+    fn reveal_section(&mut self, cx: &mut Context<Self>) {
+        let Some(uuid) = self.reveal.take() else {
+            return;
+        };
+        let Screen::Deck(deck) = &self.screen else {
+            return;
+        };
+        if self.page != Page::Settings {
+            return;
+        }
+        if let Some(position) = self
+            .plugin_sections(&deck.edits)
+            .iter()
+            .position(|plugin| plugin.uuid == uuid)
+        {
+            self.settings_scroll
+                .scroll_to_top_of_item(FIRST_PLUGIN_SECTION + position);
+            cx.notify();
         }
     }
 
@@ -1142,14 +1193,17 @@ fn button(
         .text_size(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
+        // Both kinds have a border, so Save turning primary after an edit
+        // doesn't change its height and move the deck above it.
+        .border_1()
         .when(primary, |this| {
             this.bg(rgb(ACCENT))
+                .border_color(rgb(ACCENT))
                 .text_color(rgb(BACKGROUND))
                 .hover(|style| style.opacity(0.9))
         })
         .when(!primary, |this| {
             this.bg(rgb(FRAME))
-                .border_1()
                 .border_color(rgb(EDGE))
                 .text_color(rgb(TEXT))
                 .hover(|style| style.border_color(rgb(MUTED)))
@@ -1208,6 +1262,10 @@ fn title_button(id: &'static str, name: &'static str) -> gpui::Stateful<gpui::Di
         .child(name)
 }
 
+/// How many sections the Settings screen draws before the plugins' own:
+/// Startup and Stream Deck.
+const FIRST_PLUGIN_SECTION: usize = 2;
+
 /// One part of the Settings screen: its name, and a panel holding `body`.
 fn section(name: &str, body: impl IntoElement) -> gpui::Div {
     div()
@@ -1230,7 +1288,11 @@ fn section(name: &str, body: impl IntoElement) -> gpui::Div {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.page == Page::Settings && self.reveal.is_some() {
+            // After this frame, which lays the Settings screen out.
+            cx.defer_in(window, |app, _, cx| app.reveal_section(cx));
+        }
         let body: AnyElement =
             match &self.screen {
                 Screen::Reading => div()
@@ -1268,16 +1330,12 @@ impl Render for AppView {
             };
         // Settings and the way back, for a deck that loaded.
         let page = matches!(self.screen, Screen::Deck(_)).then(|| match self.page {
-            Page::Deck => title_button("settings", "Settings").on_click(cx.listener(
-                |app, _: &ClickEvent, _, cx| {
-                    app.page = Page::Settings;
-                    app.list_plugins(cx);
-                    cx.notify();
-                },
-            )),
+            Page::Deck => title_button("settings", "Settings")
+                .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.show_settings(cx))),
             Page::Settings => title_button("back", "Back to the deck").on_click(cx.listener(
                 |app, _: &ClickEvent, _, cx| {
                     app.page = Page::Deck;
+                    app.reveal = None;
                     cx.notify();
                 },
             )),
@@ -1367,8 +1425,14 @@ impl AppView {
         } else {
             Emphasis::Secondary
         };
+        // A fixed height, and at most two lines of message: the deck is
+        // centred together with this row, so a row that grew when its
+        // message changed (the path, then "Unsaved changes…", in another
+        // system's font) would move the deck.
         div()
             .w(px(5. * KEY + 4. * GAP + 52.))
+            .h(px(40.))
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(12.))
@@ -1386,7 +1450,7 @@ impl AppView {
                     ),
                 )
             })
-            .child(div().flex_1().min_w(px(0.)).child(message))
+            .child(div().flex_1().min_w(px(0.)).line_clamp(2).child(message))
     }
 
     /// The status line at the bottom of the window.
@@ -1454,6 +1518,7 @@ impl AppView {
         }
 
         let frame = div()
+            .debug_selector(|| "deck".into())
             .p(px(26.))
             .rounded(px(30.))
             .bg(rgb(FRAME))
@@ -1475,10 +1540,14 @@ impl AppView {
             .child(frame)
             .child(self.render_actions(deck, cx));
 
+        // No taller than the window: the key panel scrolls on its own, so
+        // its height never moves the deck (`min_h` keeps the panel's
+        // content from setting this column's height).
         div()
             .flex_1()
             .flex()
             .flex_col()
+            .min_h(px(0.))
             .children(self.banner(deck, " Click any key to see what it does."))
             .child(
                 div()
@@ -1491,8 +1560,9 @@ impl AppView {
             .child(self.render_status())
     }
 
-    /// The Settings screen: startup, the Stream Deck and plugins.
-    /// Each control but the plugins' edits deck.toml (ADR 0005).
+    /// The Settings screen: startup, the Stream Deck, a section for each
+    /// plugin with settings for all its keys, and plugins. Each control but
+    /// the Plugins section's edits deck.toml (ADR 0005).
     fn render_settings(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = deck.writable;
         let availability = if enabled {
@@ -1645,6 +1715,7 @@ impl AppView {
 
         // The plugins the deck uses, and what each running one costs, for a
         // deck with plugin keys; then installing from GitHub.
+        let sections = self.plugin_sections(&deck.edits);
         let in_use = (!self.state.in_use.is_empty()).then(|| {
             let mut rows = div()
                 .flex()
@@ -1677,6 +1748,24 @@ impl AppView {
                         app.restart(uuid.clone());
                     }))
                 });
+                // Settings, for a plugin with a section of its own above.
+                let settings = sections
+                    .iter()
+                    .any(|listed| listed.uuid == plugin.uuid)
+                    .then(|| {
+                        let uuid = plugin.uuid.clone();
+                        button(
+                            format!("plugin settings {uuid}"),
+                            "Settings",
+                            Emphasis::Secondary,
+                        )
+                        .flex_none()
+                        .on_click(cx.listener(
+                            move |app, _: &ClickEvent, _, cx| {
+                                app.show_plugin_settings(uuid.clone(), cx)
+                            },
+                        ))
+                    });
                 rows = rows.child(
                     div()
                         .flex()
@@ -1684,6 +1773,7 @@ impl AppView {
                         .gap(px(12.))
                         .child(text(14., TEXT).flex_none().child(plugin.name.clone()))
                         .child(text(13., color).flex_1().min_w(px(0.)).child(doing))
+                        .children(settings)
                         .children(restart),
                 );
             }
@@ -1701,6 +1791,13 @@ impl AppView {
                 .child(self.render_install(cx)),
         );
 
+        // Each section is a child of the scrolled column itself, so its
+        // scroll handle can bring a plugin's into view.
+        let width = px(5. * KEY + 4. * GAP + 52.);
+        let plugin_settings = self
+            .render_plugin_settings(deck, availability, cx)
+            .into_iter()
+            .map(|section| section.w(width));
         div()
             .flex_1()
             .flex()
@@ -1710,24 +1807,21 @@ impl AppView {
             .child(
                 div()
                     .id("settings")
+                    .debug_selector(|| "settings screen".into())
+                    .track_scroll(&self.settings_scroll)
                     .flex_1()
                     .min_h(px(0.))
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
+                    .gap(px(22.))
                     .p(px(24.))
-                    .child(
-                        div()
-                            .w(px(5. * KEY + 4. * GAP + 52.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(22.))
-                            .child(startup)
-                            .child(stream_deck)
-                            .child(plugins)
-                            .child(self.render_actions(deck, cx)),
-                    ),
+                    .child(startup.w(width))
+                    .child(stream_deck.w(width))
+                    .children(plugin_settings)
+                    .child(plugins.w(width))
+                    .child(self.render_actions(deck, cx)),
             )
             .child(self.render_status())
     }
@@ -1824,6 +1918,7 @@ impl AppView {
     fn render_panel(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .id("panel")
+            .debug_selector(|| "panel".into())
             .w(px(340.))
             .flex_none()
             .bg(rgb(PANEL))
@@ -2346,12 +2441,30 @@ mod tests {
         cx.run_until_parked();
         click("key 1", cx);
         click("com.example.net.clients", cx);
+        // Short enough that the Settings screen scrolls.
+        cx.simulate_resize(gpui::size(px(1080.), px(560.)));
+        cx.run_until_parked();
 
         // Unset, the default shows as chosen, so clicking it writes
         // nothing; choosing another writes that.
         click("field key.kind=All", cx);
         assert_eq!(edited_settings(&app, cx).0.get("kind"), None);
         click("field key.kind=Wired", cx);
+
+        // The plugin's settings for all its keys are in its section of the
+        // Settings screen, not in the key panel, which leads there.
+        assert!(cx.debug_bounds("field plugin.console").is_none());
+        scroll_down("panel", cx);
+        click("settings of com.example.net", cx);
+        assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
+        assert_eq!(
+            cx.debug_bounds("section com.example.net")
+                .expect("the plugin's section")
+                .top(),
+            cx.debug_bounds("settings screen")
+                .expect("the Settings screen")
+                .top()
+        );
         click("field plugin.console", cx);
         cx.simulate_input("https://10.0.0.1");
         let (own, shared) = edited_settings(&app, cx);
@@ -2405,6 +2518,142 @@ mod tests {
             fake.borrow_mut().plugins()["com.example.net"].get("console"),
             Some(&serde_json::json!("https://10.0.0.1"))
         );
+    }
+
+    /// Installs, beside the deck at `path`, plugin com.example.many: one
+    /// action, com.example.many.show, with ten text fields with help, and
+    /// two plugin-wide fields.
+    fn install_many(path: &Path) {
+        let folder = path.with_file_name("plugins/com.example.many.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
+        fs::write(folder.join("bin/many"), "").expect("write the plugin's program");
+        let manifest = serde_json::json!({
+            "Name": "Many",
+            "Version": "1.0.0",
+            "OS": [{ "Platform": crate::plugin::PLATFORM }],
+            "CodePath": "bin/many",
+            "Actions": [{ "UUID": "com.example.many.show", "Name": "Show" }],
+        });
+        fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
+        let own: Vec<serde_json::Value> = (1..=10)
+            .map(|n| {
+                serde_json::json!({
+                    "name": format!("line{n}"),
+                    "label": format!("Line {n}"),
+                    "type": "text",
+                    "help": "What this line of the key shows, in a sentence long enough to wrap onto a second line of the panel.",
+                })
+            })
+            .collect();
+        let fields = serde_json::json!({
+            "plugin": [
+                { "name": "console", "label": "Console", "type": "text",
+                  "help": "The console's address." },
+                { "name": "every", "label": "Every", "type": "number", "min": 5, "max": 60 },
+            ],
+            "actions": { "com.example.many.show": own },
+        });
+        fs::write(folder.join("baredeck.json"), fields.to_string()).expect("write baredeck.json");
+    }
+
+    /// Scrolls the element drawn with this debug selector as far down as
+    /// it goes, as the mouse wheel does.
+    fn scroll_down(selector: &'static str, cx: &mut VisualTestContext) {
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not on the screen"));
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: bounds.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-10_000.))),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+    }
+
+    /// Settings has a section for each installed plugin with settings for
+    /// all its keys, whether or not its keys are on the deck; its fields are
+    /// edits like any other, and Settings beside the plugin in the Plugins
+    /// section brings it into view.
+    #[gpui::test]
+    fn a_plugin_has_its_own_settings_section(cx: &mut TestAppContext) {
+        let path = scratch_deck("plugin-section");
+        install_many(&path);
+        let (app, cx, fake) = open(cx, &path);
+        cx.simulate_resize(gpui::size(px(1080.), px(560.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("section com.example.many").is_some());
+        assert!(!app.read_with(cx, |app, _| app.keeps_screen()));
+
+        click("field plugin.console", cx);
+        cx.simulate_input("https://10.0.0.1");
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.screen,
+            Screen::Deck(deck) if deck.edits.plugins["com.example.many"].get("console")
+                == Some(&serde_json::json!("https://10.0.0.1"))
+        )));
+        // Unsaved, like any other edit: a change to deck.toml waits, and Save
+        // is the main action.
+        assert!(app.read_with(cx, |app, _| app.keeps_screen()));
+
+        let in_use = vec![crate::plugin::InUse {
+            uuid: "com.example.many".into(),
+            name: "Many".into(),
+            condition: Condition::Running { pid: None },
+        }];
+        fake.borrow()
+            ._state
+            .as_ref()
+            .expect("the deck was started")
+            .send_modify(|state| state.in_use = in_use);
+        cx.run_until_parked();
+        scroll_down("settings screen", cx);
+        let screen = cx
+            .debug_bounds("settings screen")
+            .expect("the Settings screen");
+        assert!(
+            cx.debug_bounds("section com.example.many")
+                .is_some_and(|section| section.top() < screen.top()),
+            "the section is still in view"
+        );
+        click("plugin settings com.example.many", cx);
+        assert_eq!(
+            cx.debug_bounds("section com.example.many")
+                .expect("the plugin's section")
+                .top(),
+            screen.top()
+        );
+    }
+
+    /// The deck stays where it is whatever key is selected: a plugin key
+    /// whose panel is taller than the window scrolls the panel, and never
+    /// pushes the deck down or out of the window.
+    #[gpui::test]
+    fn a_tall_key_panel_leaves_the_deck_in_place(cx: &mut TestAppContext) {
+        let path = scratch_deck("tall-panel");
+        install_many(&path);
+        let (app, cx, _) = open(cx, &path);
+        click("back", cx);
+        cx.simulate_resize(gpui::size(px(1080.), px(760.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+
+        click("key 15", cx);
+        let empty = cx.debug_bounds("deck").expect("the deck is on the screen");
+        click("Plugin", cx);
+        click("com.example.many.show", cx);
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.screen,
+            Screen::Deck(deck) if matches!(&deck.edits.keys[14], Key::Plugin { action, .. } if action == "com.example.many.show")
+        )));
+        let plugin = cx.debug_bounds("deck").expect("the deck is on the screen");
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(
+            plugin.bottom() <= window.height && plugin.top() >= px(0.),
+            "the deck {plugin:?} is outside the window {window:?}"
+        );
+        assert_eq!(plugin, empty);
     }
 
     /// GitHub as a test plays it: every repository's release holds one

@@ -1,11 +1,12 @@
-//! A plugin key's settings as its plugin's `baredeck.json` describes them
-//! (ADR 0006 decision 6): typed fields in the key panel, for the key's own
-//! `settings` and for the plugin's `[plugins."<uuid>"]`. Each change is an
-//! edit Save writes to deck.toml. A key's own settings reach the deck at
-//! once; the plugin-wide ones only once saved (`AppView::edited_config`),
-//! as they name a server and its key, and a half-typed address is another
-//! server. A plugin without `baredeck.json` shows a key's settings
-//! read-only, as before.
+//! A plugin's settings as its `baredeck.json` describes them (ADR 0006
+//! decision 6): typed fields for a key's own `settings` in the key panel,
+//! and for the plugin's `[plugins."<uuid>"]` in its own section of the
+//! Settings screen (ADR 0005 decision 3, as amended), which the key panel
+//! points to. Each change is an edit Save writes to deck.toml. A key's own
+//! settings reach the deck at once; the plugin-wide ones only once saved
+//! (`AppView::edited_config`), as they name a server and its key, and a
+//! half-typed address is another server. A plugin without `baredeck.json`
+//! shows a key's settings read-only, as before.
 
 use gpui::{PathPromptOptions, Subscription};
 use serde_json::{Map, Value};
@@ -71,40 +72,113 @@ impl AppView {
         }
     }
 
-    /// The text, number and file fields the selected key's panel shows.
+    /// The text, number and file fields the window shows: the selected
+    /// key's own, in its panel, and every listed plugin's for all its keys,
+    /// on the Settings screen.
     fn typed_fields(&self) -> Vec<(Target, Field)> {
         let Screen::Deck(deck) = &self.screen else {
             return Vec::new();
         };
-        let Some(index) = deck.selected else {
+        let Some(Ok(installed)) = &self.installed else {
             return Vec::new();
         };
-        let Key::Plugin { action, .. } = &deck.edits.keys[index] else {
-            return Vec::new();
-        };
-        let Some(plugin) = self.plugin_of(action) else {
-            return Vec::new();
-        };
-        let Some(Ok(fields)) = &plugin.fields else {
-            return Vec::new();
-        };
-        let key = Target::Key {
-            index,
-            action: action.clone(),
-        };
-        let own = fields
-            .actions
-            .get(action)
+        let own = deck
+            .selected
+            .and_then(|index| match &deck.edits.keys[index] {
+                Key::Plugin { action, .. } => Some((index, action)),
+                _ => None,
+            })
+            .and_then(|(index, action)| {
+                let Some(Ok(fields)) = &self.plugin_of(action)?.fields else {
+                    return None;
+                };
+                let key = Target::Key {
+                    index,
+                    action: action.clone(),
+                };
+                Some(
+                    fields
+                        .actions
+                        .get(action)?
+                        .iter()
+                        .map(move |field| (key.clone(), field.clone())),
+                )
+            })
             .into_iter()
-            .flatten()
-            .map(|field| (key.clone(), field.clone()));
-        let shared = fields
-            .plugin
-            .iter()
-            .map(|field| (Target::Plugin(plugin.uuid.clone()), field.clone()));
+            .flatten();
+        let shared = installed.iter().flat_map(|plugin| {
+            let fields = match &plugin.fields {
+                Some(Ok(fields)) => fields.plugin.as_slice(),
+                _ => &[],
+            };
+            fields
+                .iter()
+                .map(|field| (Target::Plugin(plugin.uuid.clone()), field.clone()))
+        });
         own.chain(shared)
             .filter(|(_, field)| {
                 matches!(field.kind, Kind::Text | Kind::Number { .. } | Kind::File)
+            })
+            .collect()
+    }
+
+    /// The listed plugins the Settings screen has a section for, in the
+    /// list's order.
+    pub(super) fn plugin_sections(&self, edits: &Edits) -> Vec<&plugin::Installed> {
+        let Some(Ok(installed)) = &self.installed else {
+            return Vec::new();
+        };
+        installed
+            .iter()
+            .filter(|plugin| has_section(plugin, edits))
+            .collect()
+    }
+
+    /// The Settings screen's section for each plugin with settings for all
+    /// its keys, titled with its name, whether or not its keys are on the
+    /// deck; each found in tests as `section <uuid>`.
+    pub(super) fn render_plugin_settings(
+        &self,
+        deck: &DeckScreen,
+        availability: Availability,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        let none = Map::new();
+        self.plugin_sections(&deck.edits)
+            .into_iter()
+            .map(|plugin| {
+                let target = Target::Plugin(plugin.uuid.clone());
+                let shared = deck.edits.plugins.get(&plugin.uuid).unwrap_or(&none);
+                let body = match &plugin.fields {
+                    Some(Err(reason)) => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(text(13., RED).line_height(relative(1.5)).child(format!(
+                            "{}'s baredeck.json can't be used: {reason}.",
+                            plugin.name
+                        )))
+                        .when(!shared.is_empty(), |this| {
+                            this.child(self.render_fields(
+                                &target,
+                                &[],
+                                shared,
+                                Availability::Disabled,
+                                cx,
+                            ))
+                        }),
+                    Some(Ok(fields)) => {
+                        self.render_fields(&target, &fields.plugin, shared, availability, cx)
+                    }
+                    None => self.render_fields(&target, &[], shared, availability, cx),
+                };
+                let selector = format!("section {}", plugin.uuid);
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .flex()
+                    .flex_col()
+                    .child(section(&plugin.name, body))
             })
             .collect()
     }
@@ -302,9 +376,10 @@ impl AppView {
     }
 
     /// The selected plugin key's settings: the fields its plugin's
-    /// `baredeck.json` describes, for this key and for all the plugin's
-    /// keys, with any other settings read-only beneath them; or, without
-    /// that file, every setting read-only. `None` for other keys.
+    /// `baredeck.json` describes for this key, with any other settings
+    /// read-only beneath them, and a way to the plugin's section of the
+    /// Settings screen, which holds its settings for all its keys; or,
+    /// without that file, every setting read-only. `None` for other keys.
     pub(super) fn render_key_settings(
         &self,
         deck: &DeckScreen,
@@ -343,19 +418,29 @@ impl AppView {
             "This key",
             self.render_fields(&key, own, settings, availability, cx),
         );
-        let none = Map::new();
-        let shared = deck.edits.plugins.get(&plugin.uuid).unwrap_or(&none);
-        let all_keys = (!fields.plugin.is_empty() || !shared.is_empty()).then(|| {
-            section(
-                &format!("{} · for all its keys", plugin.name),
-                self.render_fields(
-                    &Target::Plugin(plugin.uuid.clone()),
-                    &fields.plugin,
-                    shared,
-                    availability,
-                    cx,
-                ),
-            )
+        let all_keys = has_section(plugin, &deck.edits).then(|| {
+            let uuid = plugin.uuid.clone();
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(text(13., MUTED).line_height(relative(1.5)).child(format!(
+                    "{}'s settings for all its keys are in Settings.",
+                    plugin.name
+                )))
+                .child(
+                    button(
+                        format!("settings of {uuid}"),
+                        &format!("{} settings", plugin.name),
+                        Emphasis::Secondary,
+                    )
+                    .on_click(cx.listener(
+                        move |app, _: &ClickEvent, _, cx| {
+                            app.show_plugin_settings(uuid.clone(), cx)
+                        },
+                    )),
+                )
         });
         Some(
             div()
@@ -561,6 +646,22 @@ impl AppView {
             }))
             .children(note.map(|note| text(12., MUTED).line_height(relative(1.4)).child(note)))
             .children(error)
+    }
+}
+
+/// Whether the Settings screen has a section for `plugin`: its
+/// `baredeck.json` describes settings for all its keys, or can't be used,
+/// or `edits` hold some for it, which show read-only where no field
+/// describes them.
+fn has_section(plugin: &plugin::Installed, edits: &Edits) -> bool {
+    let held = edits
+        .plugins
+        .get(&plugin.uuid)
+        .is_some_and(|settings| !settings.is_empty());
+    match &plugin.fields {
+        Some(Ok(fields)) => !fields.plugin.is_empty() || held,
+        Some(Err(_)) => true,
+        None => held,
     }
 }
 
