@@ -305,7 +305,7 @@ fn advance(ch: char) -> f32 {
         '/' | '(' | ')' | '[' | ']' => 0.4,
         '-' => 0.47,
         'M' | 'W' | 'm' | 'w' => 1.05,
-        '0'..='9' => 0.68,
+        '0'..='9' | '<' => 0.68,
         'a'..='z' => 0.64,
         'B' | 'E' | 'F' | 'J' | 'L' | 'P' | 'R' | 'S' | 'T' | 'Z' => 0.68,
         'A'..='Z' => 0.78,
@@ -448,8 +448,9 @@ fn percent(value: Option<f64>) -> String {
 const UNITS: [&str; 4] = ["b/s", "kb/s", "Mb/s", "Gb/s"];
 
 /// Rates in bits per second, in the one SI unit the larger reads in, so
-/// the unit can head the key: `Mb/s` with `94` and `4.5`. A missing rate
-/// is `--`; with no rate there is no unit.
+/// the unit can head the key: `Mb/s` with `94` and `4.5`. A rate too small
+/// to show in that unit is `<0.1`, never a false `0.0`. A missing rate is
+/// `--`; with no rate there is no unit.
 fn rates(bits: [Option<u64>; 2]) -> (Option<&'static str>, [String; 2]) {
     let Some(unit) = bits.iter().flatten().max().map(|&bits| unit(bits)) else {
         return (None, ["--".to_owned(), "--".to_owned()]);
@@ -459,7 +460,9 @@ fn rates(bits: [Option<u64>; 2]) -> (Option<&'static str>, [String; 2]) {
             || "--".to_owned(),
             |bits| {
                 let shown = shown(bits, unit);
-                if unit > 0 && shown < 10.0 {
+                if bits > 0 && shown < 0.1 {
+                    "<0.1".to_owned()
+                } else if unit > 0 && shown < 10.0 {
                     format!("{shown:.1}")
                 } else {
                     format!("{shown:.0}")
@@ -557,7 +560,7 @@ pub mod tests {
                     usvg::Node::Group(group) => walk(group, found),
                     usvg::Node::Text(text) => found.push(Shown {
                         text: text.chunks().iter().map(usvg::TextChunk::text).collect(),
-                        bounds: text.flattened().abs_bounding_box(),
+                        bounds: text.abs_stroke_bounding_box(),
                         size: text
                             .chunks()
                             .iter()
@@ -658,6 +661,12 @@ pub mod tests {
             (Some("Mb/s"), figures("0.5", "940"))
         );
         assert_eq!(both(30_000, 512_000), (Some("kb/s"), figures("30", "512")));
+        // Too small for the larger's unit, but not nothing.
+        assert_eq!(
+            both(94_200_000, 40_000),
+            (Some("Mb/s"), figures("94", "<0.1"))
+        );
+        assert_eq!(both(94_200_000, 0), (Some("Mb/s"), figures("94", "0.0")));
         assert_eq!(
             rates([None, Some(4_500_000)]),
             (Some("Mb/s"), figures("--", "4.5"))
@@ -774,17 +783,22 @@ pub mod tests {
     }
 
     /// The rates are the WAN key's figures, so they fill it: each at least
-    /// 20 pixels on the key, however many digits, and both the same size.
+    /// 19 pixels on the key, about twice the 10 they were, however many
+    /// digits and with the tag too, and both the same size.
     #[test]
     fn the_rates_fill_the_key() {
-        for (download, upload) in [
+        for ((download, upload), brand) in [
             (9_200_000, 4_600_000),
             (944_400_000, 999_400_000),
             (512_000, 30_000),
             (1_200_000_000, 50_000_000),
-        ] {
+            (94_200_000, 40_000),
+        ]
+        .into_iter()
+        .flat_map(|rates| [(rates, Brand::Bar), (rates, Brand::Tag)])
+        {
             let results = Results::from([(Feed::Statistics, statistics(download, upload))]);
-            let svg = face(Key::Throughput, None, &results);
+            let svg = super::face(Key::Throughput, None, &results, brand);
             let rates: Vec<Shown> = texts(&svg)
                 .into_iter()
                 .filter(|shown| shown.text.starts_with(['↓', '↑']))
@@ -792,7 +806,7 @@ pub mod tests {
             assert_eq!(rates.len(), 2, "{svg}");
             for shown in &rates {
                 assert!(
-                    shown.largest >= 40.0,
+                    shown.largest >= 38.0,
                     "{:?} at {}",
                     shown.text,
                     shown.largest
