@@ -491,7 +491,11 @@ There were four ways to add integrations without growing the core:
         push channel an API key can open, so the UniFi plugin polls only the
         feeds its visible keys show: clients every 15 s, throughput every
         5 s, the device list and the gateway's statistics every 30 s, and a
-        failed request again after 5 s, doubling to 60 s. The Grafana
+        failed request again after 5 s, doubling to 60 s. A console whose
+        device list doesn't mark the gateway (a UCG Industrial on Network
+        11.1.61) is asked for its `stat/device-basic` list as well, only
+        while the gateway isn't known, so with every device poll on a site
+        that has no UniFi gateway. The Grafana
         plugin reads alerting's request-and-answer HTTP API, so it polls
         too, by default once every 30 s and never more often than every
         10 s, except at once on a press or for a new rule key: one request

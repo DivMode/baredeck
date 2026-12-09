@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use crate::{
-    api::{self, Console},
+    api::{self, ChosenSite, Console},
     config::{Config, KeyReader},
     face::{self, Data, Results},
     failure::Failure,
@@ -93,7 +93,7 @@ struct Poller<H> {
     key: Option<HeaderValue>,
     /// Reads the key file, across rounds.
     reader: Arc<KeyReader>,
-    site: Option<String>,
+    site: Option<ChosenSite>,
     gateway: Option<String>,
     schedule: Schedule,
     results: Results,
@@ -265,7 +265,7 @@ impl<H: Host> Poller<H> {
             if self.site.is_none()
                 && let Some(Ok(config)) = &self.config
             {
-                eprintln!("Connected to {}: site {site}.", config.origin());
+                eprintln!("Connected to {}: site {}.", config.origin(), site.id);
             }
             self.site = Some(site.clone());
         }
@@ -392,7 +392,7 @@ struct Round {
     key: Option<HeaderValue>,
     reader: Arc<KeyReader>,
     key_file: PathBuf,
-    site: Option<String>,
+    site: Option<ChosenSite>,
     wanted_site: Option<String>,
     gateway: Option<String>,
     feeds: Vec<Feed>,
@@ -403,7 +403,7 @@ struct Outcome {
     /// The API key, when the round read the key file.
     key: Option<Result<HeaderValue, Failure>>,
     /// The site, when the round looked it up.
-    site: Option<Result<String, Failure>>,
+    site: Option<Result<ChosenSite, Failure>>,
     gateway: Option<String>,
     results: Vec<(Feed, Result<Data, Failure>)>,
 }
@@ -450,21 +450,26 @@ impl Round {
                 continue;
             }
             let result = match feed {
-                Feed::Devices => self.console.devices(&key, &site).await.map(|devices| {
-                    outcome.gateway = devices.gateway.as_ref().map(|gateway| gateway.id.clone());
-                    Data::Devices(devices)
-                }),
+                Feed::Devices => self
+                    .console
+                    .devices(&key, &site, outcome.gateway.as_deref())
+                    .await
+                    .map(|devices| {
+                        outcome.gateway =
+                            devices.gateway.as_ref().map(|gateway| gateway.id.clone());
+                        Data::Devices(devices)
+                    }),
                 Feed::Statistics => match &outcome.gateway {
                     Some(gateway) => self
                         .console
-                        .statistics(&key, &site, gateway)
+                        .statistics(&key, &site.id, gateway)
                         .await
                         .map(Data::Statistics),
                     None => Err(Failure::NoGateway),
                 },
                 Feed::Clients(kind) => self
                     .console
-                    .clients(&key, &site, *kind)
+                    .clients(&key, &site.id, *kind)
                     .await
                     .map(Data::Clients),
             };
@@ -503,7 +508,9 @@ mod tests {
     use crate::{
         api::{
             Kind,
-            tests::{Seen, fake_console},
+            tests::{
+                GATEWAY, Seen, fake_console, fake_console_with, reply, unmarked_gateway_reply,
+            },
         },
         testing::Certified,
     };
@@ -568,8 +575,15 @@ mod tests {
     const TURNS: usize = 200_000;
 
     async fn plugin(name: &str) -> Result<Plugin> {
+        plugin_with(name, reply).await
+    }
+
+    async fn plugin_with(
+        name: &str,
+        responder: fn(&str) -> (&'static str, String),
+    ) -> Result<Plugin> {
         let certified = Certified::new()?;
-        let (base, requests) = fake_console(&certified, "the-key").await?;
+        let (base, requests) = fake_console_with(&certified, "the-key", responder).await?;
         let directory =
             std::env::temp_dir().join(format!("baredeck-unifi-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&directory)?;
@@ -616,13 +630,17 @@ mod tests {
             bail!("only {sent:?} was sent")
         }
 
-        /// The next `count` requests' paths below `/v1/`.
+        /// The next `count` requests' paths below `/v1/`, or the raw target
+        /// when the request is not under `/v1/`.
         async fn requests(&mut self, count: usize) -> Result<Vec<String>> {
             let mut seen = Vec::new();
             for _ in 0..TURNS {
                 while let Ok(request) = self.requests.try_recv() {
-                    let path = request.target.split_once("/v1/").map(|(_, path)| path);
-                    seen.push(path.unwrap_or_default().to_owned());
+                    let path = request
+                        .target
+                        .split_once("/v1/")
+                        .map_or(request.target.as_str(), |(_, path)| path);
+                    seen.push(path.to_owned());
                 }
                 if seen.len() >= count {
                     return Ok(seen);
@@ -930,5 +948,52 @@ mod tests {
             download: None,
             upload: None,
         }))
+    }
+
+    /// A console whose device list doesn't mark its gateway (a UCG Industrial
+    /// on Network 11.1.61) has it found once through `stat/device-basic`, and
+    /// not looked up again while the list still holds it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unmarked_gateway_is_found_once_through_device_basic() -> Result<()> {
+        let mut plugin = plugin_with("known-gateway", unmarked_gateway_reply).await?;
+        plugin.send(Event::Appear {
+            context: "a".into(),
+            key: Key::Gateway,
+        })?;
+        assert_eq!(plugin.sent(1).await?, [title("a", "UniFi")]);
+
+        plugin.send(Event::Globals(plugin.globals.clone()))?;
+        assert_eq!(
+            plugin.sent(2).await?,
+            [
+                Sent::Globals(pins(&[(&plugin.console, plugin.certified.fingerprint())])),
+                title("a", "Online\nCPU 12%\nMEM 49%"),
+            ]
+        );
+        assert_eq!(
+            plugin.requests(4).await?,
+            [
+                "sites?limit=200".to_owned(),
+                format!("{SITE}/devices?limit=200&offset=0"),
+                "/proxy/network/api/s/default/stat/device-basic".to_owned(),
+                format!("{SITE}/devices/{GATEWAY}/statistics/latest"),
+            ]
+        );
+        plugin.quiet().await?;
+
+        // Next device-list poll: the gateway is still in the list, so
+        // stat/device-basic is not requested again.
+        plugin.send(Event::Press {
+            context: "a".into(),
+        })?;
+        assert_eq!(
+            plugin.requests(2).await?,
+            [
+                format!("{SITE}/devices?limit=200&offset=0"),
+                format!("{SITE}/devices/{GATEWAY}/statistics/latest"),
+            ]
+        );
+        plugin.quiet().await?;
+        Ok(())
     }
 }
