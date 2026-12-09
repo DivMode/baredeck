@@ -190,12 +190,8 @@ impl Line {
 
 impl Panel {
     fn new(label: &'static str, lines: Vec<Line>) -> Self {
-        Self::labelled(Line::new(label.to_owned(), LABEL_SIZE, ACCENT), lines)
-    }
-
-    fn labelled(label: Line, lines: Vec<Line>) -> Self {
         Self {
-            label: Some(label),
+            label: Some(Line::new(label.to_owned(), LABEL_SIZE, ACCENT)),
             lines,
         }
     }
@@ -304,6 +300,7 @@ fn advance(ch: char) -> f32 {
         'I' | 'i' | 'j' | 'l' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' => 0.3,
         '/' | '(' | ')' | '[' | ']' => 0.4,
         '-' => 0.47,
+        '↓' | '↑' => 0.92,
         'M' | 'W' | 'm' | 'w' => 1.05,
         '0'..='9' | '<' => 0.68,
         'a'..='z' => 0.64,
@@ -361,38 +358,37 @@ fn fallback(reply: Reply<'_>) -> Panel {
     }
 }
 
-/// The WAN rates' size, before they shrink to fit, and their arrows' share
-/// of it.
+/// The WAN rates' size, before they shrink to fit, and their arrows' and
+/// units' shares of it.
 const RATE_SIZE: f32 = 48.0;
-const ARROW: f32 = 0.6;
+const ARROW: f32 = 0.5;
+const UNIT: f32 = 0.45;
 
-/// The download and upload rates as the key's figures, as large as fits:
-/// the unit they share goes in the heading, so each line is only an arrow
-/// and its number.
+/// The download and upload rates as the key's figures, each with its unit
+/// beside it, as large as fits.
 fn throughput(statistics: &Statistics) -> Panel {
-    let (unit, [download, upload]) = rates([statistics.download, statistics.upload]);
-    let rate = |arrow: &str, figure: String| Line {
-        spans: vec![
-            Span::new(format!("{arrow} "), ARROW, MUTED),
-            Span::new(figure, 1.0, TEXT),
-        ],
-        size: RATE_SIZE,
+    let line = |arrow: &str, bits: Option<u64>| {
+        let mut spans = vec![Span::new(format!("{arrow} "), ARROW, MUTED)];
+        match bits {
+            Some(bits) => {
+                let (figure, unit) = rate(bits);
+                spans.push(Span::new(figure, 1.0, TEXT));
+                spans.push(Span::new(format!(" {unit}"), UNIT, MUTED));
+            }
+            None => spans.push(Span::new("--", 1.0, TEXT)),
+        }
+        Line {
+            spans,
+            size: RATE_SIZE,
+        }
     };
-    let mut lines = vec![rate("↓", download), rate("↑", upload)];
+    let mut lines = vec![line("↓", statistics.download), line("↑", statistics.upload)];
     // Both at the size the longer fits.
     let size = lines.iter().map(Line::fitted).fold(RATE_SIZE, f32::min);
     for line in &mut lines {
         line.size = size;
     }
-    let mut label = vec![Span::new("WAN", 1.0, ACCENT)];
-    label.extend(unit.map(|unit| Span::new(format!(" {unit}"), 1.0, MUTED)));
-    Panel::labelled(
-        Line {
-            spans: label,
-            size: LABEL_SIZE,
-        },
-        lines,
-    )
+    Panel::new("WAN", lines)
 }
 
 /// The gateway's state, then its CPU and memory use.
@@ -447,30 +443,17 @@ fn percent(value: Option<f64>) -> String {
 
 const UNITS: [&str; 4] = ["b/s", "kb/s", "Mb/s", "Gb/s"];
 
-/// Rates in bits per second, in the one SI unit the larger reads in, so
-/// the unit can head the key: `Mb/s` with `94` and `4.5`. A rate too small
-/// to show in that unit is `<0.1`, never a false `0.0`. A missing rate is
-/// `--`; with no rate there is no unit.
-fn rates(bits: [Option<u64>; 2]) -> (Option<&'static str>, [String; 2]) {
-    let Some(unit) = bits.iter().flatten().max().map(|&bits| unit(bits)) else {
-        return (None, ["--".to_owned(), "--".to_owned()]);
+/// A rate in bits per second as its figure and the SI unit it reads in:
+/// `94` `Mb/s`, `4.5` `Mb/s`, `40` `kb/s`.
+fn rate(bits: u64) -> (String, &'static str) {
+    let unit = unit(bits);
+    let shown = shown(bits, unit);
+    let figure = if unit > 0 && shown < 10.0 {
+        format!("{shown:.1}")
+    } else {
+        format!("{shown:.0}")
     };
-    let figure = |bits: Option<u64>| {
-        bits.map_or_else(
-            || "--".to_owned(),
-            |bits| {
-                let shown = shown(bits, unit);
-                if bits > 0 && shown < 0.1 {
-                    "<0.1".to_owned()
-                } else if unit > 0 && shown < 10.0 {
-                    format!("{shown:.1}")
-                } else {
-                    format!("{shown:.0}")
-                }
-            },
-        )
-    };
-    (Some(UNITS[unit]), bits.map(figure))
+    (figure, UNITS[unit])
 }
 
 /// The unit `bits` per second reads in: the largest it is 1 or more of
@@ -616,7 +599,7 @@ pub mod tests {
         assert_eq!(face(Key::Clients(Kind::All)), "CLIENTS 42");
         assert_eq!(face(Key::Clients(Kind::Wired)), "WIRED CLIENTS 17");
         assert_eq!(face(Key::Clients(Kind::Wireless)), "WI-FI CLIENTS 25");
-        assert_eq!(face(Key::Throughput), "WAN Mb/s ↓ 94 ↑ 4.5");
+        assert_eq!(face(Key::Throughput), "WAN ↓ 94 Mb/s ↑ 4.5 Mb/s");
         assert_eq!(face(Key::Gateway), "GATEWAY Online CPU 12% MEM 49%");
         assert_eq!(face(Key::Devices), "DEVICES 9/9 online");
     }
@@ -635,43 +618,33 @@ pub mod tests {
 
     #[test]
     fn rates_read_at_a_glance() {
-        let rate = |bits| {
-            let (unit, [figure, _]) = rates([Some(bits), None]);
-            format!("{figure} {}", unit.unwrap_or_default())
+        let wan = |download, upload| {
+            let statistics = Statistics {
+                cpu: None,
+                memory: None,
+                download,
+                upload,
+            };
+            let results = Results::from([(Feed::Statistics, Ok(Data::Statistics(statistics)))]);
+            read(&face(Key::Throughput, None, &results))
         };
-        assert_eq!(rate(0), "0 b/s");
-        assert_eq!(rate(950), "950 b/s");
-        assert_eq!(rate(512_000), "512 kb/s");
-        assert_eq!(rate(4_500_000), "4.5 Mb/s");
-        assert_eq!(rate(940_000_000), "940 Mb/s");
-        assert_eq!(rate(1_200_000_000), "1.2 Gb/s");
+        let rate = |bits| wan(Some(bits), None);
+        assert_eq!(rate(0), "WAN ↓ 0 b/s ↑ --");
+        assert_eq!(rate(950), "WAN ↓ 950 b/s ↑ --");
+        assert_eq!(rate(512_000), "WAN ↓ 512 kb/s ↑ --");
+        assert_eq!(rate(4_500_000), "WAN ↓ 4.5 Mb/s ↑ --");
+        assert_eq!(rate(940_000_000), "WAN ↓ 940 Mb/s ↑ --");
+        assert_eq!(rate(1_200_000_000), "WAN ↓ 1.2 Gb/s ↑ --");
         // Rounded before the unit is chosen.
-        assert_eq!(rate(999_600), "1.0 Mb/s");
-        assert_eq!(rate(9_960_000), "10 Mb/s");
-        assert_eq!(rate(999_700_000), "1.0 Gb/s");
-        // Both in the larger's unit, whichever it is.
-        let both = |download, upload| rates([Some(download), Some(upload)]);
-        let figures = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
-        assert_eq!(
-            both(94_200_000, 4_500_000),
-            (Some("Mb/s"), figures("94", "4.5"))
-        );
-        assert_eq!(
-            both(512_000, 940_000_000),
-            (Some("Mb/s"), figures("0.5", "940"))
-        );
-        assert_eq!(both(30_000, 512_000), (Some("kb/s"), figures("30", "512")));
-        // Too small for the larger's unit, but not nothing.
-        assert_eq!(
-            both(94_200_000, 40_000),
-            (Some("Mb/s"), figures("94", "<0.1"))
-        );
-        assert_eq!(both(94_200_000, 0), (Some("Mb/s"), figures("94", "0.0")));
-        assert_eq!(
-            rates([None, Some(4_500_000)]),
-            (Some("Mb/s"), figures("--", "4.5"))
-        );
-        assert_eq!(rates([None, None]), (None, figures("--", "--")));
+        assert_eq!(rate(999_600), "WAN ↓ 1.0 Mb/s ↑ --");
+        assert_eq!(rate(9_960_000), "WAN ↓ 10 Mb/s ↑ --");
+        assert_eq!(rate(999_700_000), "WAN ↓ 1.0 Gb/s ↑ --");
+        // Each with its own unit beside it.
+        let both = |download, upload| wan(Some(download), Some(upload));
+        assert_eq!(both(94_200_000, 40_000), "WAN ↓ 94 Mb/s ↑ 40 kb/s");
+        assert_eq!(both(512_000, 940_000_000), "WAN ↓ 512 kb/s ↑ 940 Mb/s");
+        assert_eq!(both(94_200_000, 0), "WAN ↓ 94 Mb/s ↑ 0 b/s");
+        assert_eq!(wan(None, None), "WAN ↓ -- ↑ --");
     }
 
     #[test]
@@ -769,7 +742,10 @@ pub mod tests {
         ]);
         let tagged = |key, setup| read(&super::face(key, setup, &results, Brand::Tag));
         assert_eq!(tagged(Key::Clients(Kind::All), None), "UNIFI CLIENTS 42");
-        assert_eq!(tagged(Key::Throughput, None), "UNIFI WAN Mb/s ↓ 94 ↑ 4.5");
+        assert_eq!(
+            tagged(Key::Throughput, None),
+            "UNIFI WAN ↓ 94 Mb/s ↑ 4.5 Mb/s"
+        );
         assert_eq!(
             tagged(Key::Gateway, None),
             "UNIFI GATEWAY Online CPU 12% MEM 49%"
@@ -782,9 +758,10 @@ pub mod tests {
         assert_eq!(read(&super::waiting(Brand::Tag)), "UNIFI Waiting");
     }
 
-    /// The rates are the WAN key's figures, so they fill it: each at least
-    /// 19 pixels on the key, about twice the 10 they were, however many
-    /// digits and with the tag too, and both the same size.
+    /// The rates are the WAN key's figures, so they fill it beside their
+    /// units: each at least 15 pixels on the key, half again the 10 they
+    /// were, however many digits and with the tag too, and both the same
+    /// size.
     #[test]
     fn the_rates_fill_the_key() {
         for ((download, upload), brand) in [
@@ -806,7 +783,7 @@ pub mod tests {
             assert_eq!(rates.len(), 2, "{svg}");
             for shown in &rates {
                 assert!(
-                    shown.largest >= 38.0,
+                    shown.largest >= 30.0,
                     "{:?} at {}",
                     shown.text,
                     shown.largest
@@ -836,7 +813,7 @@ pub mod tests {
             (Feed::Devices, devices(1, 0, 1, Some("PENDING_ADOPTION"))),
             (Feed::Statistics, statistics(1, 1)),
         ]);
-        // An upload too small for the download's unit: `<0.1`.
+        // Rates in two units.
         let streaming = Results::from([(Feed::Statistics, statistics(94_200_000, 40_000))]);
         let pin = Fingerprint::of(b"a");
         let failures = [
