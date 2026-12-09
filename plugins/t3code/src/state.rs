@@ -29,8 +29,8 @@ pub enum Count {
     Failed,
 }
 
-/// Whose weekly limit a key shows (the core's `config::Provider`).
-/// Antigravity's key shows its Gemini models' five-hour and weekly windows.
+/// Whose limits a key shows (the core's `config::Provider`). Antigravity's
+/// key shows its Gemini models' windows.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {
@@ -89,18 +89,20 @@ pub struct Weekly {
     pub stale: bool,
 }
 
-/// Antigravity's Gemini models: their five-hour and weekly windows.
+/// A provider's five-hour and weekly windows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Gemini {
+pub struct Windows {
     pub five_hour: Option<Weekly>,
     pub weekly: Option<Weekly>,
 }
 
-/// Why a weekly-limit key cannot show a usable figure, apart from the figure
+/// Why a limits key cannot show a usable figure, apart from the figure
 /// merely being old. The variants are in the order the key reports them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Trouble {
     SignedOut,
+    /// The provider is signed in, but T3 Code does not share its limits.
+    NotShared,
     Error,
     Down,
     NoAccess,
@@ -119,11 +121,11 @@ pub struct View {
     pub unread: usize,
     pub newest_unread: Option<Target>,
     pub most_urgent: Option<Target>,
-    pub codex_weekly: Option<Weekly>,
-    pub claude_weekly: Option<Weekly>,
+    pub codex: Option<Windows>,
+    pub claude: Option<Windows>,
+    pub gemini: Option<Windows>,
     pub codex_trouble: Option<Trouble>,
     pub claude_trouble: Option<Trouble>,
-    pub gemini: Option<Gemini>,
     pub gemini_trouble: Option<Trouble>,
     /// What the control keys show, while one is on the deck.
     pub controls: Option<ControlView>,
@@ -141,33 +143,20 @@ impl View {
             view.environment_id
                 .clone_from(&config.environment.environment_id);
             for (driver, reading, trouble) in [
-                ("codex", &mut view.codex_weekly, &mut view.codex_trouble),
-                (
-                    "claudeAgent",
-                    &mut view.claude_weekly,
-                    &mut view.claude_trouble,
-                ),
+                ("codex", &mut view.codex, &mut view.codex_trouble),
+                ("claudeAgent", &mut view.claude, &mut view.claude_trouble),
+                ("antigravity", &mut view.gemini, &mut view.gemini_trouble),
             ] {
-                let figure = weekly(config, driver, now);
-                *trouble = trouble_of(config, driver, figure.as_ref().map(|(weekly, _)| weekly));
-                if let Some((weekly, reset)) = figure {
-                    *reading = Some(weekly);
-                    wake = wake.into_iter().chain(reset).min();
-                }
+                let [five_hour, weekly] = ["session", "weekly"].map(|kind| {
+                    window(config, driver, kind, now).map(|(window, reset)| {
+                        wake = wake.into_iter().chain(reset).min();
+                        window
+                    })
+                });
+                *trouble = trouble_of(config, driver, weekly.as_ref().or(five_hour.as_ref()));
+                *reading = (five_hour.is_some() || weekly.is_some())
+                    .then_some(Windows { five_hour, weekly });
             }
-            let [five_hour, weekly] = ["session", "weekly"].map(|kind| {
-                gemini(config, kind, now).map(|(window, reset)| {
-                    wake = wake.into_iter().chain(reset).min();
-                    window
-                })
-            });
-            view.gemini_trouble = trouble_of(
-                config,
-                "antigravity",
-                weekly.as_ref().or(five_hour.as_ref()),
-            );
-            view.gemini =
-                (five_hour.is_some() || weekly.is_some()).then_some(Gemini { five_hour, weekly });
         }
 
         let lifted = lifted_requests(threads);
@@ -643,31 +632,43 @@ impl Account<'_> {
     }
 }
 
-// T3 Code (MIT), packages/shared/src/usageLimits.ts, CODEX_PLAN_CAPACITY.
-// Claude's published plan multipliers describe the session allowance only.
-fn weekly_capacity(driver: &str, plan: &str) -> Option<f64> {
-    match (driver, plan) {
-        ("codex", "ChatGPT Plus Subscription") => Some(1.0),
-        ("codex", "ChatGPT Pro 100 Subscription") => Some(5.0),
-        ("codex", "ChatGPT Pro 200 Subscription") => Some(20.0),
+// T3 Code (MIT), packages/shared/src/usageLimits.ts, the plan capacities:
+// Codex's apply to its five-hour and weekly windows, Claude's published
+// multipliers to its five-hour (session) window only.
+fn capacity(driver: &str, kind: &str, plan: &str) -> Option<f64> {
+    match (driver, kind, plan) {
+        ("codex", "session" | "weekly", "ChatGPT Plus Subscription")
+        | ("claudeAgent", "session", "Pro") => Some(1.0),
+        ("codex", "session" | "weekly", "ChatGPT Pro 100 Subscription")
+        | ("claudeAgent", "session", "Max") => Some(5.0),
+        ("codex", "session" | "weekly", "ChatGPT Pro 200 Subscription")
+        | ("claudeAgent", "session", "Ultra") => Some(20.0),
         _ => None,
     }
 }
 
-fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Option<Stamp>)> {
+// T3 Code (MIT), packages/shared/src/usageLimits.ts. The limit of every model
+// in one window of `driver`, pooled across accounts: `kind` is "session" for
+// the five-hour window and "weekly" for the weekly one. T3 Code reports Codex's
+// five-hour window as `primary`, Claude's as `five_hour` and its weekly one as
+// `seven_day`, apart from model-named windows such as `seven_day_fable`, and
+// `agy usage` meters the Gemini models in windows whose IDs start `gemini-`,
+// apart from Claude and GPT's `3p-` ones.
+fn window(
+    config: &ServerConfig,
+    driver: &str,
+    kind: &str,
+    now: Stamp,
+) -> Option<(Weekly, Option<Stamp>)> {
     pooled(config, driver, now, |window| {
-        window.kind == "weekly"
+        window.kind == kind
             && window.model_ids.is_none()
-            && (driver != "claudeAgent" || matches!(window.id.as_str(), "seven_day" | "weekly"))
-    })
-}
-
-// T3 Code (MIT), packages/shared/src/usageLimits.ts. `agy usage` meters the
-// Gemini models in windows whose IDs start `gemini-`, apart from Claude and
-// GPT's `3p-` ones; T3 Code reports its five-hour window as a session.
-fn gemini(config: &ServerConfig, kind: &str, now: Stamp) -> Option<(Weekly, Option<Stamp>)> {
-    pooled(config, "antigravity", now, |window| {
-        window.kind == kind && window.model_ids.is_none() && window.id.starts_with("gemini-")
+            && match (driver, kind) {
+                ("claudeAgent", "session") => window.id == "five_hour",
+                ("claudeAgent", _) => matches!(window.id.as_str(), "seven_day" | "weekly"),
+                ("antigravity", _) => window.id.starts_with("gemini-"),
+                _ => true,
+            }
     })
 }
 
@@ -834,7 +835,7 @@ fn pooled(
     // otherwise count each member once.
     let capacities: Option<Vec<f64>> = members
         .iter()
-        .map(|(account, _, _)| weekly_capacity(driver, account.plan?))
+        .map(|(account, _, _)| capacity(driver, &first.kind, account.plan?))
         .collect();
     let weights = capacities.unwrap_or_else(|| vec![1.0; members.len()]);
     let total: f64 = weights.iter().sum();
@@ -895,8 +896,8 @@ fn pooled(
 // even while a hub still reports fresh numbers. A failed or blocked limits read
 // (packages/contracts/src/providerUsageLimits.ts; wording after limitsNotice in
 // packages/shared/src/usageLimitsCopy.ts) matters only when no fresh figure is
-// left to show. Priority: signed out, error, down, no access.
-fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> Option<Trouble> {
+// left to show. Priority: signed out, not shared, error, down, no access.
+fn trouble_of(config: &ServerConfig, driver: &str, figure: Option<&Weekly>) -> Option<Trouble> {
     let instances: Vec<_> = config
         .providers
         .iter()
@@ -909,7 +910,7 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
             && matches!(provider.status.as_deref(), None | Some("ready" | "warning"))
             && !signed_out(provider)
     });
-    let fresh = weekly.is_some_and(|weekly| !weekly.stale);
+    let fresh = figure.is_some_and(|figure| !figure.stale);
     let sources = || config.usage_limit_sources.iter().flatten();
     let hub_accounts = || {
         sources()
@@ -938,7 +939,9 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
     // T3 Code's Antigravity limits need its own Google sign-in, apart from
     // the one its threads run on; without it they come back unavailable with
     // a message asking for it (makeAntigravityUsageProbe, SIGN_IN_MESSAGE).
-    let limits_need_sign_in = || {
+    // The provider itself is signed in, so the key says T3 Code does not
+    // share the limits, not that the owner is signed out.
+    let limits_not_shared = || {
         !fresh
             && reports().any(|limits| {
                 limits.unavailable.as_ref().is_some_and(|unavailable| {
@@ -950,8 +953,10 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
                 })
             })
     };
-    if (!instances.is_empty() && instances.iter().all(signed_out)) || limits_need_sign_in() {
+    if !instances.is_empty() && instances.iter().all(signed_out) {
         Some(Trouble::SignedOut)
+    } else if limits_not_shared() {
+        Some(Trouble::NotShared)
     } else if (!fine
         && instances
             .iter()
@@ -1002,10 +1007,9 @@ pub enum Face {
         done: usize,
         failed: usize,
     },
-    Weekly(Provider, Option<Weekly>),
-    /// Antigravity's weekly-limit key: its Gemini models' two windows.
-    Gemini(Option<Gemini>),
-    WeeklyTrouble(Provider, Trouble),
+    /// A limits key: the provider's five-hour and weekly windows.
+    Limits(Provider, Option<Windows>),
+    LimitsTrouble(Provider, Trouble),
     Control(ControlFace),
     ControlResult(&'static str),
     ControlReview(ReviewFace),
@@ -1067,20 +1071,15 @@ impl Face {
                 failed: view.failed,
             },
             Key::WeeklyLimit(provider) => {
-                let (shown, trouble) = match provider {
-                    Provider::Codex => (
-                        Self::Weekly(provider, view.codex_weekly.clone()),
-                        view.codex_trouble,
-                    ),
-                    Provider::ClaudeAgent => (
-                        Self::Weekly(provider, view.claude_weekly.clone()),
-                        view.claude_trouble,
-                    ),
-                    Provider::Antigravity => {
-                        (Self::Gemini(view.gemini.clone()), view.gemini_trouble)
-                    }
+                let (windows, trouble) = match provider {
+                    Provider::Codex => (&view.codex, view.codex_trouble),
+                    Provider::ClaudeAgent => (&view.claude, view.claude_trouble),
+                    Provider::Antigravity => (&view.gemini, view.gemini_trouble),
                 };
-                trouble.map_or(shown, |trouble| Self::WeeklyTrouble(provider, trouble))
+                trouble.map_or_else(
+                    || Self::Limits(provider, windows.clone()),
+                    |trouble| Self::LimitsTrouble(provider, trouble),
+                )
             }
             #[expect(
                 clippy::unreachable,
@@ -1133,8 +1132,8 @@ mod tests {
         assert_eq!(view.unread, 2);
         assert_eq!(view.newest_unread.unwrap().id, "unseen");
         assert_eq!(view.most_urgent.unwrap().id, "parent");
-        for (reading, expected) in [(view.codex_weekly, 63), (view.claude_weekly, 22)] {
-            let reading = reading.unwrap();
+        for (reading, expected) in [(view.codex, 63), (view.claude, 22)] {
+            let reading = reading.unwrap().weekly.unwrap();
             assert_eq!(reading.left, expected);
             assert!(reading.reset_date.is_some());
             assert!(!reading.stale);
@@ -1168,10 +1167,10 @@ mod tests {
         assert!(serde_json::from_value::<ConfigItem>(update)?.apply(&mut server)?);
         let expiry = Stamp::from_iso("2026-12-03T13:15:00.000Z").unwrap();
         let (view, _) = View::derive(&shell.threads, server.as_ref(), expiry);
-        let weekly = view.codex_weekly.unwrap();
+        let weekly = view.codex.unwrap().weekly.unwrap();
         assert_eq!(weekly.left, 63);
         assert!(weekly.stale);
-        assert!(!view.claude_weekly.unwrap().stale);
+        assert!(!view.claude.unwrap().weekly.unwrap().stale);
 
         let mut updated = raw["snapshot"]["threads"][6].clone();
         updated["lastVisitedAt"] = Value::Null;
@@ -1443,7 +1442,9 @@ mod tests {
         let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
         let weekly = View::derive(&shell.threads, server.as_ref(), now)
             .0
-            .codex_weekly
+            .codex
+            .unwrap()
+            .weekly
             .unwrap();
         // (49 × 20 + 25 × 1) / 21 = 47.9% used.
         assert_eq!(weekly.left, 52);
@@ -1466,7 +1467,13 @@ mod tests {
         let codex =
             |view: &View| Face::for_key("weekly", Key::WeeklyLimit(Provider::Codex), Ok(view));
         let percent = |view: &View| match codex(view) {
-            Face::Weekly(_, Some(Weekly { left, stale, .. })) => Some((left, stale)),
+            Face::Limits(
+                _,
+                Some(Windows {
+                    weekly: Some(Weekly { left, stale, .. }),
+                    ..
+                }),
+            ) => Some((left, stale)),
             _ => None,
         };
         let no_hub = |config: &mut Value| {
@@ -1519,10 +1526,13 @@ mod tests {
             assert_eq!(shown.codex_trouble, Some(expected));
             assert_eq!(
                 codex(&shown),
-                Face::WeeklyTrouble(Provider::Codex, expected)
+                Face::LimitsTrouble(Provider::Codex, expected)
             );
             assert!(
-                shown.codex_weekly.is_some_and(|weekly| !weekly.stale),
+                shown
+                    .codex
+                    .and_then(|windows| windows.weekly)
+                    .is_some_and(|weekly| !weekly.stale),
                 "a fresh figure exists"
             );
             assert_eq!(shown.claude_trouble, None);
@@ -1665,31 +1675,38 @@ mod tests {
         );
         assert_eq!(
             face(&|_| {})?,
-            Face::Gemini(Some(Gemini {
-                five_hour: Some(window(94, &five_hour_reset)),
-                weekly: Some(window(64, &weekly_reset)),
-            }))
+            Face::Limits(
+                Provider::Antigravity,
+                Some(Windows {
+                    five_hour: Some(window(94, &five_hour_reset)),
+                    weekly: Some(window(64, &weekly_reset)),
+                })
+            )
         );
 
         // A spent five-hour window still says when it comes back.
         assert_eq!(
             face(&|provider| provider["usageLimits"]["windows"][1]["usedPercent"] = 100.into())?,
-            Face::Gemini(Some(Gemini {
-                five_hour: Some(window(0, &five_hour_reset)),
-                weekly: Some(window(64, &weekly_reset)),
-            }))
+            Face::Limits(
+                Provider::Antigravity,
+                Some(Windows {
+                    five_hour: Some(window(0, &five_hour_reset)),
+                    weekly: Some(window(64, &weekly_reset)),
+                })
+            )
         );
 
         // Antigravity's trouble is its own, as the other weekly keys'.
         assert_eq!(
             face(&|provider| provider["auth"]["status"] = "unauthenticated".into())?,
-            Face::WeeklyTrouble(Provider::Antigravity, Trouble::SignedOut)
+            Face::LimitsTrouble(Provider::Antigravity, Trouble::SignedOut)
         );
 
         // T3 Code reads Antigravity's limits only after its own Google
         // sign-in, even while the provider's threads run; until then it
         // reports them unavailable with its sign-in message
-        // (makeAntigravityUsageProbe, SIGN_IN_MESSAGE).
+        // (makeAntigravityUsageProbe, SIGN_IN_MESSAGE). The owner is signed
+        // in, so the key says T3 Code does not share the limits.
         assert_eq!(
             face(&|provider| {
                 provider["usageLimits"] = json!({
@@ -1698,7 +1715,91 @@ mod tests {
                         "message": "Sign in with Google to see Antigravity limits."}
                 });
             })?,
-            Face::WeeklyTrouble(Provider::Antigravity, Trouble::SignedOut)
+            Face::LimitsTrouble(Provider::Antigravity, Trouble::NotShared)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn codex_and_claude_show_their_five_hour_and_weekly_windows() -> Result<()> {
+        const NOW: &str = "2026-12-03T13:10:00.000Z";
+        let face = |driver: Provider, edit: &dyn Fn(&mut Value)| -> Result<Face> {
+            let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+            edit(&mut recorded["serverConfig"]);
+            let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+            let now = Stamp::from_iso(NOW).context("now")?;
+            let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+            Ok(Face::for_key("limits", Key::WeeklyLimit(driver), Ok(&view)))
+        };
+        let window = |left, reset: &str, stamp: &str| -> Result<Option<Weekly>> {
+            let stamp = Stamp::from_iso(stamp).context(stamp.to_owned())?;
+            let reset_date = if reset == "time" {
+                stamp.time_of_day()
+            } else {
+                stamp.month_day()
+            };
+            Ok(Some(Weekly {
+                left,
+                reset_date,
+                stale: false,
+            }))
+        };
+
+        // Codex as T3 Code sends it: `primary` is the five-hour session
+        // window (300 minutes), `secondary` the weekly one. The native login
+        // is the newest report of its identity, so it replaces its hub
+        // duplicate; the other hub account reports a weekly window that
+        // happens to be called `primary`, which is not a five-hour window.
+        let codex = face(Provider::Codex, &|config| {
+            config["providers"][0]["usageLimits"] = json!({
+                "checkedAt": "2026-12-03T13:08:00.000Z",
+                "windows": [
+                    {"id": "primary", "kind": "session", "label": "5 hours", "usedPercent": 20,
+                     "resetsAt": "2026-12-03T16:30:00.000Z", "windowDurationMins": 300},
+                    {"id": "secondary", "kind": "weekly", "label": "Weekly", "usedPercent": 41,
+                     "resetsAt": "2026-12-06T12:00:00.000Z", "windowDurationMins": 10080}
+                ]
+            });
+        })?;
+        // The weekly windows of both logins pool: (41 + 25) / 2 used.
+        assert_eq!(
+            codex,
+            Face::Limits(
+                Provider::Codex,
+                Some(Windows {
+                    five_hour: window(80, "time", "2026-12-03T16:30:00.000Z")?,
+                    weekly: window(67, "date", "2026-12-05T12:00:00.000Z")?,
+                })
+            )
+        );
+
+        // Claude as T3 Code sends it: `five_hour` beside `seven_day`, and
+        // model-named weekly windows (`claudeUsageResponseToLimits`'
+        // `scopedWindow`), which carry no `modelIds`. Those are not the weekly
+        // window, even when they come first.
+        let claude = face(Provider::ClaudeAgent, &|config| {
+            config["providers"][2]["usageLimits"]["windows"] = json!([
+                {"id": "seven_day_fable", "kind": "weekly", "label": "Weekly · Fable",
+                 "usedPercent": 97, "resetsAt": "2026-12-06T12:00:00.000Z",
+                 "windowDurationMins": 10080},
+                {"id": "seven_day_sonnet", "kind": "weekly", "label": "Weekly · Sonnet",
+                 "usedPercent": 99, "resetsAt": "2026-12-06T12:00:00.000Z",
+                 "windowDurationMins": 10080},
+                {"id": "five_hour", "kind": "session", "label": "5 hours", "usedPercent": 35,
+                 "resetsAt": "2026-12-03T17:15:00.000Z", "windowDurationMins": 300},
+                {"id": "seven_day", "kind": "weekly", "label": "Weekly", "usedPercent": 78,
+                 "resetsAt": "2026-12-08T12:00:00.000Z", "windowDurationMins": 10080}
+            ]);
+        })?;
+        assert_eq!(
+            claude,
+            Face::Limits(
+                Provider::ClaudeAgent,
+                Some(Windows {
+                    five_hour: window(65, "time", "2026-12-03T17:15:00.000Z")?,
+                    weekly: window(22, "date", "2026-12-08T12:00:00.000Z")?,
+                })
+            )
         );
         Ok(())
     }

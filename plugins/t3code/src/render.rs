@@ -15,7 +15,7 @@ use skrifa::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
-use crate::state::{Attention, Count, Face, Gemini, Offline, Provider, Trouble};
+use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, Windows};
 
 /// BareDeck's one font, the core's own copy.
 const INTER: &[u8] = include_bytes!("../../../assets/Inter-Bold.ttf");
@@ -32,6 +32,12 @@ const AMBER: Rgb = [255, 194, 96];
 const VIOLET: Rgb = [211, 173, 255];
 const MINT: Rgb = [126, 228, 202];
 const RED: Rgb = [255, 129, 137];
+/// Anthropic's own Claude orange (#D97757).
+const CLAUDE: Rgb = [217, 119, 87];
+/// OpenAI's brand is monochrome: Codex is white.
+const CODEX: Rgb = [255, 255, 255];
+/// The Gemini wordmark's blue (#4893FC).
+const GEMINI: Rgb = [72, 147, 252];
 
 /// The embedded Inter, read in place from its bytes: a glyph's outline is
 /// read only while it is drawn.
@@ -228,13 +234,15 @@ impl Renderer {
                     self.text(&mut tile, label, 8.0, (x + 16, y + 29), 30.0, accent);
                 }
             }
-            Face::WeeklyTrouble(provider, trouble) => {
-                let (text, accent) = match trouble {
+            Face::LimitsTrouble(provider, trouble) => {
+                let (text, severity) = match trouble {
                     Trouble::SignedOut => ("SIGNED OUT", AMBER),
+                    Trouble::NotShared => ("NOT SHARED", AMBER),
                     Trouble::Error => ("ERROR", RED),
                     Trouble::Down => ("DOWN", RED),
                     Trouble::NoAccess => ("NO ACCESS", AMBER),
                 };
+                let accent = brand(*provider);
                 self.panel(&mut tile, accent, Flash::Steady);
                 self.text(
                     &mut tile,
@@ -244,71 +252,31 @@ impl Renderer {
                     64.0,
                     accent,
                 );
-                self.text(&mut tile, text, 14.0, (36, 43), 60.0, TEXT);
-                let scope = if *provider == Provider::Antigravity {
-                    "LIMITS"
-                } else {
-                    "WEEKLY"
-                };
-                self.text(&mut tile, scope, 9.0, (36, 61), 64.0, MUTED);
+                self.text(&mut tile, text, 14.0, (36, 43), 60.0, severity);
+                self.text(&mut tile, "LIMITS", 9.0, (36, 61), 64.0, MUTED);
             }
-            Face::Gemini(gemini) => self.gemini(&mut tile, gemini.as_ref()),
-            Face::Weekly(provider, weekly) => {
-                let label = provider_label(*provider);
-                let accent = match weekly
-                    .as_ref()
-                    .filter(|weekly| !weekly.stale)
-                    .map(|weekly| weekly.left)
-                {
-                    Some(0..=15) => RED,
-                    Some(16..=35) => AMBER,
-                    Some(_) => MINT,
-                    None => MUTED,
-                };
-                self.panel(&mut tile, accent, Flash::Steady);
-                self.text(&mut tile, label, 10.0, (36, 15), 64.0, accent);
-                if let Some(weekly) = weekly {
-                    self.text(
-                        &mut tile,
-                        &format!("{}%", weekly.left),
-                        27.0,
-                        (36, 39),
-                        64.0,
-                        TEXT,
-                    );
-                    let label = if weekly.stale {
-                        "WEEKLY STALE"
-                    } else {
-                        "WEEKLY LEFT"
-                    };
-                    self.text(&mut tile, label, 8.0, (36, 50), 64.0, accent);
-                    if let Some(date) = &weekly.reset_date {
-                        self.text(&mut tile, &format!("↻ {date}"), 10.0, (36, 64), 64.0, TEXT);
-                    }
-                } else {
-                    self.text(&mut tile, "No data", 12.0, (36, 43), 64.0, TEXT);
-                    self.text(&mut tile, "WEEKLY", 9.0, (36, 61), 64.0, MUTED);
-                }
-            }
+            Face::Limits(provider, windows) => self.limits(&mut tile, *provider, windows.as_ref()),
         }
         Ok(tile)
     }
 
-    /// Antigravity's key: the Gemini models' five-hour and weekly windows at
-    /// the same size. The binding window, the one with less left (the weekly
-    /// one on a tie, as it resets later), colours the key and its label, and
-    /// its reset is shown.
-    fn gemini(&self, tile: &mut Pixmap, gemini: Option<&Gemini>) {
-        let Some(gemini) = gemini else {
-            self.panel(tile, MUTED, Flash::Steady);
-            self.text(tile, "GEMINI", 10.0, (36, 15), 64.0, MUTED);
+    /// A limits key: the provider's five-hour and weekly windows, in the
+    /// provider's brand colour. The binding window, the one with less left
+    /// (the weekly one on a tie, as it resets later), has its label in the
+    /// brand colour and its reset shown. A figure at or below 35% left warns
+    /// in its own colour.
+    fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
+        let accent = brand(provider);
+        self.panel(tile, accent, Flash::Steady);
+        self.text(tile, provider_label(provider), 10.0, (36, 15), 64.0, accent);
+        let Some(windows) = windows else {
             self.text(tile, "No data", 12.0, (36, 43), 64.0, TEXT);
             self.text(tile, "LIMITS", 9.0, (36, 61), 64.0, MUTED);
             return;
         };
         let rows = [
-            ("5H", gemini.five_hour.as_ref()),
-            ("WK", gemini.weekly.as_ref()),
+            ("5H", windows.five_hour.as_ref()),
+            ("WK", windows.weekly.as_ref()),
         ];
         let binding = match (rows[0].1, rows[1].1) {
             (Some(five_hour), Some(weekly)) if five_hour.left < weekly.left => 0,
@@ -318,20 +286,18 @@ impl Renderer {
         let stale = rows
             .iter()
             .any(|(_, window)| window.is_some_and(|w| w.stale));
-        let accent = match rows[binding].1.filter(|_| !stale).map(|window| window.left) {
-            Some(0..=15) => RED,
-            Some(16..=35) => AMBER,
-            Some(_) => MINT,
-            None => MUTED,
-        };
-        self.panel(tile, accent, Flash::Steady);
-        self.text(tile, "GEMINI", 10.0, (36, 15), 64.0, accent);
         for (index, ((label, window), baseline)) in rows.into_iter().zip([35, 52]).enumerate() {
             let label_color = if index == binding { accent } else { MUTED };
             self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
             let figure =
                 window.map_or_else(|| "–".to_owned(), |window| format!("{}%", window.left));
-            self.text(tile, &figure, 17.0, (47, baseline), 42.0, TEXT);
+            let figure_color = match window.map(|window| window.left) {
+                _ if stale => MUTED,
+                Some(0..=15) => RED,
+                Some(16..=35) => AMBER,
+                _ => TEXT,
+            };
+            self.text(tile, &figure, 17.0, (47, baseline), 42.0, figure_color);
         }
         if stale {
             self.text(tile, "STALE", 9.0, (36, 65), 64.0, MUTED);
@@ -482,6 +448,14 @@ impl OutlinePen for Outline {
 
     fn close(&mut self) {
         self.0.close();
+    }
+}
+
+fn brand(provider: Provider) -> Rgb {
+    match provider {
+        Provider::Codex => CODEX,
+        Provider::ClaudeAgent => CLAUDE,
+        Provider::Antigravity => GEMINI,
     }
 }
 
@@ -743,6 +717,7 @@ mod tests {
                 stale,
             })
         };
+        let limits = |five_hour, weekly| Some(Windows { five_hour, weekly });
         let urgent =
             |title: &str, state, waiting| Face::Urgent(Some((title.to_owned(), state, waiting)));
         vec![
@@ -834,71 +809,84 @@ mod tests {
                     failed: 0,
                 },
             ),
+            // Each provider in its brand colour, with both windows: the weekly
+            // one binds in the first two, the five-hour one in the third.
             (
-                "weekly-codex-72",
-                Face::Weekly(Provider::Codex, weekly(72, Some("Dec 8"), false)),
+                "limits-codex",
+                Face::Limits(
+                    Provider::Codex,
+                    limits(
+                        weekly(81, Some("14:42"), false),
+                        weekly(58, Some("Dec 8"), false),
+                    ),
+                ),
             ),
             (
-                "weekly-codex-30",
-                Face::Weekly(Provider::Codex, weekly(30, Some("Jan 12"), false)),
+                "limits-claude",
+                Face::Limits(
+                    Provider::ClaudeAgent,
+                    limits(
+                        weekly(94, Some("14:42"), false),
+                        weekly(28, Some("Dec 8"), false),
+                    ),
+                ),
             ),
             (
-                "weekly-claude-10",
-                Face::Weekly(Provider::ClaudeAgent, weekly(10, None, false)),
+                "limits-gemini",
+                Face::Limits(
+                    Provider::Antigravity,
+                    limits(
+                        weekly(40, Some("14:42"), false),
+                        weekly(64, Some("Dec 15"), false),
+                    ),
+                ),
+            ),
+            // A spent five-hour window binds, red, and says when it comes back.
+            (
+                "limits-codex-5h-spent",
+                Face::Limits(
+                    Provider::Codex,
+                    limits(
+                        weekly(0, Some("14:42"), false),
+                        weekly(64, Some("Dec 8"), false),
+                    ),
+                ),
+            ),
+            // Claude without a five-hour window, as T3 Code sends it while none is running.
+            (
+                "limits-claude-no-5h",
+                Face::Limits(
+                    Provider::ClaudeAgent,
+                    limits(None, weekly(22, Some("Dec 8"), false)),
+                ),
             ),
             (
-                "weekly-codex-stale",
-                Face::Weekly(Provider::Codex, weekly(55, Some("Dec 8"), true)),
-            ),
-            ("weekly-codex-none", Face::Weekly(Provider::Codex, None)),
-            (
-                "weekly-claude-none",
-                Face::Weekly(Provider::ClaudeAgent, None),
-            ),
-            (
-                "weekly-codex-signed-out",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::SignedOut),
+                "limits-claude-stale",
+                Face::Limits(
+                    Provider::ClaudeAgent,
+                    limits(
+                        weekly(94, Some("14:42"), true),
+                        weekly(64, Some("Dec 8"), false),
+                    ),
+                ),
             ),
             (
-                "weekly-codex-error",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::Error),
+                "limits-claude-none",
+                Face::Limits(Provider::ClaudeAgent, None),
+            ),
+            // A trouble keeps its severity colour: amber, red, and the amber
+            // that says the limits are not shared.
+            (
+                "limits-codex-signed-out",
+                Face::LimitsTrouble(Provider::Codex, Trouble::SignedOut),
             ),
             (
-                "weekly-codex-down",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::Down),
+                "limits-claude-down",
+                Face::LimitsTrouble(Provider::ClaudeAgent, Trouble::Down),
             ),
             (
-                "weekly-codex-no-access",
-                Face::WeeklyTrouble(Provider::Codex, Trouble::NoAccess),
-            ),
-            (
-                "weekly-claude-down",
-                Face::WeeklyTrouble(Provider::ClaudeAgent, Trouble::Down),
-            ),
-            (
-                "weekly-gemini",
-                Face::Gemini(Some(Gemini {
-                    five_hour: weekly(94, Some("14:42"), false),
-                    weekly: weekly(64, Some("Dec 15"), false),
-                })),
-            ),
-            (
-                "weekly-gemini-5h-spent",
-                Face::Gemini(Some(Gemini {
-                    five_hour: weekly(0, Some("14:42"), false),
-                    weekly: weekly(64, Some("Dec 15"), false),
-                })),
-            ),
-            (
-                "weekly-gemini-stale",
-                Face::Gemini(Some(Gemini {
-                    five_hour: weekly(94, Some("14:42"), true),
-                    weekly: weekly(64, Some("Dec 15"), false),
-                })),
-            ),
-            (
-                "weekly-gemini-signed-out",
-                Face::WeeklyTrouble(Provider::Antigravity, Trouble::SignedOut),
+                "limits-gemini-not-shared",
+                Face::LimitsTrouble(Provider::Antigravity, Trouble::NotShared),
             ),
         ]
         .into_iter()

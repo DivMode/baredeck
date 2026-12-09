@@ -1,6 +1,6 @@
 //! `com.divmode.t3code`: T3 Code's keys as an OpenAction plugin for
 //! BareDeck, drawn as BareDeck's core draws them today: the monitoring keys
-//! (counts, unseen, most urgent, overview and weekly limits) and the control
+//! (counts, unseen, most urgent, overview and usage limits) and the control
 //! keys (new thread, model, effort, send and build or plan). It connects to
 //! T3 Code only while one of its keys is on the deck.
 
