@@ -65,6 +65,7 @@ pub(super) enum Count {
 pub(super) enum Provider {
     Codex,
     ClaudeAgent,
+    Antigravity,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -110,6 +111,7 @@ impl From<KeyAsWritten> for Key {
                     match provider {
                         Provider::Codex => "codex",
                         Provider::ClaudeAgent => "claudeAgent",
+                        Provider::Antigravity => "antigravity",
                     },
                 )),
             ),
@@ -267,6 +269,7 @@ mod tests {
             r#"{ type = "count", state = "working", extra = 1 }"#,
             r#"{ type = "count" }"#,
             r#"{ type = "weekly-limit" }"#,
+            r#"{ type = "weekly-limit", provider = "gemini" }"#,
             r#"{ type = "send", template = "other" }"#,
             r#"{ type = "bogus" }"#,
         ] {
@@ -288,6 +291,19 @@ mod tests {
             Key::Plugin {
                 action: "com.divmode.t3code.unseen".into(),
                 settings: Map::new(),
+            }
+        );
+        // Antigravity's weekly-limit key loads in the old form too.
+        let config = parse_deck(
+            path,
+            &deck_with("", r#"{ type = "weekly-limit", provider = "antigravity" }"#),
+            None,
+        )?;
+        assert_eq!(
+            config.keys[0],
+            Key::Plugin {
+                action: "com.divmode.t3code.weekly".into(),
+                settings: serde_json::from_value(json!({ "provider": "antigravity" }))?,
             }
         );
         Ok(())

@@ -30,12 +30,14 @@ pub enum Count {
 }
 
 /// Whose weekly limit a key shows (the core's `config::Provider`).
+/// Antigravity's key shows its Gemini models' five-hour and weekly windows.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum Provider {
     #[default]
     Codex,
     ClaudeAgent,
+    Antigravity,
 }
 
 /// What a send key sends (the core's `config::SendTemplate`).
@@ -77,11 +79,21 @@ pub struct Target {
     pub waiting: bool,
 }
 
+/// One pooled usage window: the share left, when it resets (the local date,
+/// or for a five-hour window the local time of day), and whether the
+/// reading is old.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Weekly {
     pub left: u8,
     pub reset_date: Option<String>,
     pub stale: bool,
+}
+
+/// Antigravity's Gemini models: their five-hour and weekly windows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Gemini {
+    pub five_hour: Option<Weekly>,
+    pub weekly: Option<Weekly>,
 }
 
 /// Why a weekly-limit key cannot show a usable figure, apart from the figure
@@ -111,6 +123,8 @@ pub struct View {
     pub claude_weekly: Option<Weekly>,
     pub codex_trouble: Option<Trouble>,
     pub claude_trouble: Option<Trouble>,
+    pub gemini: Option<Gemini>,
+    pub gemini_trouble: Option<Trouble>,
     /// What the control keys show, while one is on the deck.
     pub controls: Option<ControlView>,
 }
@@ -141,6 +155,19 @@ impl View {
                     wake = wake.into_iter().chain(reset).min();
                 }
             }
+            let [five_hour, weekly] = ["session", "weekly"].map(|kind| {
+                gemini(config, kind, now).map(|(window, reset)| {
+                    wake = wake.into_iter().chain(reset).min();
+                    window
+                })
+            });
+            view.gemini_trouble = trouble_of(
+                config,
+                "antigravity",
+                weekly.as_ref().or(five_hour.as_ref()),
+            );
+            view.gemini =
+                (five_hour.is_some() || weekly.is_some()).then_some(Gemini { five_hour, weekly });
         }
 
         let lifted = lifted_requests(threads);
@@ -627,9 +654,32 @@ fn weekly_capacity(driver: &str, plan: &str) -> Option<f64> {
     }
 }
 
-// Turnkey (MIT), src/core/usage/{limits,limitsView}.ts. Pool the local
-// environment's native and hub accounts without counting one login twice.
 fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Option<Stamp>)> {
+    pooled(config, driver, now, |window| {
+        window.kind == "weekly"
+            && window.model_ids.is_none()
+            && (driver != "claudeAgent" || matches!(window.id.as_str(), "seven_day" | "weekly"))
+    })
+}
+
+// T3 Code (MIT), packages/shared/src/usageLimits.ts. `agy usage` meters the
+// Gemini models in windows whose IDs start `gemini-`, apart from Claude and
+// GPT's `3p-` ones; T3 Code reports its five-hour window as a session.
+fn gemini(config: &ServerConfig, kind: &str, now: Stamp) -> Option<(Weekly, Option<Stamp>)> {
+    pooled(config, "antigravity", now, |window| {
+        window.kind == kind && window.model_ids.is_none() && window.id.starts_with("gemini-")
+    })
+}
+
+// Turnkey (MIT), src/core/usage/{limits,limitsView}.ts. Pool the local
+// environment's native and hub accounts without counting one login twice,
+// for the first window that is `chosen`.
+fn pooled(
+    config: &ServerConfig,
+    driver: &str,
+    now: Stamp,
+    chosen: impl Fn(&Window) -> bool,
+) -> Option<(Weekly, Option<Stamp>)> {
     let native = config
         .providers
         .iter()
@@ -768,18 +818,14 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
     });
 
     let windows = || reports.iter().flat_map(|(_, limits)| &limits.windows);
-    let weekly = windows().find(|window| {
-        window.kind == "weekly"
-            && window.model_ids.is_none()
-            && (driver != "claudeAgent" || matches!(window.id.as_str(), "seven_day" | "weekly"))
-    })?;
+    let first = windows().find(|window| chosen(window))?;
     let members: Vec<_> = reports
         .iter()
         .filter_map(|(account, limits)| {
             let window = limits
                 .windows
                 .iter()
-                .find(|window| window.model_ids.is_none() && same_pool(window, weekly))?;
+                .find(|window| window.model_ids.is_none() && same_pool(window, first))?;
             Some((*account, *limits, window))
         })
         .collect();
@@ -815,7 +861,7 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
         })
         .collect();
     let max_age = Duration::from_secs(15 * 60);
-    // Only the reports that supplied the weekly window decide its freshness.
+    // Only the reports that supplied the window decide its freshness.
     let status_expiry = members
         .iter()
         .map(|(_, limits, _)| Stamp::from_iso(&limits.checked_at))
@@ -825,10 +871,14 @@ fn weekly(config: &ServerConfig, driver: &str, now: Stamp) -> Option<(Weekly, Op
     let expiry =
         status_expiry.map(|age| resets.iter().map(|(_, stamp)| *stamp).fold(age, Stamp::min));
     let stale = expiry.is_none_or(|expiry| expiry <= now);
-    let reset_date = resets
-        .into_iter()
-        .min()
-        .and_then(|(_, stamp)| stamp.month_day());
+    let reset_date = resets.into_iter().min().and_then(|(_, stamp)| {
+        // A five-hour window resets within the day: its time says more.
+        if first.kind == "session" {
+            stamp.time_of_day()
+        } else {
+            stamp.month_day()
+        }
+    });
     Some((
         Weekly {
             left,
@@ -885,7 +935,22 @@ fn trouble_of(config: &ServerConfig, driver: &str, weekly: Option<&Weekly>) -> O
                 .as_ref()
                 .is_some_and(|unavailable| unavailable.reason == "probeFailed")
         }));
-    if !instances.is_empty() && instances.iter().all(signed_out) {
+    // T3 Code's Antigravity limits need its own Google sign-in, apart from
+    // the one its threads run on; without it they come back unavailable with
+    // a message asking for it (makeAntigravityUsageProbe, SIGN_IN_MESSAGE).
+    let limits_need_sign_in = || {
+        !fresh
+            && reports().any(|limits| {
+                limits.unavailable.as_ref().is_some_and(|unavailable| {
+                    unavailable.reason == "unsupported"
+                        && unavailable
+                            .message
+                            .as_deref()
+                            .is_some_and(|message| message.to_lowercase().contains("sign in"))
+                })
+            })
+    };
+    if (!instances.is_empty() && instances.iter().all(signed_out)) || limits_need_sign_in() {
         Some(Trouble::SignedOut)
     } else if (!fine
         && instances
@@ -938,6 +1003,8 @@ pub enum Face {
         failed: usize,
     },
     Weekly(Provider, Option<Weekly>),
+    /// Antigravity's weekly-limit key: its Gemini models' two windows.
+    Gemini(Option<Gemini>),
     WeeklyTrouble(Provider, Trouble),
     Control(ControlFace),
     ControlResult(&'static str),
@@ -1000,14 +1067,20 @@ impl Face {
                 failed: view.failed,
             },
             Key::WeeklyLimit(provider) => {
-                let (weekly, trouble) = match provider {
-                    Provider::Codex => (&view.codex_weekly, view.codex_trouble),
-                    Provider::ClaudeAgent => (&view.claude_weekly, view.claude_trouble),
+                let (shown, trouble) = match provider {
+                    Provider::Codex => (
+                        Self::Weekly(provider, view.codex_weekly.clone()),
+                        view.codex_trouble,
+                    ),
+                    Provider::ClaudeAgent => (
+                        Self::Weekly(provider, view.claude_weekly.clone()),
+                        view.claude_trouble,
+                    ),
+                    Provider::Antigravity => {
+                        (Self::Gemini(view.gemini.clone()), view.gemini_trouble)
+                    }
                 };
-                trouble.map_or_else(
-                    || Self::Weekly(provider, weekly.clone()),
-                    |trouble| Self::WeeklyTrouble(provider, trouble),
-                )
+                trouble.map_or(shown, |trouble| Self::WeeklyTrouble(provider, trouble))
             }
             #[expect(
                 clippy::unreachable,
@@ -1030,7 +1103,7 @@ impl Face {
 
 #[cfg(test)]
 mod tests {
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use serde_json::{Value, json};
 
     use super::*;
@@ -1512,6 +1585,121 @@ mod tests {
         let stale = view(OLD, &|_| {})?;
         assert_eq!(stale.codex_trouble, None);
         assert_eq!(percent(&stale), Some((63, true)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_weekly_key_names_its_provider_by_t3_codes_driver() -> Result<()> {
+        for (name, provider) in [
+            ("codex", Provider::Codex),
+            ("claudeAgent", Provider::ClaudeAgent),
+            ("antigravity", Provider::Antigravity),
+        ] {
+            assert_eq!(serde_json::from_value::<Provider>(json!(name))?, provider);
+        }
+        assert!(serde_json::from_value::<Provider>(json!("gemini")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_shows_the_gemini_five_hour_and_weekly_windows_not_claude_and_gpts() -> Result<()>
+    {
+        const CHECKED: &str = "2026-12-09T09:37:00.000Z";
+        // The Antigravity provider as T3 Code 0.1.14 sends it: its shipped
+        // antigravityUsageOutputToLimits (apps/server/src/provider/
+        // antigravityUsageLimits.ts) and makeUsageLimits (packages/
+        // provider-core/src/server/usageLimits.ts, sorted by kind, then ID) over
+        // `agy usage --json` 1.5.27: Gemini 94% and 64% left, Claude and GPT
+        // untouched, so without a reset.
+        let antigravity = json!({
+            "instanceId": "antigravity", "driver": "antigravity", "enabled": true,
+            "installed": true, "version": "1.5.27", "status": "ready",
+            "auth": {"status": "authenticated", "email": "gemini@example.invalid"},
+            "checkedAt": CHECKED,
+            "usageLimits": {"checkedAt": CHECKED, "windows": [
+                {"id": "3p-5h", "kind": "session", "label": "Claude and GPT models · 5-hour",
+                 "usedPercent": 0, "windowDurationMins": 300},
+                {"id": "gemini-5h", "kind": "session", "label": "Gemini Models · 5-hour",
+                 "usedPercent": 6.286_466_121_673_584, "resetsAt": "2026-12-09T12:42:05.000Z",
+                 "windowDurationMins": 300},
+                {"id": "3p-weekly", "kind": "weekly", "label": "Claude and GPT models · Weekly",
+                 "usedPercent": 0, "windowDurationMins": 10080},
+                {"id": "gemini-weekly", "kind": "weekly", "label": "Gemini Models · Weekly",
+                 "usedPercent": 36.120_128_631_591_8, "resetsAt": "2026-12-15T09:41:38.000Z",
+                 "windowDurationMins": 10080}
+            ]}
+        });
+        let face = |edit: &dyn Fn(&mut Value)| -> Result<Face> {
+            let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+            let mut provider = antigravity.clone();
+            edit(&mut provider);
+            recorded["serverConfig"]["providers"]
+                .as_array_mut()
+                .context("providers")?
+                .push(provider);
+            let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+            let now = Stamp::from_iso("2026-12-09T09:40:00.000Z").context("now")?;
+            let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+            Ok(Face::for_key(
+                "gemini",
+                Key::WeeklyLimit(Provider::Antigravity),
+                Ok(&view),
+            ))
+        };
+        let five_hour_reset = Stamp::from_iso("2026-12-09T12:42:05.000Z")
+            .context("reset")?
+            .time_of_day();
+        let window = |left, reset_date: &Option<String>| Weekly {
+            left,
+            reset_date: reset_date.clone(),
+            stale: false,
+        };
+        let weekly_reset = Stamp::from_iso("2026-12-15T09:41:38.000Z")
+            .context("reset")?
+            .month_day();
+        assert!(
+            five_hour_reset
+                .as_deref()
+                .is_some_and(|time| time.len() == 5 && time.as_bytes()[2] == b':'),
+            "{five_hour_reset:?} is a time of day"
+        );
+        assert_eq!(
+            face(&|_| {})?,
+            Face::Gemini(Some(Gemini {
+                five_hour: Some(window(94, &five_hour_reset)),
+                weekly: Some(window(64, &weekly_reset)),
+            }))
+        );
+
+        // A spent five-hour window still says when it comes back.
+        assert_eq!(
+            face(&|provider| provider["usageLimits"]["windows"][1]["usedPercent"] = 100.into())?,
+            Face::Gemini(Some(Gemini {
+                five_hour: Some(window(0, &five_hour_reset)),
+                weekly: Some(window(64, &weekly_reset)),
+            }))
+        );
+
+        // Antigravity's trouble is its own, as the other weekly keys'.
+        assert_eq!(
+            face(&|provider| provider["auth"]["status"] = "unauthenticated".into())?,
+            Face::WeeklyTrouble(Provider::Antigravity, Trouble::SignedOut)
+        );
+
+        // T3 Code reads Antigravity's limits only after its own Google
+        // sign-in, even while the provider's threads run; until then it
+        // reports them unavailable with its sign-in message
+        // (makeAntigravityUsageProbe, SIGN_IN_MESSAGE).
+        assert_eq!(
+            face(&|provider| {
+                provider["usageLimits"] = json!({
+                    "checkedAt": CHECKED, "windows": [],
+                    "unavailable": {"reason": "unsupported",
+                        "message": "Sign in with Google to see Antigravity limits."}
+                });
+            })?,
+            Face::WeeklyTrouble(Provider::Antigravity, Trouble::SignedOut)
+        );
         Ok(())
     }
 }
