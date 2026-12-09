@@ -190,12 +190,8 @@ impl Line {
 
 impl Panel {
     fn new(label: &'static str, lines: Vec<Line>) -> Self {
-        Self::labelled(Line::new(label.to_owned(), LABEL_SIZE, ACCENT), lines)
-    }
-
-    fn labelled(label: Line, lines: Vec<Line>) -> Self {
         Self {
-            label: Some(label),
+            label: Some(Line::new(label.to_owned(), LABEL_SIZE, ACCENT)),
             lines,
         }
     }
