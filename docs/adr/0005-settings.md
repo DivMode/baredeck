@@ -11,6 +11,8 @@
   Plugins section, and the T3 Code keys' Offline faces report connection
   problems. The Settings screen keeps Startup, Stream Deck and Plugins, and
   `src/window/input.rs` stays for plugin fields and installing from GitHub.
+- Amended: 2026-12-08, each plugin's settings for all its keys get a section
+  of their own on the Settings screen (decision 3).
 
 ## Context
 
@@ -76,6 +78,22 @@ the address it serves on, for example
    read-only deck shows every setting disabled, as the deck screen does.
    deck.toml stays the whole of BareDeck's configuration (ADR 0002 decision
    1): the screen adds no settings of its own.
+
+   Amended (2026-12-08): between Stream Deck and Plugins, the screen has a
+   section for each installed plugin whose `baredeck.json` describes
+   settings for all its keys (its `"plugin"` fields, in
+   `[plugins."<uuid>"]`), whether or not its keys are on the deck, titled
+   with the plugin's name, in the order the plugins are listed. The fields
+   are the ones the key panel drew (ADR 0006 decision 6): edits Save
+   writes, which the deck uses once saved; settings no field describes show
+   read-only beneath them; a `baredeck.json` that can't be used shows its
+   reason; a read-only deck shows them disabled. The key panel no longer
+   repeats them: under the key's own settings it names the plugin and has a
+   "<Plugin> settings" button, which opens this screen scrolled to that
+   plugin's section, as does a Settings button beside each plugin in the
+   Plugins section (OpenDeck's gear on a plugin's card). The key panel
+   scrolls on its own and never makes the deck screen taller than the
+   window, so the deck stays in place whatever key is selected.
 4. **Reconnect connects again now; it issues no token.** It replaces the T3
    Code connection at once, with `token_file` as it is, skipping the retry
    backoff, and the status line reports how that goes. Issuing a token on
