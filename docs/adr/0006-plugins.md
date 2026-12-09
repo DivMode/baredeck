@@ -6,6 +6,9 @@
   plugin, UniFi (#47), were built and measured against decision 11. The
   implementation's amendments are folded into decisions 1, 3, 4, 7 and 11,
   each marked "Amended".
+- Amended: 2026-12-08, plugin-wide settings take effect when a field is
+  finished rather than on Save, and each plugin has its own Settings section
+  (ADR 0007): decision 6.
 - Supersedes: ADR 0001 decision 4 (integrations are Rust modules in this
   repository) and its consequence "Every new kind of key is Rust code in this
   repository"; ADR 0002 decision 2's "no workspace" (decision 7 below).
