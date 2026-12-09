@@ -38,7 +38,8 @@
         "default": "codex",
         "options": [
           { "value": "codex", "label": "Codex" },
-          { "value": "claudeAgent", "label": "Claude" }
+          { "value": "claudeAgent", "label": "Claude" },
+          { "value": "antigravity", "label": "Antigravity (Gemini)" }
         ]
       }
     ],

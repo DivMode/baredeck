@@ -1,6 +1,6 @@
 [package]
 name = "baredeck-t3code"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "T3 Code's monitoring and control keys on Stream Deck keys: an OpenAction plugin for BareDeck"
@@ -42,7 +42,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 ureq = { version = "3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-# The local calendar day of a weekly-limit reset.
+# The local date, or time of day, of a usage-limit reset.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Time"] }
 
 [dev-dependencies]

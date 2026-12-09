@@ -76,9 +76,24 @@ impl Stamp {
         const MONTHS: [&str; 12] = [
             "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
         ];
-        let (month, day) = local_month_day(self.0.div_euclid(1000))?;
-        Some(format!("{} {day}", MONTHS.get(month)?))
+        let local = local_time(self.0.div_euclid(1000))?;
+        Some(format!("{} {}", MONTHS.get(local.month)?, local.day))
     }
+
+    /// The local 24-hour time of day of this instant, such as "14:05".
+    pub fn time_of_day(self) -> Option<String> {
+        let local = local_time(self.0.div_euclid(1000))?;
+        Some(format!("{:02}:{:02}", local.hour, local.minute))
+    }
+}
+
+/// An instant in the local time zone: the month from 0, the day of the
+/// month from 1, and the hour and minute.
+struct LocalTime {
+    month: usize,
+    day: i32,
+    hour: i32,
+    minute: i32,
 }
 
 #[cfg(unix)]
@@ -86,7 +101,7 @@ impl Stamp {
     unsafe_code,
     reason = "the local time zone is reached only through the C library's localtime_r"
 )]
-fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
+fn local_time(epoch_seconds: i64) -> Option<LocalTime> {
     use std::ffi::{c_char, c_int, c_long};
     use std::mem::MaybeUninit;
 
@@ -121,7 +136,12 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
         }
         result.assume_init()
     };
-    Some((usize::try_from(local.month).ok()?, local.day))
+    Some(LocalTime {
+        month: usize::try_from(local.month).ok()?,
+        day: local.day,
+        hour: local.hour,
+        minute: local.minute,
+    })
 }
 
 #[cfg(windows)]
@@ -129,7 +149,7 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
     unsafe_code,
     reason = "the local time zone is reached only through Win32 time calls"
 )]
-fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
+fn local_time(epoch_seconds: i64) -> Option<LocalTime> {
     use windows_sys::Win32::{
         Foundation::{FILETIME, SYSTEMTIME},
         System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
@@ -157,7 +177,12 @@ fn local_month_day(epoch_seconds: i64) -> Option<(usize, i32)> {
         FileTimeToSystemTime(&file_time, &mut utc) != 0
             && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
     };
-    converted.then(|| (usize::from(local.wMonth) - 1, i32::from(local.wDay)))
+    converted.then(|| LocalTime {
+        month: usize::from(local.wMonth) - 1,
+        day: i32::from(local.wDay),
+        hour: i32::from(local.wHour),
+        minute: i32::from(local.wMinute),
+    })
 }
 
 impl<'de> Deserialize<'de> for Stamp {
@@ -725,6 +750,7 @@ pub struct Limits {
 #[derive(Deserialize)]
 pub struct Unavailable {
     pub reason: String,
+    pub message: Option<String>,
 }
 
 #[derive(Deserialize)]

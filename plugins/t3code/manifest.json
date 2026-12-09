@@ -2,7 +2,7 @@
   "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
   "UUID": "com.divmode.t3code",
   "Name": "T3 Code",
-  "Version": "0.1.0.0",
+  "Version": "0.2.0.0",
   "Author": "DivMode",
   "Description": "T3 Code's threads on Stream Deck keys: how many are working or need you, the most urgent one, weekly usage limits, and keys that start a thread, switch its model, effort or plan mode, and send it a message.",
   "URL": "https://github.com/DivMode/baredeck",
@@ -55,7 +55,7 @@
     {
       "UUID": "com.divmode.t3code.weekly",
       "Name": "Weekly limit",
-      "Tooltip": "The share of a provider's weekly usage left, and when it resets. Press to have T3 Code check again.",
+      "Tooltip": "The share of a provider's weekly usage left (for Antigravity, also its five-hour window), and when it resets. Press to have T3 Code check again.",
       "Icon": "imgs/weekly",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/weekly" }]

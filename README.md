@@ -347,20 +347,31 @@ that was pressed. T3 Code assigns these RPC scopes in `RpcAuthorization.ts`.
 ### Weekly limit keys
 
 A `com.divmode.t3code.weekly` key shows the share of the provider's weekly
-usage left (`settings = { provider = "codex" }` or `"claudeAgent"`). When the
+usage left (`settings = { provider = "codex" }` or `"claudeAgent"`), or for
+`"antigravity"` both of Antigravity's Gemini windows (below). When the
 provider cannot run or its limits cannot be read, it says why instead, first
 match wins. A provider that cannot run shows even if a hub still reports fresh
 numbers for it:
 
 | Key says | When |
 |---|---|
-| **SIGNED OUT** | Every enabled instance of the provider is signed out. |
+| **SIGNED OUT** | Every enabled instance of the provider is signed out. Also, with no fresh figure left, T3 Code asks for a sign-in before it reads the limits (Antigravity: T3 Code's own "Sign in with Google", apart from the sign-in its threads use). |
 | **ERROR** | No instance is ready or in warning and one reports an error. Also, with no fresh figure left, the limits read failed or a hub that reports the provider errored. |
 | **DOWN** | No enabled instance, or none installed or ready. |
 | **NO ACCESS** | With no fresh figure left, T3 Code needs usage access to read the limits. |
 
 A provider is fine when any enabled instance is installed, ready or in warning,
 and signed in. An old figure alone reads **WEEKLY STALE**.
+
+An `"antigravity"` key shows Antigravity's Gemini models, which T3 Code reads
+with `agy usage` (T3 Code 0.1.14 or newer, Antigravity 1.5.22 or newer, and
+T3 Code's own Antigravity sign-in with Google): **GEMINI**
+over the five-hour share left (**5H**) and the weekly share left (**WK**). The
+lower of the two colours the key, and its reset shows beneath: the local time
+of day for the five-hour window, the date for the weekly one, so a spent
+five-hour window says when it comes back. The Claude and GPT models' separate
+Antigravity allowance is not shown. An old figure reads **STALE**, and the
+reasons above read the same, over **LIMITS**.
 
 Pressing the key sends `server.refreshProviders` at once. A press while its
 last refresh is unanswered starts no second one. The plugin also asks T3 Code
@@ -764,7 +775,7 @@ connects to T3 Code only while one of its keys is on the deck.
 | `com.divmode.t3code.unseen` | How many finished threads you have not looked at yet, and the newest one's title. Press to open it in T3 Code. |
 | `com.divmode.t3code.urgent` | The thread that needs you most: an approval, a question, a failure or a finished run, blinking while it waits on you. Press to open it in T3 Code. |
 | `com.divmode.t3code.overview` | Working, needs, new and failed thread counts on one key; the needs quadrant blinks while any thread waits on you. |
-| `com.divmode.t3code.weekly` | The share of a provider's weekly usage left and when it resets: `settings = { provider = "codex" }` (the default) or `"claudeAgent"`. Press to refresh the limits ([Weekly limit keys](#weekly-limit-keys)). |
+| `com.divmode.t3code.weekly` | The share of a provider's weekly usage left and when it resets: `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models' five-hour and weekly shares on one key). Press to refresh the limits ([Weekly limit keys](#weekly-limit-keys)). |
 | `com.divmode.t3code.new` | Starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
 | `com.divmode.t3code.model` | Shows and cycles the selected thread's model. |
 | `com.divmode.t3code.effort` | Shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |
