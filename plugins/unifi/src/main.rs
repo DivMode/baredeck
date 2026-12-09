@@ -66,11 +66,12 @@ async fn serve() -> ExitCode {
 struct OpenAction;
 
 impl poller::Host for OpenAction {
-    async fn show(&mut self, context: &str, text: &str) {
+    /// The face as an SVG image, with no title over it.
+    async fn show(&mut self, context: &str, svg: &str) {
         if let Some(instance) = openaction::get_instance(context.to_owned()).await
-            && let Err(error) = instance.set_title(Some(text), None).await
+            && let Err(error) = instance.set_image(Some(svg), None).await
         {
-            eprintln!("Could not set a key's title: {error}");
+            eprintln!("Could not set a key's image: {error}");
         }
     }
 

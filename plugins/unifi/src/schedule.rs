@@ -41,7 +41,9 @@ pub enum Feed {
 }
 
 pub const CLIENTS: Duration = Duration::from_secs(15);
-pub const THROUGHPUT: Duration = Duration::from_secs(5);
+/// The console refreshes its WAN rates about every 5 s; asked every second,
+/// the key shows each refresh within a second.
+pub const THROUGHPUT: Duration = Duration::from_secs(1);
 pub const SLOW: Duration = Duration::from_secs(30);
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LAST_RETRY: Duration = Duration::from_secs(60);
@@ -251,6 +253,29 @@ mod tests {
         );
     }
 
+    /// The console refreshes its WAN rates about every 5 s, unaligned with
+    /// the plugin, so each refresh shows within a second.
+    #[test]
+    fn the_wan_rate_is_asked_for_every_second() {
+        let start = Instant::now();
+        let mut schedule = Schedule {
+            gateway_known: true,
+            ..Schedule::default()
+        };
+        fetched(&mut schedule, &[Feed::Devices, Feed::Statistics], start);
+        for keys in [&[Key::Throughput][..], &[Key::Throughput, Key::Gateway]] {
+            assert_eq!(
+                schedule.plan(keys, start).next,
+                Some(at(start, 1)),
+                "{keys:?}"
+            );
+            assert_eq!(
+                schedule.plan(keys, at(start, 1)).due,
+                vec![Feed::Statistics]
+            );
+        }
+    }
+
     #[test]
     fn throughput_needs_the_device_list_only_to_find_the_gateway() {
         let start = Instant::now();
@@ -261,18 +286,16 @@ mod tests {
         let keys = [Key::Throughput];
         fetched(&mut schedule, &[Feed::Devices, Feed::Statistics], start);
         // Found the gateway once: the device list isn't asked for again.
-        assert_eq!(schedule.plan(&keys, at(start, 1)).next, Some(at(start, 5)));
-        assert_eq!(
-            schedule.plan(&keys, at(start, 5)).due,
-            vec![Feed::Statistics]
-        );
         assert_eq!(
             schedule.plan(&keys, at(start, 600)).due,
             vec![Feed::Statistics]
         );
         // A site without a gateway is looked at again every 30 s, not at once.
         schedule.gateway_known = false;
-        assert_eq!(schedule.plan(&keys, at(start, 1)).next, Some(at(start, 5)));
+        assert_eq!(
+            schedule.plan(&keys, at(start, 1)).due,
+            vec![Feed::Statistics]
+        );
         assert_eq!(
             schedule.plan(&keys, at(start, 30)).due,
             vec![Feed::Devices, Feed::Statistics]

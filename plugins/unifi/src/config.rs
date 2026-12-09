@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 
 use tokio::task::{JoinError, JoinHandle};
 
-use crate::{failure::Failure, tls::Fingerprint};
+use crate::{face::Brand, failure::Failure, tls::Fingerprint};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -28,10 +28,13 @@ pub struct Config {
     /// deck.toml's `certificate`, else the pin saved for this console in
     /// `pins`; with neither, the first certificate is trusted.
     pub certificate: Option<Fingerprint>,
+    /// `show_brand`: whether the keys carry the "UNIFI" tag.
+    pub brand: Brand,
 }
 
-/// The settings as written: every field optional, each one text, and
-/// `pins`, the certificates the plugin trusted on first use, by console.
+/// The settings as written: every field optional, each one text but the
+/// `show_brand` switch, and `pins`, the certificates the plugin trusted on
+/// first use, by console.
 #[derive(Deserialize)]
 struct Written {
     console: Option<String>,
@@ -39,6 +42,7 @@ struct Written {
     site: Option<String>,
     certificate: Option<String>,
     pins: Option<BTreeMap<String, String>>,
+    show_brand: Option<bool>,
 }
 
 impl Config {
@@ -46,6 +50,15 @@ impl Config {
     /// pin in `pins`.
     pub fn origin(&self) -> String {
         origin(&self.base)
+    }
+
+    /// Whether `self` and `other` differ, if at all, only in how the keys
+    /// look, so what was learned of the console still holds.
+    pub fn same_console(&self, other: &Self) -> bool {
+        Self {
+            brand: other.brand,
+            ..self.clone()
+        } == *other
     }
 
     pub fn from_settings(settings: &Map<String, Value>) -> Result<Self, Failure> {
@@ -81,6 +94,11 @@ impl Config {
                 .map(|site| site.trim().to_owned())
                 .filter(|site| !site.is_empty()),
             certificate,
+            brand: if written.show_brand == Some(true) {
+                Brand::Tag
+            } else {
+                Brand::Bar
+            },
         })
     }
 }
@@ -251,6 +269,7 @@ mod tests {
                 key_file: PathBuf::from("/etc/unifi-key"),
                 site: None,
                 certificate: None,
+                brand: Brand::Bar,
             })
         );
     }
@@ -310,20 +329,20 @@ mod tests {
         );
         assert_eq!(
             pin(json!({ "console": "https://192.168.1.1", "api_key_file": "/k", "pins": { "https://192.168.1.1": "AB" } }))
-                .map_err(|failure| failure.face()),
-            Err("UniFi\nBAD SETTING".to_owned())
+                .map_err(|failure| failure.problem()),
+            Err("BAD SETTING".to_owned())
         );
     }
 
     #[test]
     fn each_missing_or_wrong_setting_is_named() {
         let face = |value: Value| {
-            Config::from_settings(&settings(value)).map_err(|failure| failure.face())
+            Config::from_settings(&settings(value)).map_err(|failure| failure.problem())
         };
-        assert_eq!(face(json!({})), Err("UniFi\nNO CONSOLE".to_owned()));
+        assert_eq!(face(json!({})), Err("NO CONSOLE".to_owned()));
         assert_eq!(
             face(json!({ "console": "https://192.168.1.1" })),
-            Err("UniFi\nNO KEY".to_owned())
+            Err("NO KEY".to_owned())
         );
         for console in [
             "http://192.168.1.1",
@@ -332,7 +351,7 @@ mod tests {
         ] {
             assert_eq!(
                 face(json!({ "console": console, "api_key_file": "/k" })),
-                Err("UniFi\nBAD CONSOLE".to_owned()),
+                Err("BAD CONSOLE".to_owned()),
                 "{console}"
             );
         }
@@ -340,11 +359,18 @@ mod tests {
             face(
                 json!({ "console": "https://192.168.1.1", "api_key_file": "/k", "certificate": "AB:CD" })
             ),
-            Err("UniFi\nBAD SETTING".to_owned())
+            Err("BAD SETTING".to_owned())
         );
         assert_eq!(
             face(json!({ "console": "https://192.168.1.1", "api_key_file": "/k", "site": 3 })),
-            Err("UniFi\nBAD SETTING".to_owned())
+            Err("BAD SETTING".to_owned())
+        );
+        // A switch: true or false, not text.
+        assert_eq!(
+            face(
+                json!({ "console": "https://192.168.1.1", "api_key_file": "/k", "show_brand": "yes" })
+            ),
+            Err("BAD SETTING".to_owned())
         );
     }
 
@@ -365,15 +391,15 @@ mod tests {
         assert!(key.is_sensitive());
         assert!(!format!("{key:?}").contains("secret"));
         assert_eq!(
-            empty.map_err(|failure| failure.face()),
-            Err("UniFi\nNO KEY".to_owned())
+            empty.map_err(|failure| failure.problem()),
+            Err("NO KEY".to_owned())
         );
         assert_eq!(
             KeyReader::default()
                 .read(&directory.join("missing"))
                 .await
-                .map_err(|failure| failure.face()),
-            Err("UniFi\nNO KEY".to_owned())
+                .map_err(|failure| failure.problem()),
+            Err("NO KEY".to_owned())
         );
         Ok(())
     }

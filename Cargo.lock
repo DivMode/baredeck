@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "baredeck-unifi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "openaction",
@@ -686,6 +686,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
+ "usvg",
 ]
 
 [[package]]

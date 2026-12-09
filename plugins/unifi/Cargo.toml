@@ -1,6 +1,6 @@
 [package]
 name = "baredeck-unifi"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "UniFi Network status on Stream Deck keys: an OpenAction plugin for BareDeck"
@@ -32,6 +32,9 @@ anyhow = "1"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tokio = { version = "1", features = ["io-util", "net", "test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# BareDeck's SVG parser and text layout (src/render.rs), to check in the
+# tests that each face parses and its text fits the key.
+usvg = { version = "0.45", default-features = false, features = ["text"] }
 
 [lints]
 workspace = true
