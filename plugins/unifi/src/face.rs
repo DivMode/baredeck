@@ -836,6 +836,8 @@ pub mod tests {
             (Feed::Devices, devices(1, 0, 1, Some("PENDING_ADOPTION"))),
             (Feed::Statistics, statistics(1, 1)),
         ]);
+        // An upload too small for the download's unit: `<0.1`.
+        let streaming = Results::from([(Feed::Statistics, statistics(94_200_000, 40_000))]);
         let pin = Fingerprint::of(b"a");
         let failures = [
             Failure::BadConsole(String::new()),
@@ -858,6 +860,7 @@ pub mod tests {
                 face(Key::Devices, None, &long),
                 face(Key::Gateway, None, &long),
                 face(Key::Throughput, None, &long),
+                face(Key::Throughput, None, &streaming),
                 face(Key::Gateway, None, &pending),
             ]);
             for failure in &failures {
