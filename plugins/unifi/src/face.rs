@@ -106,20 +106,66 @@ pub fn face(key: Key, setup: Option<&Failure>, results: &Results, brand: Brand) 
 
 /// A key's face: the figure's name, then its lines.
 struct Panel {
-    label: Option<&'static str>,
+    label: Option<Line>,
     lines: Vec<Line>,
 }
 
+/// One line of text: its spans, on one baseline.
 struct Line {
-    text: String,
+    spans: Vec<Span>,
     /// The font size, before it shrinks to fit the panel.
     size: f32,
+}
+
+/// A run of a line's text, in its own colour, at `scale` times the line's
+/// size.
+struct Span {
+    text: String,
+    scale: f32,
     colour: &'static str,
+}
+
+impl Span {
+    fn new(text: impl Into<String>, scale: f32, colour: &'static str) -> Self {
+        Self {
+            text: text.into(),
+            scale,
+            colour,
+        }
+    }
 }
 
 impl Line {
     fn new(text: String, size: f32, colour: &'static str) -> Self {
-        Self { text, size, colour }
+        Self {
+            spans: vec![Span::new(text, 1.0, colour)],
+            size,
+        }
+    }
+
+    /// `size`, or smaller so the line fits in `WIDTH`.
+    fn fitted(&self) -> f32 {
+        let ems = self
+            .spans
+            .iter()
+            .map(|span| ems(&span.text) * span.scale)
+            .sum();
+        fit(ems, self.size)
+    }
+
+    /// The line centred on `baseline`, at `size`.
+    fn svg(&self, size: f32, baseline: f32) -> String {
+        let mut svg = format!(r#"<text x="72" y="{baseline:.1}">"#);
+        for span in &self.spans {
+            svg.push_str(&format!(
+                r#"<tspan font-size="{:.1}" fill="{}">{}</tspan>"#,
+                size * span.scale,
+                span.colour,
+                escape(&span.text)
+            ));
+        }
+        svg.push_str("</text>");
+        svg
     }
 
     /// `text` on one line, or on two when one line would shrink it to
@@ -144,6 +190,10 @@ impl Line {
 
 impl Panel {
     fn new(label: &'static str, lines: Vec<Line>) -> Self {
+        Self::labelled(Line::new(label.to_owned(), LABEL_SIZE, ACCENT), lines)
+    }
+
+    fn labelled(label: Line, lines: Vec<Line>) -> Self {
         Self {
             label: Some(label),
             lines,
@@ -170,10 +220,9 @@ impl Panel {
         if brand == Brand::Tag {
             svg.push_str(TAG);
         }
-        let top = match self.label {
+        let top = match &self.label {
             Some(label) => {
-                let size = fitted(label, LABEL_SIZE);
-                svg.push_str(&text(label, size, header.label_baseline, ACCENT));
+                svg.push_str(&label.svg(label.fitted(), header.label_baseline));
                 header.body_top
             }
             None => header.body_top_unlabelled,
@@ -185,10 +234,7 @@ impl Panel {
         let lines: Vec<&Line> = named.iter().chain(&self.lines).collect();
         // Each line as large as fits across, then all of them smaller
         // together when they don't fit below the header.
-        let mut sizes: Vec<f32> = lines
-            .iter()
-            .map(|line| fitted(&line.text, line.size))
-            .collect();
+        let mut sizes: Vec<f32> = lines.iter().map(|line| line.fitted()).collect();
         let height = |sizes: &[f32]| {
             sizes.iter().map(|size| size * CAP).sum::<f32>()
                 + sizes.iter().skip(1).map(|size| size * GAP).sum::<f32>()
@@ -208,19 +254,11 @@ impl Panel {
                 y += size * GAP;
             }
             y += size * CAP;
-            svg.push_str(&text(&line.text, size, y, line.colour));
+            svg.push_str(&line.svg(size, y));
         }
         svg.push_str("</g></svg>");
         svg
     }
-}
-
-/// One centred line of text.
-fn text(text: &str, size: f32, baseline: f32, colour: &str) -> String {
-    format!(
-        r#"<text x="72" y="{baseline:.1}" font-size="{size:.1}" fill="{colour}">{}</text>"#,
-        escape(text)
-    )
 }
 
 /// `text` as XML character data or attribute value.
@@ -241,7 +279,16 @@ fn escape(text: &str) -> String {
 
 /// `size`, or smaller so `text` fits in `WIDTH`.
 fn fitted(text: &str, size: f32) -> f32 {
-    let ems: f32 = text.chars().map(advance).sum();
+    fit(ems(text), size)
+}
+
+/// `text`'s width at size 1.
+fn ems(text: &str) -> f32 {
+    text.chars().map(advance).sum()
+}
+
+/// `size`, or smaller so `ems` fits in `WIDTH`.
+fn fit(ems: f32, size: f32) -> f32 {
     if ems * size > WIDTH {
         WIDTH / ems
     } else {
@@ -284,13 +331,7 @@ fn panel(key: Key, setup: Option<&Failure>, results: &Results) -> Panel {
             other => fallback(other),
         },
         Key::Throughput => match get(Feed::Statistics) {
-            Some(Ok(Data::Statistics(statistics))) => Panel::new(
-                "WAN",
-                vec![
-                    Line::new(format!("↓ {}", rate(statistics.download)), 28.0, TEXT),
-                    Line::new(format!("↑ {}", rate(statistics.upload)), 18.0, MUTED),
-                ],
-            ),
+            Some(Ok(Data::Statistics(statistics))) => throughput(statistics),
             other => fallback(other),
         },
         Key::Gateway => gateway(get(Feed::Devices), get(Feed::Statistics)),
@@ -318,6 +359,40 @@ fn fallback(reply: Reply<'_>) -> Panel {
         Some(Err(failure)) => Panel::failure(failure),
         _ => Panel::waiting(),
     }
+}
+
+/// The WAN rates' size, before they shrink to fit, and their arrows' share
+/// of it.
+const RATE_SIZE: f32 = 48.0;
+const ARROW: f32 = 0.6;
+
+/// The download and upload rates as the key's figures, as large as fits:
+/// the unit they share goes in the heading, so each line is only an arrow
+/// and its number.
+fn throughput(statistics: &Statistics) -> Panel {
+    let (unit, [download, upload]) = rates([statistics.download, statistics.upload]);
+    let rate = |arrow: &str, figure: String| Line {
+        spans: vec![
+            Span::new(format!("{arrow} "), ARROW, MUTED),
+            Span::new(figure, 1.0, TEXT),
+        ],
+        size: RATE_SIZE,
+    };
+    let mut lines = vec![rate("↓", download), rate("↑", upload)];
+    // Both at the size the longer fits.
+    let size = lines.iter().map(Line::fitted).fold(RATE_SIZE, f32::min);
+    for line in &mut lines {
+        line.size = size;
+    }
+    let mut label = vec![Span::new("WAN", 1.0, ACCENT)];
+    label.extend(unit.map(|unit| Span::new(format!(" {unit}"), 1.0, MUTED)));
+    Panel::labelled(
+        Line {
+            spans: label,
+            size: LABEL_SIZE,
+        },
+        lines,
+    )
 }
 
 /// The gateway's state, then its CPU and memory use.
@@ -370,35 +445,53 @@ fn percent(value: Option<f64>) -> String {
     value.map_or_else(|| "--".to_owned(), |value| format!("{value:.0}%"))
 }
 
-/// Bits per second, with SI prefixes: `940 Mb/s`, `4.5 Mb/s`. The figure
-/// is rounded before its unit is chosen, so 999.6 kb/s shows as `1.0 Mb/s`.
-fn rate(bits: Option<u64>) -> String {
-    const UNITS: [&str; 4] = ["b/s", "kb/s", "Mb/s", "Gb/s"];
-    let Some(bits) = bits else {
-        return "--".to_owned();
+const UNITS: [&str; 4] = ["b/s", "kb/s", "Mb/s", "Gb/s"];
+
+/// Rates in bits per second, in the one SI unit the larger reads in, so
+/// the unit can head the key: `Mb/s` with `94` and `4.5`. A missing rate
+/// is `--`; with no rate there is no unit.
+fn rates(bits: [Option<u64>; 2]) -> (Option<&'static str>, [String; 2]) {
+    let Some(unit) = bits.iter().flatten().max().map(|&bits| unit(bits)) else {
+        return (None, ["--".to_owned(), "--".to_owned()]);
     };
+    let figure = |bits: Option<u64>| {
+        bits.map_or_else(
+            || "--".to_owned(),
+            |bits| {
+                let shown = shown(bits, unit);
+                if unit > 0 && shown < 10.0 {
+                    format!("{shown:.1}")
+                } else {
+                    format!("{shown:.0}")
+                }
+            },
+        )
+    };
+    (Some(UNITS[unit]), bits.map(figure))
+}
+
+/// The unit `bits` per second reads in: the largest it is 1 or more of
+/// once rounded as shown, so 999.6 kb/s reads as 1.0 Mb/s.
+fn unit(bits: u64) -> usize {
+    let mut unit = 0;
+    while unit + 1 < UNITS.len() && shown(bits, unit) >= 1000.0 {
+        unit += 1;
+    }
+    unit
+}
+
+/// `bits` per second in `unit`, rounded as shown: to a tenth below 10 of
+/// a prefixed unit, otherwise whole.
+fn shown(bits: u64, unit: usize) -> f64 {
     #[expect(
         clippy::cast_precision_loss,
         reason = "a rate is shown to two or three figures"
     )]
-    let mut value = bits as f64;
-    let mut unit = 0;
-    loop {
-        // Below 10 of a prefixed unit, one decimal; otherwise none.
-        let tenths = unit > 0 && value < 10.0;
-        let shown = if tenths {
-            (value * 10.0).round() / 10.0
-        } else {
-            value.round()
-        };
-        if shown >= 1000.0 && unit + 1 < UNITS.len() {
-            value /= 1000.0;
-            unit += 1;
-        } else if tenths && shown < 10.0 {
-            return format!("{shown:.1} {}", UNITS[unit]);
-        } else {
-            return format!("{shown:.0} {}", UNITS[unit]);
-        }
+    let value = (0..unit).fold(bits as f64, |value, _| value / 1000.0);
+    if unit > 0 && value < 10.0 {
+        (value * 10.0).round() / 10.0
+    } else {
+        value.round()
     }
 }
 
@@ -445,9 +538,14 @@ pub mod tests {
     /// One text of a face, as BareDeck lays it out.
     struct Shown {
         text: String,
+        /// Where its glyphs are drawn: their ink, not the font's line box,
+        /// whose room for descenders a figure doesn't use.
         bounds: usvg::Rect,
-        /// Its font size, in the view box's units: twice the key's pixels.
+        /// Its smallest font size, in the view box's units: twice the key's
+        /// pixels.
         size: f32,
+        /// Its largest: the figure's, when a line has a smaller arrow.
+        largest: f32,
     }
 
     /// Each text of `svg`, parsed and laid out as BareDeck does
@@ -459,13 +557,19 @@ pub mod tests {
                     usvg::Node::Group(group) => walk(group, found),
                     usvg::Node::Text(text) => found.push(Shown {
                         text: text.chunks().iter().map(usvg::TextChunk::text).collect(),
-                        bounds: text.abs_bounding_box(),
+                        bounds: text.flattened().abs_bounding_box(),
                         size: text
                             .chunks()
                             .iter()
                             .flat_map(usvg::TextChunk::spans)
                             .map(|span| span.font_size().get())
                             .fold(f32::INFINITY, f32::min),
+                        largest: text
+                            .chunks()
+                            .iter()
+                            .flat_map(usvg::TextChunk::spans)
+                            .map(|span| span.font_size().get())
+                            .fold(0.0, f32::max),
                     }),
                     _ => {}
                 }
@@ -509,7 +613,7 @@ pub mod tests {
         assert_eq!(face(Key::Clients(Kind::All)), "CLIENTS 42");
         assert_eq!(face(Key::Clients(Kind::Wired)), "WIRED CLIENTS 17");
         assert_eq!(face(Key::Clients(Kind::Wireless)), "WI-FI CLIENTS 25");
-        assert_eq!(face(Key::Throughput), "WAN ↓ 94 Mb/s ↑ 4.5 Mb/s");
+        assert_eq!(face(Key::Throughput), "WAN Mb/s ↓ 94 ↑ 4.5");
         assert_eq!(face(Key::Gateway), "GATEWAY Online CPU 12% MEM 49%");
         assert_eq!(face(Key::Devices), "DEVICES 9/9 online");
     }
@@ -528,17 +632,37 @@ pub mod tests {
 
     #[test]
     fn rates_read_at_a_glance() {
-        assert_eq!(rate(Some(0)), "0 b/s");
-        assert_eq!(rate(Some(950)), "950 b/s");
-        assert_eq!(rate(Some(512_000)), "512 kb/s");
-        assert_eq!(rate(Some(4_500_000)), "4.5 Mb/s");
-        assert_eq!(rate(Some(940_000_000)), "940 Mb/s");
-        assert_eq!(rate(Some(1_200_000_000)), "1.2 Gb/s");
+        let rate = |bits| {
+            let (unit, [figure, _]) = rates([Some(bits), None]);
+            format!("{figure} {}", unit.unwrap_or_default())
+        };
+        assert_eq!(rate(0), "0 b/s");
+        assert_eq!(rate(950), "950 b/s");
+        assert_eq!(rate(512_000), "512 kb/s");
+        assert_eq!(rate(4_500_000), "4.5 Mb/s");
+        assert_eq!(rate(940_000_000), "940 Mb/s");
+        assert_eq!(rate(1_200_000_000), "1.2 Gb/s");
         // Rounded before the unit is chosen.
-        assert_eq!(rate(Some(999_600)), "1.0 Mb/s");
-        assert_eq!(rate(Some(9_960_000)), "10 Mb/s");
-        assert_eq!(rate(Some(999_700_000)), "1.0 Gb/s");
-        assert_eq!(rate(None), "--");
+        assert_eq!(rate(999_600), "1.0 Mb/s");
+        assert_eq!(rate(9_960_000), "10 Mb/s");
+        assert_eq!(rate(999_700_000), "1.0 Gb/s");
+        // Both in the larger's unit, whichever it is.
+        let both = |download, upload| rates([Some(download), Some(upload)]);
+        let figures = |a: &str, b: &str| [a.to_owned(), b.to_owned()];
+        assert_eq!(
+            both(94_200_000, 4_500_000),
+            (Some("Mb/s"), figures("94", "4.5"))
+        );
+        assert_eq!(
+            both(512_000, 940_000_000),
+            (Some("Mb/s"), figures("0.5", "940"))
+        );
+        assert_eq!(both(30_000, 512_000), (Some("kb/s"), figures("30", "512")));
+        assert_eq!(
+            rates([None, Some(4_500_000)]),
+            (Some("Mb/s"), figures("--", "4.5"))
+        );
+        assert_eq!(rates([None, None]), (None, figures("--", "--")));
     }
 
     #[test]
@@ -636,10 +760,7 @@ pub mod tests {
         ]);
         let tagged = |key, setup| read(&super::face(key, setup, &results, Brand::Tag));
         assert_eq!(tagged(Key::Clients(Kind::All), None), "UNIFI CLIENTS 42");
-        assert_eq!(
-            tagged(Key::Throughput, None),
-            "UNIFI WAN ↓ 94 Mb/s ↑ 4.5 Mb/s"
-        );
+        assert_eq!(tagged(Key::Throughput, None), "UNIFI WAN Mb/s ↓ 94 ↑ 4.5");
         assert_eq!(
             tagged(Key::Gateway, None),
             "UNIFI GATEWAY Online CPU 12% MEM 49%"
@@ -650,6 +771,40 @@ pub mod tests {
             "UNIFI BAD KEY"
         );
         assert_eq!(read(&super::waiting(Brand::Tag)), "UNIFI Waiting");
+    }
+
+    /// The rates are the WAN key's figures, so they fill it: each at least
+    /// 20 pixels on the key, however many digits, and both the same size.
+    #[test]
+    fn the_rates_fill_the_key() {
+        for (download, upload) in [
+            (9_200_000, 4_600_000),
+            (944_400_000, 999_400_000),
+            (512_000, 30_000),
+            (1_200_000_000, 50_000_000),
+        ] {
+            let results = Results::from([(Feed::Statistics, statistics(download, upload))]);
+            let svg = face(Key::Throughput, None, &results);
+            let rates: Vec<Shown> = texts(&svg)
+                .into_iter()
+                .filter(|shown| shown.text.starts_with(['↓', '↑']))
+                .collect();
+            assert_eq!(rates.len(), 2, "{svg}");
+            for shown in &rates {
+                assert!(
+                    shown.largest >= 40.0,
+                    "{:?} at {}",
+                    shown.text,
+                    shown.largest
+                );
+            }
+            assert!(
+                (rates[0].largest - rates[1].largest).abs() < 0.01,
+                "{} and {}",
+                rates[0].largest,
+                rates[1].largest
+            );
+        }
     }
 
     /// No text runs off the key, however long the figure.
@@ -696,7 +851,10 @@ pub mod tests {
             }
         }
         for svg in faces {
-            for Shown { text, bounds, size } in texts(&svg) {
+            for Shown {
+                text, bounds, size, ..
+            } in texts(&svg)
+            {
                 // Within the panel's margins, and not so small it can't be
                 // read: 6 pixels on the key.
                 assert!(
