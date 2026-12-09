@@ -5,7 +5,8 @@
 - Amends: ADR 0002 decision 5 (Save) and decision 6 (when the window
   checks for changes made elsewhere), ADR 0005 decision 3 (the Settings
   screen's layout, and an address that waits for Save), ADR 0006
-  decision 6 (plugin-wide settings that wait for Save).
+  decision 6 (plugin-wide settings that wait for Save), ADR 0004
+  decision 5 (the window's Quit button, now off macOS only).
 
 ## Context
 
@@ -85,8 +86,14 @@ not show them that way.
    - A click, a drop, a switch or Clear key is finished when it happens.
    - The brightness slider shows on the deck while it is dragged and is
      written when the mouse is released.
-   - A text field is finished on Return or when it loses focus. Until then
-     the typed value is shown in the field only: it reaches neither the
+   - A text field is finished on Return, or when you leave its key, its
+     Settings section, Settings or the window. Clicking elsewhere in the
+     window does not finish it, and the field says it is not saved yet.
+     Focus loss would not be a safe signal: GPUI reports it when the window
+     only deactivates (another app takes it), misses it on the click that
+     brings the window back, and on Linux a window brought back from the
+     tray is a new window, which looks like one. Until it is finished the
+     typed value is shown in the field only: it reaches neither the
      file nor the deck nor a plugin. This keeps what ADR 0005 decision 3
      and ADR 0006 decision 6 protect: a server address half typed is
      another server, which would be sent a token or key. A value the field
@@ -115,9 +122,11 @@ not show them that way.
      fields, or read-only, as now); and Update when it has a source. The
      action list's Settings link opens this section.
    - **Install a plugin**: the GitHub installer, as it is.
-   The title bar keeps only Settings or Done; Quit leaves it (⌘Q, the app
-   menu and the icon's menu stay). The status line at the bottom stays the
-   one place for the deck's and the Stream Deck's state.
+   The title bar keeps only Settings or Done. On macOS, Quit leaves it
+   (⌘Q, the app menu and the icon's menu stay); elsewhere there is no
+   app menu or ⌘Q and a desktop may show no tray icon, so the title bar
+   keeps Quit there (ADR 0004 decision 5). The status line at the bottom
+   stays the one place for the deck's and the Stream Deck's state.
 
 4. **deck.toml is still the whole configuration.** Nothing here adds a
    setting or a file: every control writes a field a person can also edit

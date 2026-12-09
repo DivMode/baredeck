@@ -1,8 +1,7 @@
-//! BareDeck's state and its window: the deck as the hardware shows it, a
-//! panel that explains and edits the selected key, and Save; and the
-//! Settings screen, which edits the rest of deck.toml (ADR 0005). The state
-//! lives in the app, not the window, so closing the window keeps unsaved
-//! edits (ADR 0004 decision 5).
+//! BareDeck's state and its window (ADR 0007): the deck in the middle with
+//! the selected key's settings underneath and every installed plugin's actions
+//! on the right, edits that save themselves to deck.toml, and Settings by
+//! section in the same window.
 
 use std::{
     cell::Cell,
@@ -28,8 +27,8 @@ use anyhow::Result;
 use gpui::{
     AnyElement, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla,
     Image, ImageFormat, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement,
-    Pixels, Point, Render, RenderImage, ScrollHandle, SharedString, Styled, Task, Window,
-    WindowHandle, canvas, div, img, prelude::*, px, relative, rgb, rgba,
+    Pixels, Render, RenderImage, SharedString, Styled, Task, Window, WindowHandle, canvas, div,
+    img, prelude::*, px, relative, rgb, rgba,
 };
 
 use super::{
@@ -40,12 +39,18 @@ use super::{
     tray,
 };
 
-// A plugin key's settings as its plugin's `baredeck.json` describes them. A
-// child of this module, so it shares the panel's state and drawing.
+// A plugin key's settings as its plugin's `baredeck.json` describes them.
 mod fields;
-// Installing and updating plugins from GitHub, in the Settings screen's
-// Plugins section.
+// Installing and updating plugins from GitHub.
 mod install;
+// The action list on the right of the deck screen.
+mod library;
+// Settings by section: General, Stream Deck, each installed plugin, Install.
+mod settings;
+
+use fields::SyncFields;
+use install::InstallTarget;
+use settings::SettingsSection;
 
 const KEY: f32 = 108.;
 const GAP: f32 = 14.;
@@ -57,6 +62,7 @@ pub(super) const EDGE: u32 = 0x2a2f3a;
 pub(super) const TEXT: u32 = 0xeef1f6;
 pub(super) const MUTED: u32 = 0x8d97a8;
 pub(super) const ACCENT: u32 = 0x82b2ff;
+const GREEN: u32 = 0x7ee4ca;
 const AMBER: u32 = 0xffc260;
 const RED: u32 = 0xff8189;
 
@@ -84,15 +90,14 @@ pub struct AppView {
     screen: Screen,
     /// Which of the deck's screens the window shows.
     page: Page,
-    /// Where the Settings screen is scrolled to.
-    settings_scroll: ScrollHandle,
-    /// The plugin whose Settings section is to be brought into view, once
-    /// the screen has been laid out.
-    reveal: Option<String>,
-    /// The repository to install a plugin from, on the Settings screen.
+    /// Which Settings section is shown when `page == Page::Settings`.
+    settings_section: SettingsSection,
+    /// The repository to install a plugin from, in Settings.
     install_field: Entity<TextInput>,
     /// What installing or updating a plugin from GitHub is doing.
     install: install::Install,
+    /// Which Settings section owns `install`.
+    install_target: InstallTarget,
     renderer: Renderer,
     images: [Option<(Face, Arc<RenderImage>)>; KEYS],
     /// The window while it is open.
@@ -107,19 +112,14 @@ pub struct AppView {
     /// Reads `costs` every `COST_INTERVAL`, only while the window is open
     /// and a plugin runs (ADR 0006 decision 11).
     measuring: Option<Task<()>>,
-    /// The installed plugins, or why they can't be listed, read for the key
-    /// panel's plugin list and the Settings screen's updates; `None` until
-    /// then, and again once the window closes (ADR 0006 decision 1).
+    /// The installed plugins, or why they can't be listed, read for the action
+    /// list and Settings' plugin sections; `None` until the window opens, and
+    /// again once it closes (ADR 0006 decision 1).
     installed: Option<Result<Vec<plugin::Installed>, String>>,
-    /// Reads `installed` in the background, each time the plugin list is
-    /// shown afresh while the window is open.
+    /// Reads `installed` in the background while the window is open.
     listing: Option<Task<()>>,
-    /// Plugin was picked for the selected key, which is not a plugin key
-    /// yet: the panel lists the plugins' actions to choose from.
-    picking_plugin: bool,
-    /// The text fields of the selected plugin key's settings, as its
-    /// plugin's `baredeck.json` describes them; made afresh from the edits
-    /// each time the panel shows another key or the edits are replaced.
+    /// The text fields of the selected plugin key's settings and every
+    /// installed plugin's plugin-wide settings.
     field_inputs: Vec<fields::FieldInput>,
     /// Why there is no deck, when it stopped or could not start.
     deck_error: Option<String>,
@@ -128,8 +128,9 @@ pub struct AppView {
     reading: Option<Reading>,
     /// Whether that read has taken longer than `WAIT_NOTICE`.
     waiting: bool,
-    /// deck.toml as last read, when it is not shown yet because that would
-    /// discard unsaved changes here.
+    /// deck.toml as last read, when it is not shown yet because this window
+    /// holds an unwritten edit (a field being typed, a slider being dragged,
+    /// or a failed write).
     pending: Option<FileState<DeckFile>>,
     /// Whether the default deck is being written, because there was none.
     writing: bool,
@@ -141,6 +142,9 @@ pub struct AppView {
     /// flipped.
     tray_error: Option<String>,
     slider: Rc<Cell<Bounds<Pixels>>>,
+    /// True while the user is dragging the brightness slider (previews on the
+    /// deck; writes `deck.toml` on mouse release).
+    dragging_brightness: bool,
     effects: Effects,
 }
 
@@ -227,7 +231,7 @@ struct DeckScreen {
     writable: bool,
     selected: Option<usize>,
     notice: Option<(String, u32)>,
-    /// deck.toml changed outside this window; Save is refused until it is reloaded.
+    /// deck.toml changed outside this window; writes are refused until it is reloaded.
     conflict: bool,
 }
 
@@ -240,10 +244,10 @@ impl AppView {
         let install_field = cx.new(|cx| TextInput::new("github.com/<owner>/<repo>", cx));
         let mut app = Self {
             page: Page::Deck,
-            settings_scroll: ScrollHandle::new(),
-            reveal: None,
+            settings_section: SettingsSection::General,
             install_field,
             install: install::Install::Idle,
+            install_target: InstallTarget::Install,
             reading: None,
             waiting: false,
             pending: None,
@@ -259,7 +263,6 @@ impl AppView {
             measuring: None,
             installed: None,
             listing: None,
-            picking_plugin: false,
             field_inputs: Vec::new(),
             deck_error: None,
             settings: None,
@@ -267,6 +270,7 @@ impl AppView {
             tray: None,
             tray_error: None,
             slider: Rc::new(Cell::new(Bounds::default())),
+            dragging_brightness: false,
             effects,
             program,
             path,
@@ -317,39 +321,35 @@ impl AppView {
         self.list_plugins(cx);
     }
 
-    /// The window closed; the deck, the icon and unsaved edits stay.
+    /// The window closed; commit any field being typed, then release window
+    /// resources while the deck and icon stay.
     pub fn detach(&mut self, cx: &mut Context<Self>) {
+        self.commit_dirty_fields(cx);
+        if self.dragging_brightness {
+            // As a release would: the previewed brightness is written.
+            self.dragging_brightness = false;
+            self.write_edits(None, cx);
+        }
         self.window = None;
         self.refresh_images(None, cx);
         self.measure(cx);
         self.installed = None;
         self.listing = None;
         self.forget_install();
-        self.show_fields(cx);
+        self.show_fields(SyncFields::Reset, cx);
     }
 
-    /// Whether the key panel shows the plugin list: the selected key is a
-    /// plugin key, or Plugin was picked for it.
-    fn shows_plugins(&self) -> bool {
-        let Screen::Deck(deck) = &self.screen else {
-            return false;
-        };
-        deck.selected.is_some_and(|index| {
-            self.picking_plugin || matches!(deck.edits.keys[index], Key::Plugin { .. })
-        })
-    }
-
-    /// Whether the open window lists the installed plugins: the key panel's
-    /// list, or the Settings screen's, which offers to update them.
+    /// Whether the open window lists the installed plugins: both the deck
+    /// screen's action list and Settings' plugin sections need them.
     fn lists_plugins(&self) -> bool {
-        self.window.is_some() && (self.page == Page::Settings || self.shows_plugins())
+        self.window.is_some()
     }
 
     /// Reads every installed plugin's manifest again, in the background, for
-    /// the plugin lists, when the window is open and shows one; the lists
-    /// keep what they showed until then. The deck looks its keys' plugins up
-    /// again too, so a plugin copied in by hand works on its keys once it is
-    /// listed here.
+    /// the action list and Settings' plugin sections while the window is open;
+    /// the lists keep what they showed until then. The deck looks its keys'
+    /// plugins up again too, so a plugin copied in by hand works on its keys
+    /// once it is listed here.
     fn list_plugins(&mut self, cx: &mut Context<Self>) {
         if !self.lists_plugins() {
             return;
@@ -369,7 +369,7 @@ impl AppView {
             )]
             let _ = this.update(cx, |app, cx| {
                 app.installed = Some(read);
-                app.show_fields(cx);
+                app.show_fields(SyncFields::KeepDirty, cx);
                 cx.notify();
             });
         }));
@@ -400,54 +400,48 @@ impl AppView {
         }
     }
 
-    /// Opens the Settings screen at its top.
+    /// Cmd-, or the app menu's "Settings…" item: opens Settings when a deck
+    /// is loaded.
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.screen, Screen::Deck(_)) && self.page != Page::Settings {
+            self.show_settings(cx);
+        }
+    }
+
+    /// Opens the Settings screen at General.
     fn show_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings_section(SettingsSection::General, cx);
+    }
+
+    /// Opens the Settings screen at `section`.
+    fn show_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.commit_dirty_fields(cx);
         self.page = Page::Settings;
-        self.reveal = None;
-        self.settings_scroll.set_offset(Point::default());
+        self.settings_section = section;
         self.list_plugins(cx);
         cx.notify();
     }
 
-    /// "<Plugin> settings" in the key panel, or Settings beside a plugin in
-    /// the Plugins section: the Settings screen, with that plugin's section
-    /// brought into view.
-    fn show_plugin_settings(&mut self, uuid: String, cx: &mut Context<Self>) {
-        if self.page != Page::Settings {
-            self.show_settings(cx);
+    /// Switches to another section while already on Settings.
+    fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if self.settings_section == section {
+            return;
         }
-        self.reveal = Some(uuid);
+        self.commit_dirty_fields(cx);
+        self.settings_section = section;
         cx.notify();
     }
 
-    /// Scrolls the Settings screen to the section of the plugin in
-    /// `reveal`. Called once a frame has laid the screen out, so the
-    /// scroll handle knows where the screen and its sections are.
-    fn reveal_section(&mut self, cx: &mut Context<Self>) {
-        let Some(uuid) = self.reveal.take() else {
-            return;
-        };
-        let Screen::Deck(deck) = &self.screen else {
-            return;
-        };
-        if self.page != Page::Settings {
-            return;
-        }
-        if let Some(position) = self
-            .plugin_sections(&deck.edits)
-            .iter()
-            .position(|plugin| plugin.uuid == uuid)
-        {
-            self.settings_scroll
-                .scroll_to_top_of_item(FIRST_PLUGIN_SECTION + position);
-            cx.notify();
-        }
+    /// Settings link beside a plugin in the action list: opens that plugin's
+    /// Settings section.
+    fn show_plugin_settings(&mut self, uuid: String, cx: &mut Context<Self>) {
+        self.show_settings_section(SettingsSection::Plugin(uuid), cx);
     }
 
-    /// Plugin, in the selected key's type picker: lists the plugins' actions,
-    /// one of which makes the key a plugin key.
-    fn pick_plugin(&mut self, cx: &mut Context<Self>) {
-        self.picking_plugin = true;
+    /// Done in the title bar: returns to the deck screen.
+    fn done_settings(&mut self, cx: &mut Context<Self>) {
+        self.commit_dirty_fields(cx);
+        self.page = Page::Deck;
         self.list_plugins(cx);
         cx.notify();
     }
@@ -563,8 +557,10 @@ impl AppView {
         }
     }
 
-    /// Quit: turns the Stream Deck off and takes the icon away.
-    pub fn quit(&mut self) {
+    /// Quit: finishes any field being typed, as closing the window does,
+    /// then turns the Stream Deck off and takes the icon away.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        self.commit_dirty_fields(cx);
         if let Some(running) = self.deck.take() {
             running.stop(QUIT_LIMIT);
         }
@@ -592,13 +588,24 @@ impl AppView {
             }
         }
         self.pending = Some(state);
+        // Read-only now: what was left unwritten can't be written, so it is
+        // dropped and the file shows, rather than waiting for a write that
+        // will never come.
+        if self.deck().is_some_and(|deck| !deck.writable) {
+            self.write_edits(None, cx);
+        }
     }
 
-    /// Whether a change to deck.toml waits to be shown: it would discard
-    /// unsaved changes here.
+    /// Whether a change to deck.toml waits to be shown: this window holds an
+    /// unwritten edit (a field being typed, a slider being dragged, or a write
+    /// that failed or hit a conflict).
     fn keeps_screen(&self) -> bool {
         match &self.screen {
-            Screen::Deck(deck) => !deck.edits.same(&deck.file.saved),
+            Screen::Deck(deck) => {
+                !deck.edits.same(&deck.file.saved)
+                    || self.dragging_brightness
+                    || self.has_unwritten_field()
+            }
             Screen::Reading | Screen::Broken(_) => false,
         }
     }
@@ -641,9 +648,8 @@ impl AppView {
                 }))
             }
         };
-        self.show_fields(cx);
+        self.show_fields(SyncFields::Reset, cx);
         self.use_edits(cx);
-        // The selected key may have become a plugin key in the file.
         if self.installed.is_none() && self.listing.is_none() {
             self.list_plugins(cx);
         }
@@ -902,8 +908,64 @@ impl AppView {
         }
     }
 
-    /// An edit, shown on the Stream Deck at once and written by Save.
-    fn edit(
+    /// Writes `deck.edits` to `deck.toml` through `DeckFile::save`, sending
+    /// the saved config to the deck on success, or showing why the write was
+    /// refused (leaving the edit shown until the next write or a reload).
+    pub(super) fn write_edits(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(deck) = self.deck() else {
+            return;
+        };
+        if !deck.writable {
+            // The file became read-only under an unfinished edit (a rebuild
+            // linked it into the Nix store): it can't be written, so the
+            // edit and any typed field go, and the file as read shows.
+            deck.edits = deck.file.saved.clone();
+            self.dragging_brightness = false;
+            self.show_fields(SyncFields::Reset, cx);
+            self.use_edits(cx);
+            self.show_pending(cx);
+            self.refresh_images(window, cx);
+            cx.notify();
+            return;
+        }
+        if deck.edits.same(&deck.file.saved) {
+            // Nothing is left unwritten, so a failed write's notice is stale.
+            if !deck.conflict {
+                deck.notice = None;
+            }
+            self.show_pending(cx);
+            cx.notify();
+            return;
+        }
+        let saved = deck.file.save(&deck.edits);
+        let applied = saved.is_ok();
+        match saved {
+            Err(SaveError::ChangedOnDisk) => {
+                deck.conflict = true;
+                deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
+            }
+            Err(SaveError::Failed(error)) => {
+                deck.notice = Some((format!("Could not save: {error:#}"), RED));
+            }
+            Ok(()) => {
+                deck.edits = deck.file.saved.clone();
+                deck.conflict = false;
+                deck.notice = None;
+                // The file is now what this window wrote, newer than any
+                // read that waited.
+                self.pending = None;
+            }
+        }
+        if applied {
+            self.show_fields(SyncFields::KeepDirty, cx);
+            self.use_edits(cx);
+        }
+        self.refresh_images(window, cx);
+        cx.notify();
+    }
+
+    /// Applies a finished edit and writes `deck.toml` at once.
+    fn edit_and_save(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -913,12 +975,77 @@ impl AppView {
             return;
         };
         change(&mut deck.edits);
-        deck.notice = None;
         // The key may have become another action's, with other fields.
-        self.show_fields(cx);
-        self.use_edits(cx);
-        self.refresh_images(Some(window), cx);
-        cx.notify();
+        self.show_fields(SyncFields::KeepDirty, cx);
+        self.write_edits(Some(window), cx);
+    }
+
+    /// Puts `action` on key `index` with empty settings and writes `deck.toml`.
+    pub(super) fn put_action(
+        &mut self,
+        index: usize,
+        action: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = Key::Plugin {
+            action,
+            settings: serde_json::Map::new(),
+        };
+        self.edit_and_save(window, cx, |edits| edits.keys[index] = key);
+    }
+
+    /// Clears key `index` to `Key::Empty` and writes `deck.toml`.
+    fn clear_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.edit_and_save(window, cx, |edits| edits.keys[index] = Key::Empty);
+    }
+
+    /// Drops an action from the list or another key onto key `target`.
+    fn drop_on_key(
+        &mut self,
+        target: usize,
+        drag: &DragPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.deck().is_some_and(|deck| deck.writable) {
+            return;
+        }
+        match drag {
+            DragPayload::Action { uuid, .. } => {
+                // Dropping onto another key leaves the selected one, which
+                // finishes its fields; onto the selected key it doesn't.
+                if self
+                    .deck()
+                    .is_some_and(|deck| deck.selected != Some(target))
+                {
+                    self.commit_dirty_fields(cx);
+                }
+                let Some(deck) = self.deck() else {
+                    return;
+                };
+                deck.selected = Some(target);
+                // The key has this action already: keep its settings.
+                if matches!(&deck.edits.keys[target], Key::Plugin { action, .. } if action == uuid)
+                {
+                    self.show_fields(SyncFields::KeepDirty, cx);
+                    cx.notify();
+                    return;
+                }
+                self.put_action(target, uuid.clone(), window, cx);
+            }
+            DragPayload::Key { index: from, .. } => {
+                let from = *from;
+                if from == target {
+                    return;
+                }
+                self.commit_dirty_fields(cx);
+                if let Some(deck) = self.deck() {
+                    deck.selected = Some(target);
+                }
+                self.edit_and_save(window, cx, |edits| edits.keys.swap(from, target));
+            }
+        }
     }
 
     /// A switch, written to deck.toml and applied as soon as it is flipped.
@@ -938,8 +1065,12 @@ impl AppView {
         match deck.file.set(switch, turn) {
             Ok(()) => {
                 self.settings = Some(Settings::of(&deck.file.config));
-                // As after Save: the file is what this window wrote.
-                self.pending = None;
+                if deck.edits.same(&deck.file.saved) {
+                    deck.conflict = false;
+                    deck.notice = None;
+                    // The file is now what this window wrote.
+                    self.pending = None;
+                }
                 match switch {
                     Switch::StartAtLogin => self.apply_login(cx),
                     Switch::ShowMenuBarIcon => {
@@ -960,19 +1091,21 @@ impl AppView {
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.commit_dirty_fields(cx);
         if let Some(deck) = self.deck() {
             deck.selected = (deck.selected != Some(index)).then_some(index);
-            self.picking_plugin = false;
-            self.show_fields(cx);
-            self.list_plugins(cx);
+            self.show_fields(SyncFields::KeepDirty, cx);
+            if self.installed.is_none() && self.listing.is_none() {
+                self.list_plugins(cx);
+            }
             cx.notify();
         }
     }
 
-    fn set_brightness_at(&mut self, x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+    fn brightness_at(&self, x: Pixels) -> Option<u8> {
         let bounds = self.slider.get();
         if bounds.size.width <= px(0.) {
-            return;
+            return None;
         }
         let fraction = ((x - bounds.origin.x) / bounds.size.width).clamp(0., 1.);
         #[expect(
@@ -980,60 +1113,66 @@ impl AppView {
             clippy::cast_sign_loss,
             reason = "the fraction is clamped to 0..=1, so this rounds into 0..=100"
         )]
-        let brightness = (fraction * 100.).round() as u8;
-        if self
-            .deck()
-            .is_some_and(|deck| deck.edits.brightness != brightness)
-        {
-            self.edit(window, cx, |edits| edits.brightness = brightness);
+        Some((fraction * 100.).round() as u8)
+    }
+
+    /// Mouse down on the brightness slider: starts dragging and previews on
+    /// the deck without writing `deck.toml` yet.
+    pub(super) fn begin_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if !self.deck().is_some_and(|deck| deck.writable) {
+            return;
+        }
+        self.dragging_brightness = true;
+        self.preview_brightness_at(x, cx);
+    }
+
+    /// Dragging the brightness slider: previews on the deck without writing.
+    pub(super) fn drag_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if self.dragging_brightness {
+            self.preview_brightness_at(x, cx);
         }
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn preview_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(brightness) = self.brightness_at(x) else {
+            return;
+        };
         let Some(deck) = self.deck().filter(|deck| deck.writable) else {
             return;
         };
-        if deck.edits.same(&deck.file.saved) {
-            return;
-        }
-        let saved = deck.file.save(&deck.edits);
-        let applied = saved.is_ok();
-        match saved {
-            Err(SaveError::ChangedOnDisk) => {
-                deck.conflict = true;
-                deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
-            }
-            Err(SaveError::Failed(error)) => {
-                deck.notice = Some((format!("Could not save: {error:#}"), RED));
-            }
-            Ok(()) => {
-                deck.edits = deck.file.saved.clone();
-                deck.conflict = false;
-                deck.notice = Some(("Saved.".into(), MUTED));
-                // The file is now what this window wrote, newer than any
-                // read that waited.
-                self.pending = None;
-            }
-        }
-        if applied {
-            self.show_fields(cx);
-            // Saved plugin-wide settings take effect now, not only when the
-            // deck.toml thread next reads the file.
+        if deck.edits.brightness != brightness {
+            deck.edits.brightness = brightness;
             self.use_edits(cx);
+            cx.notify();
         }
-        self.refresh_images(Some(window), cx);
-        cx.notify();
     }
 
-    /// Reload from file: discards the unsaved changes and shows deck.toml as
+    /// Mouse release after dragging the brightness slider: writes `deck.toml`.
+    pub(super) fn finish_brightness_at(
+        &mut self,
+        x: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dragging_brightness {
+            return;
+        }
+        self.dragging_brightness = false;
+        self.preview_brightness_at(x, cx);
+        self.write_edits(Some(window), cx);
+    }
+
+    /// Reload from file: discards any unwritten edit and shows deck.toml as
     /// the `deck.toml` thread last read it, or as it next reads it.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dragging_brightness = false;
         let Some(deck) = self.deck() else {
             return;
         };
         deck.edits = deck.file.saved.clone();
+        deck.conflict = false;
         deck.notice = None;
-        self.show_fields(cx);
+        self.show_fields(SyncFields::Reset, cx);
         self.use_edits(cx);
         self.show_pending(cx);
         self.refresh_images(Some(window), cx);
@@ -1193,8 +1332,8 @@ fn button(
         .text_size(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .cursor_pointer()
-        // Both kinds have a border, so Save turning primary after an edit
-        // doesn't change its height and move the deck above it.
+        // Both kinds have a border, so a button changing emphasis doesn't
+        // change its height.
         .border_1()
         .when(primary, |this| {
             this.bg(rgb(ACCENT))
@@ -1262,11 +1401,70 @@ fn title_button(id: &'static str, name: &'static str) -> gpui::Stateful<gpui::Di
         .child(name)
 }
 
-/// How many sections the Settings screen draws before the plugins' own:
-/// Startup and Stream Deck.
-const FIRST_PLUGIN_SECTION: usize = 2;
+/// A small status dot for a plugin's run condition.
+fn condition_dot(condition: &Condition) -> gpui::Div {
+    let color = match condition {
+        Condition::Running { .. } => GREEN,
+        Condition::Starting { .. } => ACCENT,
+        Condition::NotRunning => AMBER,
+        Condition::CannotRun(_) => RED,
+    };
+    div()
+        .size(px(8.))
+        .rounded(px(4.))
+        .flex_none()
+        .bg(rgb(color))
+}
 
-/// One part of the Settings screen: its name, and a panel holding `body`.
+/// What can be dragged onto a key: an action from the list, or another key.
+#[derive(Clone)]
+enum DragPayload {
+    Action {
+        uuid: String,
+        name: String,
+    },
+    Key {
+        index: usize,
+        image: Option<Arc<RenderImage>>,
+    },
+}
+
+/// Visual preview that follows the pointer while dragging an action or a key.
+struct DragPreview(DragPayload);
+
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        match &self.0 {
+            DragPayload::Action { name, .. } => div()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(FRAME))
+                .text_size(px(13.))
+                .text_color(rgb(TEXT))
+                .shadow_md()
+                .child(name.clone()),
+            DragPayload::Key { image, .. } => div()
+                .size(px(KEY))
+                .rounded(px(12.))
+                .overflow_hidden()
+                .border_2()
+                .border_color(rgb(ACCENT))
+                .bg(rgb(0x000000))
+                .opacity(0.85)
+                .shadow_md()
+                .children(
+                    image
+                        .as_ref()
+                        .map(|image| img(image.clone()).size(px(KEY)).rounded(px(12.))),
+                ),
+        }
+    }
+}
+
+/// One card in Settings or the key inspector: its label and a bordered panel.
 fn section(name: &str, body: impl IntoElement) -> gpui::Div {
     div()
         .flex()
@@ -1288,11 +1486,7 @@ fn section(name: &str, body: impl IntoElement) -> gpui::Div {
 }
 
 impl Render for AppView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.page == Page::Settings && self.reveal.is_some() {
-            // After this frame, which lays the Settings screen out.
-            cx.defer_in(window, |app, _, cx| app.reveal_section(cx));
-        }
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body: AnyElement =
             match &self.screen {
                 Screen::Reading => div()
@@ -1328,20 +1522,22 @@ impl Render for AppView {
                     .when(self.waiting, |this| this.child(text(14., AMBER).child(self.status().waiting)))
                     .into_any_element(),
             };
-        // Settings and the way back, for a deck that loaded.
+        // Settings and Done, for a deck that loaded.
         let page = matches!(self.screen, Screen::Deck(_)).then(|| match self.page {
             Page::Deck => title_button("settings", "Settings")
                 .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.show_settings(cx))),
-            Page::Settings => title_button("back", "Back to the deck").on_click(cx.listener(
-                |app, _: &ClickEvent, _, cx| {
-                    app.page = Page::Deck;
-                    app.reveal = None;
-                    cx.notify();
-                },
-            )),
+            Page::Settings => title_button("done", "Done")
+                .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.done_settings(cx))),
         });
         div()
             .size_full()
+            .when(self.dragging_brightness, |this| {
+                this.on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
+                    if event.dragging() {
+                        app.drag_brightness_at(event.position.x, cx)
+                    }
+                }))
+            })
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
             .flex()
@@ -1370,12 +1566,17 @@ impl Render for AppView {
                             .flex()
                             .gap(px(8.))
                             .children(page)
-                            // Quit turns the deck off; closing the window
-                            // doesn't.
-                            .child(
-                                title_button("quit", "Quit BareDeck")
-                                    .on_click(|_: &ClickEvent, _, cx| cx.quit()),
-                            ),
+                            // ⌘Q and the app menu quit on macOS; elsewhere
+                            // the app has neither, and a desktop may show
+                            // no tray icon, so the window keeps its own
+                            // Quit (ADR 0004 decision 5). Closing the
+                            // window leaves the deck running.
+                            .when(cfg!(not(target_os = "macos")), |this| {
+                                this.child(
+                                    title_button("quit", "Quit BareDeck")
+                                        .on_click(|_: &ClickEvent, _, cx| cx.quit()),
+                                )
+                            }),
                     ),
             )
             .child(div().flex_1().flex().flex_col().min_h(px(0.)).child(body))
@@ -1410,47 +1611,41 @@ impl AppView {
         })
     }
 
-    /// Save, Reload from file, and what there is to say about them.
-    fn render_actions(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
-        let unsaved = !deck.edits.same(&deck.file.saved);
-        let message = match &deck.notice {
-            Some((message, color)) => text(13., *color).child(message.clone()),
-            None if unsaved => {
-                text(13., MUTED).child("Unsaved changes. Save writes them to deck.toml.")
-            }
-            None => text(13., MUTED).child(format!("{}", self.path.display())),
-        };
-        let save = if unsaved {
-            Emphasis::Primary
-        } else {
-            Emphasis::Secondary
-        };
-        // A fixed height, and at most two lines of message: the deck is
-        // centred together with this row, so a row that grew when its
-        // message changed (the path, then "Unsaved changes…", in another
-        // system's font) would move the deck.
-        div()
-            .w(px(5. * KEY + 4. * GAP + 52.))
-            .h(px(40.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .when(deck.writable, |this| {
-                this.child(
-                    button("save", "Save", save).on_click(
-                        cx.listener(|app, _: &ClickEvent, window, cx| app.save(window, cx)),
-                    ),
-                )
-            })
-            .when(deck.conflict, |this| {
-                this.child(
-                    button("reload", "Reload from file", Emphasis::Secondary).on_click(
-                        cx.listener(|app, _: &ClickEvent, window, cx| app.reload(window, cx)),
-                    ),
-                )
-            })
-            .child(div().flex_1().min_w(px(0.)).line_clamp(2).child(message))
+    /// Write conflict or failure notice, with "Reload from file" while an
+    /// edit is left unwritten, so it can always be discarded.
+    fn render_notice(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if deck.notice.is_none() && !deck.conflict {
+            return None;
+        }
+        let unwritten = deck.conflict || !deck.edits.same(&deck.file.saved);
+        Some(
+            div()
+                .flex_none()
+                .px(px(24.))
+                .py(px(10.))
+                .border_b_1()
+                .border_color(rgb(EDGE))
+                .bg(rgb(FRAME))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .when(unwritten, |this| {
+                    this.child(
+                        button("reload", "Reload from file", Emphasis::Secondary)
+                            .flex_none()
+                            .on_click(cx.listener(|app, _: &ClickEvent, window, cx| {
+                                app.reload(window, cx)
+                            })),
+                    )
+                })
+                .children(deck.notice.as_ref().map(|(message, color)| {
+                    text(13., *color)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .line_height(relative(1.4))
+                        .child(message.clone())
+                })),
+        )
     }
 
     /// The status line at the bottom of the window.
@@ -1472,7 +1667,7 @@ impl AppView {
                 div()
                     .size(px(8.))
                     .rounded(px(4.))
-                    .bg(rgb(if well { 0x7ee4ca } else { AMBER })),
+                    .bg(rgb(if well { GREEN } else { AMBER })),
             )
             .child(text(12., MUTED).child(status))
     }
@@ -1485,33 +1680,55 @@ impl AppView {
                 let index = row * 5 + column;
                 let selected = deck.selected == Some(index);
                 let image = self.images[index].as_ref().map(|(_, image)| image.clone());
-                line = line.child(
-                    div()
-                        .id(("key", index))
-                        .debug_selector(move || format!("key {}", index + 1))
-                        .p(px(3.))
-                        .rounded(px(17.))
-                        .border_2()
-                        .border_color(if selected {
-                            rgb(ACCENT).into()
-                        } else {
-                            Hsla::transparent_black()
-                        })
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0x252a34)))
-                        .on_click(
-                            cx.listener(move |app, _: &ClickEvent, _, cx| app.select(index, cx)),
+                let drag_image = image.clone();
+                let mut tile = div()
+                    .id(("key", index))
+                    .debug_selector(move || format!("key {}", index + 1))
+                    .p(px(3.))
+                    .rounded(px(17.))
+                    .border_2()
+                    .border_color(if selected {
+                        rgb(ACCENT).into()
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0x252a34)))
+                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.select(index, cx)));
+
+                if deck.writable {
+                    tile = tile
+                        .on_drag(
+                            DragPayload::Key {
+                                index,
+                                image: drag_image,
+                            },
+                            |drag, _, _, cx| cx.new(|_| DragPreview(drag.clone())),
                         )
-                        .child(
-                            div()
-                                .size(px(KEY))
-                                .rounded(px(12.))
-                                .overflow_hidden()
-                                .bg(rgb(0x000000))
-                                .children(
-                                    image.map(|image| img(image).size(px(KEY)).rounded(px(12.))),
-                                ),
-                        ),
+                        .drag_over::<DragPayload>(move |style, drag, _, _| {
+                            if matches!(drag, DragPayload::Key { index: from, .. } if *from == index)
+                            {
+                                style
+                            } else {
+                                style.border_color(rgb(ACCENT)).bg(rgba(0x82b2ff33))
+                            }
+                        })
+                        .on_drop(cx.listener(
+                            move |app, drag: &DragPayload, window, cx| {
+                                app.drop_on_key(index, drag, window, cx)
+                            },
+                        ));
+                }
+
+                line = line.child(
+                    tile.child(
+                        div()
+                            .size(px(KEY))
+                            .rounded(px(12.))
+                            .overflow_hidden()
+                            .bg(rgb(0x000000))
+                            .children(image.map(|image| img(image).size(px(KEY)).rounded(px(12.)))),
+                    ),
                 );
             }
             rows = rows.child(line);
@@ -1527,22 +1744,39 @@ impl AppView {
             .shadow_lg()
             .child(rows);
 
-        let main = div()
+        // The deck stays pinned at the top of the middle column; the selected
+        // key's area beneath it scrolls by itself and never moves the deck.
+        let middle = div()
             .flex_1()
             .min_w(px(0.))
+            .min_h(px(0.))
             .overflow_hidden()
             .flex()
             .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(22.))
-            .p(px(24.))
-            .child(frame)
-            .child(self.render_actions(deck, cx));
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .pt(px(22.))
+                    .pb(px(18.))
+                    .px(px(20.))
+                    .child(frame),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .border_t_1()
+                    .border_color(rgb(EDGE))
+                    .bg(rgb(PANEL))
+                    .flex()
+                    .flex_col()
+                    .children(self.render_notice(deck, cx))
+                    .child(self.render_inspector(deck, cx)),
+            );
 
-        // No taller than the window: the key panel scrolls on its own, so
-        // its height never moves the deck (`min_h` keeps the panel's
-        // content from setting this column's height).
         div()
             .flex_1()
             .flex()
@@ -1554,494 +1788,122 @@ impl AppView {
                     .flex_1()
                     .flex()
                     .min_h(px(0.))
-                    .child(main)
-                    .child(self.render_panel(deck, cx)),
+                    .child(middle)
+                    .child(self.render_action_list(deck, cx)),
             )
             .child(self.render_status())
     }
 
-    /// The Settings screen: startup, the Stream Deck, a section for each
-    /// plugin with settings for all its keys, and plugins. Each control but
-    /// the Plugins section's edits deck.toml (ADR 0005).
-    fn render_settings(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = deck.writable;
-        let availability = if enabled {
-            Availability::Enabled
-        } else {
-            Availability::Disabled
-        };
-
-        let Status { device, .. } = self.status();
-
-        // Startup. Another login item starts BareDeck, so this one stays off
-        // and the switch, showing the file's start_at_login, can't be flipped.
-        let other = match &self.login.item {
-            Some(LoginItem::Other(other)) => Some(other.clone()),
-            _ => None,
-        };
-        let login_enabled = enabled && other.is_none();
-        let startup_note = match (&self.login.error, &other, &self.tray_error) {
-            (Some(error), ..) => {
-                Some(text(13., RED).child(format!("Could not change the login item: {error}")))
-            }
-            (_, Some(other), _) => Some(text(13., MUTED).child(format!(
-                "Another login item starts BareDeck ({other}), so this one stays off."
-            ))),
-            (.., Some(error)) => {
-                Some(text(13., AMBER).child(format!("The icon could not be shown: {error}")))
-            }
-            _ => None,
-        };
-        let login_availability = if login_enabled {
-            Availability::Enabled
-        } else {
-            Availability::Disabled
-        };
-        let start_at_login = if deck.file.config.start_at_login {
-            Turn::On
-        } else {
-            Turn::Off
-        };
-        let show_icon = if deck.file.config.show_menu_bar_icon {
-            Turn::On
-        } else {
-            Turn::Off
-        };
-        let startup = section(
-            "Startup",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .child(
-                    switch(
-                        "login",
-                        "Start when I log in",
-                        start_at_login,
-                        login_availability,
-                    )
-                    .when(login_enabled, |this| {
-                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                            app.flip(Switch::StartAtLogin, cx)
-                        }))
-                    }),
-                )
-                .child(
-                    switch("icon", SHOW_ICON, show_icon, availability).when(enabled, |this| {
-                        this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                            app.flip(Switch::ShowMenuBarIcon, cx)
-                        }))
-                    }),
-                )
-                .children(startup_note),
-        );
-
-        // The Stream Deck.
-        let brightness = deck.edits.brightness;
-        let slider_bounds = self.slider.clone();
-        let fraction = f32::from(brightness) / 100.;
-        let slider = div()
-            .id("brightness")
-            .relative()
-            .w(px(260.))
-            .h(px(20.))
-            .when(enabled, |this| {
-                this.cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|app, event: &MouseDownEvent, window, cx| {
-                            app.set_brightness_at(event.position.x, window, cx)
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, window, cx| {
-                        if event.dragging() {
-                            app.set_brightness_at(event.position.x, window, cx)
-                        }
-                    }))
-            })
-            .child(
-                canvas(
-                    move |bounds, _, _| slider_bounds.set(bounds),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .size_full(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(8.))
-                    .h(px(4.))
-                    .w_full()
-                    .rounded(px(2.))
-                    .bg(rgb(EDGE)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(8.))
-                    .h(px(4.))
-                    .w(relative(fraction))
-                    .rounded(px(2.))
-                    .bg(rgb(if enabled { ACCENT } else { MUTED })),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .top(px(2.))
-                    .left(relative(fraction))
-                    .ml(px(-8.))
-                    .size(px(16.))
-                    .rounded(px(8.))
-                    .bg(rgb(TEXT)),
-            );
-        let stream_deck = section(
-            "Stream Deck",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(14.))
-                .child(text(14., TEXT).child(device))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(text(14., TEXT).child("Brightness"))
-                        .child(slider)
-                        .child(text(14., MUTED).w(px(40.)).child(format!("{brightness}%"))),
-                ),
-        );
-
-        // The plugins the deck uses, and what each running one costs, for a
-        // deck with plugin keys; then installing from GitHub.
-        let sections = self.plugin_sections(&deck.edits);
-        let in_use = (!self.state.in_use.is_empty()).then(|| {
-            let mut rows = div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .debug_selector(|| "plugins".into());
-            for plugin in &self.state.in_use {
-                let (doing, color) = match &plugin.condition {
-                    Condition::Starting { pid } => {
-                        let cost = pid.and_then(|pid| self.costs.get(&pid));
-                        (format!("Starting · {}", cost_text(cost)), MUTED)
-                    }
-                    Condition::Running { pid } => {
-                        let cost = pid.and_then(|pid| self.costs.get(&pid));
-                        (format!("Running · {}", cost_text(cost)), TEXT)
-                    }
-                    Condition::NotRunning => ("Not running".to_owned(), AMBER),
-                    Condition::CannotRun(reason) => (format!("Can't run: {reason}"), RED),
-                };
-                // Restart, for each plugin BareDeck runs, whatever it is doing.
-                let restart = (!matches!(plugin.condition, Condition::CannotRun(_))).then(|| {
-                    let uuid = plugin.uuid.clone();
-                    button(
-                        format!("restart {uuid}"),
-                        "Restart",
-                        Emphasis::Secondary,
-                    )
-                    .flex_none()
-                    .on_click(cx.listener(move |app, _: &ClickEvent, _, _| {
-                        app.restart(uuid.clone());
-                    }))
-                });
-                // Settings, for a plugin with a section of its own above.
-                let settings = sections
-                    .iter()
-                    .any(|listed| listed.uuid == plugin.uuid)
-                    .then(|| {
-                        let uuid = plugin.uuid.clone();
-                        button(
-                            format!("plugin settings {uuid}"),
-                            "Settings",
-                            Emphasis::Secondary,
-                        )
-                        .flex_none()
-                        .on_click(cx.listener(
-                            move |app, _: &ClickEvent, _, cx| {
-                                app.show_plugin_settings(uuid.clone(), cx)
-                            },
-                        ))
-                    });
-                rows = rows.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(text(14., TEXT).flex_none().child(plugin.name.clone()))
-                        .child(text(13., color).flex_1().min_w(px(0.)).child(doing))
-                        .children(settings)
-                        .children(restart),
-                );
-            }
-            rows.child(text(13., MUTED).child(
-                "Plugins run as you, with your access. Their memory and CPU are read every 2 s while this window is open.",
-            ))
-        });
-        let plugins = section(
-            "Plugins",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(18.))
-                .children(in_use)
-                .child(self.render_install(cx)),
-        );
-
-        // Each section is a child of the scrolled column itself, so its
-        // scroll handle can bring a plugin's into view.
-        let width = px(5. * KEY + 4. * GAP + 52.);
-        let plugin_settings = self
-            .render_plugin_settings(deck, availability, cx)
-            .into_iter()
-            .map(|section| section.w(width));
-        div()
+    /// The selected key's area under the deck (ADR 0007 decision 1), in order:
+    /// "Key <n>", action name and plugin name, one tooltip line, "When you
+    /// press it" only for a missing plugin, the key's own settings, and Clear
+    /// key. Scrolls by itself.
+    fn render_inspector(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
+        let container = div()
+            .id("inspector")
+            .debug_selector(|| "inspector".into())
             .flex_1()
-            .flex()
-            .flex_col()
             .min_h(px(0.))
-            .children(self.banner(deck, ""))
-            .child(
-                div()
-                    .id("settings")
-                    .debug_selector(|| "settings screen".into())
-                    .track_scroll(&self.settings_scroll)
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(22.))
-                    .p(px(24.))
-                    .child(startup.w(width))
-                    .child(stream_deck.w(width))
-                    .children(plugin_settings)
-                    .child(plugins.w(width))
-                    .child(self.render_actions(deck, cx)),
-            )
-            .child(self.render_status())
-    }
-
-    /// The installed plugins and their actions, for the key at `index`, whose
-    /// action is `current` when it is a plugin key. Choosing an action is an
-    /// edit like any other, which Save writes.
-    fn render_plugin_list(
-        &self,
-        index: usize,
-        current: Option<&str>,
-        editing: Availability,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let mut list = div()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(label("Plugin action"));
-        let installed = match &self.installed {
-            None => return list.child(text(13., MUTED).child("Reading the installed plugins…")),
-            Some(Err(error)) => {
-                return list.child(
-                    text(13., RED)
-                        .line_height(relative(1.5))
-                        .child(format!("Could not list the plugins: {error}.")),
-                );
-            }
-            Some(Ok(installed)) => installed,
-        };
-        if installed.is_empty() {
-            let folder = match &self.effects.plugins {
-                Ok(folder) => folder.display().to_string(),
-                Err(_) => "the plugins folder beside the default deck.toml".to_owned(),
-            };
-            return list.child(text(13., MUTED).line_height(relative(1.5)).child(format!(
-                "No plugins are installed. A plugin is a .sdPlugin folder; put it in {folder}."
-            )));
-        }
-        let mut position: usize = 0;
-        for plugin in installed {
-            let runs = plugin.cannot_run.is_none();
-            let availability = if editing == Availability::Enabled && runs {
-                Availability::Enabled
-            } else {
-                Availability::Disabled
-            };
-            let mut actions = div().flex().flex_wrap().gap(px(6.));
-            for offered in plugin.actions.iter().filter(|offered| offered.for_keys) {
-                let chosen = current == Some(offered.uuid.as_str());
-                let pick = if chosen { Pick::Chosen } else { Pick::Other };
-                let selector = offered.uuid.clone();
-                let mut pill = pill(("action", position), &offered.name, pick, availability)
-                    .debug_selector(|| selector);
-                position += 1;
-                if availability == Availability::Enabled && !chosen {
-                    // Another action's settings mean nothing to this one, so
-                    // the key starts without any.
-                    let key = Key::Plugin {
-                        action: offered.uuid.clone(),
-                        settings: serde_json::Map::new(),
-                    };
-                    pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                        app.picking_plugin = false;
-                        app.edit(window, cx, |edits| edits.keys[index] = key.clone())
-                    }));
-                }
-                actions = actions.child(pill);
-            }
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        text(14., if runs { TEXT } else { MUTED })
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(plugin.name.clone()),
-                    )
-                    .children(plugin.cannot_run.as_ref().map(|reason| {
-                        text(13., RED)
-                            .line_height(relative(1.5))
-                            .child(format!("Can't run: {reason}."))
-                    }))
-                    .when(
-                        plugin.actions.iter().any(|offered| offered.for_keys),
-                        |this| this.child(actions),
-                    ),
-            );
-        }
-        list.child(text(13., MUTED).child("Plugins run as you, with your access."))
-    }
+            .px(px(24.))
+            .py(px(18.));
 
-    fn render_panel(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
-            .id("panel")
-            .debug_selector(|| "panel".into())
-            .w(px(340.))
-            .flex_none()
-            .bg(rgb(PANEL))
-            .border_l_1()
-            .border_color(rgb(EDGE))
-            .p(px(24.))
+        let mut content = div()
+            .max_w(px(700.))
+            .mx_auto()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(16.))
-            .overflow_y_scroll();
+            .gap(px(12.));
+
         let Some(index) = deck.selected else {
-            return panel
-                .child(text(18., TEXT).font_weight(FontWeight::BOLD).child("Your deck"))
-                .child(text(14., MUTED).line_height(relative(1.5)).child(
-                    "These are the keys as the Stream Deck shows them right now. Click a key to see what it does and change it.",
-                ));
+            let prompt = if deck.writable {
+                "Click a key to see what it does and change it, or drag an action onto any key."
+            } else {
+                "Click a key to see what it does."
+            };
+            return container
+                .child(content.child(text(14., MUTED).line_height(relative(1.5)).child(prompt)));
         };
-        let key = deck.edits.keys[index].clone();
-        let action = match &key {
-            Key::Plugin { action, .. } => Some(action.as_str()),
-            _ => None,
+
+        let key = &deck.edits.keys[index];
+        let key_heading = label(format!(
+            "Key {} · row {}, column {}",
+            index + 1,
+            index / 5 + 1,
+            index % 5 + 1
+        ));
+
+        let Key::Plugin { action, .. } = key else {
+            let message = if deck.writable {
+                "Pick an action on the right, or drag one onto this key."
+            } else {
+                "A dark key. Editing is off because this deck is managed elsewhere."
+            };
+            return container.child(
+                content
+                    .child(key_heading)
+                    .child(text(18., TEXT).font_weight(FontWeight::BOLD).child("Empty"))
+                    .child(text(13., MUTED).line_height(relative(1.5)).child(message)),
+            );
         };
-        let offer = action.map_or(keys::Offer::Unknown, |action| self.offer(index, action));
+
+        let offer = self.offer(index, action);
         let plugin_name = match offer {
             keys::Offer::Found { plugin, .. } => plugin.map(str::to_owned),
             _ => None,
         };
-        let about = keys::about(&key, offer);
-        let enabled = deck.writable;
-        let availability = if enabled {
-            Availability::Enabled
-        } else {
-            Availability::Disabled
-        };
-        let kind = if self.picking_plugin {
-            keys::PLUGIN
-        } else {
-            keys::kind_of(&key)
-        };
-        let mut kinds = div().flex().flex_wrap().gap(px(6.));
-        for (position, choice) in keys::KINDS.iter().enumerate() {
-            let chosen = position == kind;
-            let pick = if chosen { Pick::Chosen } else { Pick::Other };
-            let name = choice.name;
-            let mut pill = pill(("kind", position), name, pick, availability)
-                .debug_selector(move || name.into());
-            if enabled && position == keys::kind_of(&key) && self.picking_plugin {
-                // Back from the plugin list to the key's own type, as it is.
-                pill = pill.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
-                    app.picking_plugin = false;
-                    cx.notify();
-                }));
-            } else if enabled && !chosen {
-                let key = choice.key.clone();
-                pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
-                    app.picking_plugin = false;
-                    app.edit(window, cx, |edits| edits.keys[index] = key.clone())
-                }));
-            }
-            kinds = kinds.child(pill);
-        }
-        let chosen = kind == keys::PLUGIN;
-        let pick = if chosen { Pick::Chosen } else { Pick::Other };
-        let mut plugin_pill = pill(("kind", keys::PLUGIN), "Plugin", pick, availability)
-            .debug_selector(|| "Plugin".into());
-        if enabled && !chosen {
-            plugin_pill =
-                plugin_pill.on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.pick_plugin(cx)));
-        }
-        kinds = kinds.child(plugin_pill);
-        // A plugin key's settings: fields where its plugin describes them,
-        // and otherwise read-only (ADR 0006 decision 6).
+        let about = keys::about(key, offer);
         let settings = self.render_key_settings(deck, index, cx);
-        let plugins = self
-            .shows_plugins()
-            .then(|| self.render_plugin_list(index, action, availability, cx));
-        panel
-            .child(label(format!(
-                "Key {} · row {}, column {}",
-                index + 1,
-                index / 5 + 1,
-                index % 5 + 1
-            )))
+
+        let clear = button("clear key", "Clear key", Emphasis::Secondary)
+            .when(!deck.writable, |this| this.opacity(0.5))
+            .when(deck.writable, |this| {
+                this.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
+                    app.clear_key(index, window, cx)
+                }))
+            });
+
+        content = content
+            .child(key_heading)
             .child(
-                text(22., TEXT)
-                    .font_weight(FontWeight::BOLD)
-                    .child(about.name),
+                div()
+                    .flex()
+                    .items_baseline()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        text(18., TEXT)
+                            .font_weight(FontWeight::BOLD)
+                            .child(about.name),
+                    )
+                    .children(plugin_name.map(|name| text(13., MUTED).child(name))),
             )
-            .children(plugin_name.map(|name| text(14., MUTED).child(name)))
             .child(
-                text(14., TEXT)
-                    .line_height(relative(1.5))
+                text(13., MUTED)
+                    .line_height(relative(1.4))
                     .child(about.shows),
             )
-            .child(
+            .children(about.press.map(|press| {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .child(label("When you press it"))
-                    .child(
-                        text(14., TEXT)
-                            .line_height(relative(1.5))
-                            .child(about.press),
-                    ),
-            )
+                    .child(text(13., TEXT).line_height(relative(1.4)).child(press))
+            }))
             .children(settings)
-            .child(div().h(px(1.)).bg(rgb(EDGE)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(label("Key type"))
-                    .child(kinds),
-            )
-            .children(plugins)
-            .when(!enabled, |this| {
+            .child(div().flex().pt(px(4.)).child(clear))
+            .when(!deck.writable, |this| {
                 this.child(
                     text(13., MUTED)
                         .child("Editing is off because this deck is managed elsewhere."),
                 )
-            })
+            });
+
+        container.child(content)
     }
 }
 
@@ -2200,6 +2062,8 @@ mod tests {
         let (app, cx) = cx.add_window_view(|_, cx| {
             AppView::new(deck_path, PathBuf::from("baredeck"), effects, cx)
         });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         // The `deck.toml` thread reads the file in real time, outside GPUI's
         // test scheduler.
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2229,8 +2093,25 @@ mod tests {
         cx.run_until_parked();
     }
 
-    /// Each plugin BareDeck runs has a Restart that names it to the deck,
-    /// whatever it is doing; one BareDeck can't run has none.
+    /// Drags from the middle of `from` to the middle of `to`.
+    fn drag(from: &'static str, to: &'static str, cx: &mut VisualTestContext) {
+        let start = cx
+            .debug_bounds(from)
+            .unwrap_or_else(|| panic!("{from} is not on the screen"))
+            .center();
+        let end = cx
+            .debug_bounds(to)
+            .unwrap_or_else(|| panic!("{to} is not on the screen"))
+            .center();
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    /// Each plugin BareDeck runs has a Restart in its Settings section that
+    /// names it to the deck, whatever it is doing; one BareDeck can't run has
+    /// none.
     #[gpui::test]
     fn restart_tells_the_deck_which_plugin_to_start_again(cx: &mut TestAppContext) {
         let path = scratch_deck("restart");
@@ -2254,9 +2135,13 @@ mod tests {
             .expect("the deck was started")
             .send_modify(|state| state.in_use = in_use);
         cx.run_until_parked();
+
+        click("nav com.example.broken", cx);
         assert!(cx.debug_bounds("restart com.example.broken").is_none());
 
+        click("nav com.example.paused", cx);
         click("restart com.example.paused", cx);
+        click("nav com.example.net", cx);
         click("restart com.example.net", cx);
         assert_eq!(
             fake.borrow_mut().restarts(),
@@ -2284,7 +2169,7 @@ mod tests {
     fn a_running_plugins_cost_is_read_only_while_the_window_is_open(cx: &mut TestAppContext) {
         let path = scratch_deck("plugins");
         let (app, cx, fake) = open(cx, &path);
-        assert!(cx.debug_bounds("plugins").is_none());
+        assert!(cx.debug_bounds("nav com.example.net").is_none());
         // This test's own process stands in for the plugin's.
         let pid = std::process::id();
         let in_use = vec![crate::plugin::InUse {
@@ -2313,12 +2198,15 @@ mod tests {
         cx.run_until_parked();
         let (_, second) = measuring(&app, pid, cx);
         assert!(second.is_some_and(|(_, cpu)| cpu.is_some()), "{second:?}");
-        assert!(cx.debug_bounds("plugins").is_some());
+        click("nav com.example.net", cx);
+        assert!(cx.debug_bounds("section com.example.net").is_some());
 
         app.update(cx, |app, cx| app.detach(cx));
         assert_eq!(measuring(&app, pid, cx), (false, None));
     }
 
+    /// Clicking an action with a key selected writes deck.toml at once with no
+    /// Save button, and Clear key writes Key::Empty back.
     #[gpui::test]
     fn a_key_made_a_plugin_key_in_the_window_is_saved(cx: &mut TestAppContext) {
         let path = scratch_deck("plugin-key");
@@ -2334,40 +2222,20 @@ mod tests {
         });
         fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
         let (app, cx, _) = open(cx, &path);
-        click("back", cx);
+        click("done", cx);
+        cx.simulate_resize(gpui::size(px(1120.), px(840.)));
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
 
-        // Looking at the plugins and going back to the key's own type leaves
-        // the key as it was: still empty.
-        click("key 15", cx);
-        assert!(!app.read_with(cx, |app, _| app.shows_plugins()));
-        click("Plugin", cx);
+        assert!(cx.debug_bounds("save").is_none());
         assert!(cx.debug_bounds("com.example.net.clients").is_some());
-        click("Empty", cx);
-        assert!(app.read_with(cx, |app, _| !app.shows_plugins()
-            && matches!(
-                &app.screen,
-                Screen::Deck(deck) if same_key(&deck.edits.keys[14], &Key::Empty)
-            )));
 
-        click("Plugin", cx);
+        click("key 15", cx);
         click("com.example.net.clients", cx);
         let wanted = Key::Plugin {
             action: "com.example.net.clients".into(),
             settings: serde_json::Map::new(),
         };
-        // An edit, not saved yet.
-        assert!(app.read_with(cx, |app, _| matches!(
-            &app.screen,
-            Screen::Deck(deck) if same_key(&deck.edits.keys[14], &wanted)
-        )));
-        assert!(!same_key(
-            &DeckFile::load(&path).expect("load the deck").saved.keys[14],
-            &wanted
-        ));
-
-        click("save", cx);
         let text = fs::read_to_string(&path).expect("read the deck");
         assert!(
             text.contains(r#"{ type = "plugin", action = "com.example.net.clients" }"#),
@@ -2378,6 +2246,45 @@ mod tests {
             same_key(&saved.saved.keys[14], &wanted),
             "{:?}",
             saved.saved.keys[14]
+        );
+
+        click("clear key", cx);
+        let cleared = DeckFile::load(&path).expect("load the cleared deck");
+        assert!(
+            same_key(&cleared.saved.keys[14], &Key::Empty),
+            "{:?}",
+            cleared.saved.keys[14]
+        );
+    }
+
+    /// Dragging one key onto another swaps the two keys, settings and all, and
+    /// writes deck.toml at once.
+    #[gpui::test]
+    fn dragging_one_key_onto_another_swaps_them_in_deck_toml(cx: &mut TestAppContext) {
+        let path = scratch_deck("drag-swap");
+        let before = DeckFile::load(&path).expect("load the initial deck");
+        let original_1 = before.saved.keys[0].clone();
+        let original_15 = before.saved.keys[14].clone();
+        assert!(!same_key(&original_1, &original_15));
+
+        let (app, cx, _) = open(cx, &path);
+        click("done", cx);
+        cx.simulate_resize(gpui::size(px(1120.), px(840.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+
+        drag("key 1", "key 15", cx);
+
+        let after = DeckFile::load(&path).expect("load the swapped deck");
+        assert!(
+            same_key(&after.saved.keys[0], &original_15),
+            "key 1 was {:?}",
+            after.saved.keys[0]
+        );
+        assert!(
+            same_key(&after.saved.keys[14], &original_1),
+            "key 15 was {:?}",
+            after.saved.keys[14]
         );
     }
 
@@ -2407,6 +2314,10 @@ mod tests {
         })
     }
 
+    /// Key choice fields write at once; plugin-wide text and number fields stay
+    /// in the field while typing and reach deck.toml and the deck only on
+    /// Return or on leaving the key or section, while refused values show
+    /// their reason and write nothing.
     #[gpui::test]
     fn a_plugin_keys_fields_are_edited_in_the_window_and_saved(cx: &mut TestAppContext) {
         let path = scratch_deck("plugin-fields");
@@ -2432,49 +2343,86 @@ mod tests {
                       { "value": "all", "label": "All" },
                       { "value": "wired", "label": "Wired" },
                   ] },
+                { "name": "site", "label": "Site", "type": "text" },
             ] },
         });
         fs::write(folder.join("baredeck.json"), fields.to_string()).expect("write baredeck.json");
         let (app, cx, fake) = open(cx, &path);
-        click("back", cx);
+        click("done", cx);
+        cx.simulate_resize(gpui::size(px(1120.), px(840.)));
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
         click("key 1", cx);
         click("com.example.net.clients", cx);
-        // Short enough that the Settings screen scrolls.
-        cx.simulate_resize(gpui::size(px(1080.), px(560.)));
-        cx.run_until_parked();
 
         // Unset, the default shows as chosen, so clicking it writes
-        // nothing; choosing another writes that.
+        // nothing; choosing another writes that at once.
         click("field key.kind=All", cx);
         assert_eq!(edited_settings(&app, cx).0.get("kind"), None);
         click("field key.kind=Wired", cx);
+        assert_eq!(
+            edited_settings(&app, cx).0.get("kind"),
+            Some(&serde_json::json!("wired"))
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read the deck")
+                .contains(
+                    r#"{ type = "plugin", action = "com.example.net.clients", settings = { kind = "wired" } }"#
+                )
+        );
 
-        // The plugin's settings for all its keys are in its section of the
-        // Settings screen, not in the key panel, which leads there.
+        // Dropping the action a key already has onto it keeps its settings.
+        drag("com.example.net.clients", "key 1", cx);
+        assert_eq!(
+            edited_settings(&app, cx).0.get("kind"),
+            Some(&serde_json::json!("wired"))
+        );
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read the deck")
+                .contains(r#"settings = { kind = "wired" }"#)
+        );
+
+        // A key's own text field: dropping the key's action back onto it
+        // while typing neither finishes nor drops what is typed; leaving the
+        // key for another finishes it.
+        click("field key.site", cx);
+        cx.simulate_input("lab");
+        drag("com.example.net.clients", "key 1", cx);
+        assert!(
+            !fs::read_to_string(&path)
+                .expect("read the deck")
+                .contains("site")
+        );
+        click("key 2", cx);
+        assert!(
+            fs::read_to_string(&path)
+                .expect("read the deck")
+                .contains(r#"settings = { kind = "wired", site = "lab" }"#)
+        );
+
+        // The plugin's settings for all its keys live in its Settings section,
+        // opened from the Settings link in the action list.
         assert!(cx.debug_bounds("field plugin.console").is_none());
-        scroll_down("panel", cx);
         click("settings of com.example.net", cx);
         assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
-        assert_eq!(
-            cx.debug_bounds("section com.example.net")
-                .expect("the plugin's section")
-                .top(),
-            cx.debug_bounds("settings screen")
-                .expect("the Settings screen")
-                .top()
-        );
+        assert!(cx.debug_bounds("section com.example.net").is_some());
+
+        // While typing, the value is in the field only: not in edits, not in
+        // deck.toml, and not sent to the deck.
         click("field plugin.console", cx);
         cx.simulate_input("https://10.0.0.1");
-        let (own, shared) = edited_settings(&app, cx);
-        assert_eq!(own.get("kind"), Some(&serde_json::json!("wired")));
+        assert_eq!(edited_settings(&app, cx).1.get("console"), None);
         assert_eq!(
-            shared.get("console"),
-            Some(&serde_json::json!("https://10.0.0.1"))
+            DeckFile::load(&path)
+                .expect("load the deck")
+                .saved
+                .plugins
+                .get("com.example.net")
+                .and_then(|settings| settings.get("console")),
+            None
         );
-        // A plugin-wide edit reaches the deck only once saved: a console
-        // address being typed is another server on the way.
         assert_eq!(
             fake.borrow_mut()
                 .plugins()
@@ -2483,26 +2431,92 @@ mod tests {
             None
         );
 
-        // A number that can't be used says why and changes nothing.
-        click("field plugin.every", cx);
-        cx.simulate_input("abc");
-        assert!(cx.debug_bounds("error plugin.every").is_some());
-        assert_eq!(edited_settings(&app, cx).1.get("every"), None);
-        cx.simulate_keystrokes("secondary-a");
-        cx.simulate_input("15");
+        // Another app taking the window's activation is not the field losing
+        // focus: what is half typed stays out of deck.toml and the deck.
+        cx.deactivate_window();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
         assert_eq!(
-            edited_settings(&app, cx).1.get("every"),
-            Some(&serde_json::json!(15))
+            DeckFile::load(&path)
+                .expect("load the deck")
+                .saved
+                .plugins
+                .get("com.example.net")
+                .and_then(|settings| settings.get("console")),
+            None
+        );
+        assert_eq!(
+            fake.borrow_mut()
+                .plugins()
+                .get("com.example.net")
+                .and_then(|settings| settings.get("console")),
+            None
+        );
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        // Return commits it to deck.toml and the deck.
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
+                .get("console"),
+            Some(&serde_json::json!("https://10.0.0.1"))
+        );
+        assert_eq!(
+            fake.borrow_mut().plugins()["com.example.net"].get("console"),
+            Some(&serde_json::json!("https://10.0.0.1"))
         );
 
-        click("save", cx);
-        let text = fs::read_to_string(&path).expect("read the deck");
-        assert!(
-            text.contains(
-                r#"{ type = "plugin", action = "com.example.net.clients", settings = { kind = "wired" } }"#
-            ),
-            "{text}"
+        // A number that can't be used says why on commit and writes nothing;
+        // a valid number stays uncommitted until it is finished.
+        click("field plugin.every", cx);
+        cx.simulate_input("abc");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("error plugin.every").is_some());
+        assert_eq!(edited_settings(&app, cx).1.get("every"), None);
+        assert_eq!(
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
+                .get("every"),
+            None
         );
+
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("15");
+        assert_eq!(edited_settings(&app, cx).1.get("every"), None);
+        assert_eq!(
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
+                .get("every"),
+            None
+        );
+        assert_eq!(
+            fake.borrow_mut().plugins()["com.example.net"].get("every"),
+            None
+        );
+
+        // A click elsewhere in the window, here the one bringing it back from
+        // another app on the section already shown, doesn't finish the field;
+        // the field says what it holds isn't saved yet.
+        cx.deactivate_window();
+        click("nav com.example.net", cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("unsaved plugin.every").is_some());
+        assert_eq!(
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
+                .get("every"),
+            None
+        );
+        assert_eq!(
+            fake.borrow_mut().plugins()["com.example.net"].get("every"),
+            None
+        );
+
+        // Leaving the section finishes it: deck.toml and the deck have it.
+        click("nav general", cx);
+        click("nav com.example.net", cx);
+        let text = fs::read_to_string(&path).expect("read the deck");
         assert!(
             text.contains(
                 "[plugins.\"com.example.net\"]\nconsole = \"https://10.0.0.1\"\nevery = 15\n"
@@ -2515,8 +2529,38 @@ mod tests {
             edited_settings(&app, cx).1
         );
         assert_eq!(
-            fake.borrow_mut().plugins()["com.example.net"].get("console"),
-            Some(&serde_json::json!("https://10.0.0.1"))
+            fake.borrow_mut().plugins()["com.example.net"].get("every"),
+            Some(&serde_json::json!(15))
+        );
+
+        // A refused value left behind on Done is dropped, so a change made
+        // outside BareDeck still shows by itself.
+        click("field plugin.every", cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("3");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("error plugin.every").is_some());
+        click("done", cx);
+        let external = fs::read_to_string(&path)
+            .expect("read the deck")
+            .replace("brightness = 60", "brightness = 80");
+        fs::write(&path, &external).expect("edit deck.toml outside BareDeck");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.read_with(
+            cx,
+            |app, _| matches!(&app.screen, Screen::Deck(deck) if deck.edits.brightness == 80),
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "a refused value kept the outside change from showing"
+            );
+            thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            fake.borrow_mut().plugins()["com.example.net"].get("every"),
+            Some(&serde_json::json!(15))
         );
     }
 
@@ -2556,92 +2600,55 @@ mod tests {
         fs::write(folder.join("baredeck.json"), fields.to_string()).expect("write baredeck.json");
     }
 
-    /// Scrolls the element drawn with this debug selector as far down as
-    /// it goes, as the mouse wheel does.
-    fn scroll_down(selector: &'static str, cx: &mut VisualTestContext) {
-        let bounds = cx
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("{selector} is not on the screen"));
-        cx.simulate_event(gpui::ScrollWheelEvent {
-            position: bounds.center(),
-            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-10_000.))),
-            modifiers: Modifiers::none(),
-            touch_phase: gpui::TouchPhase::Moved,
-        });
-        cx.run_until_parked();
-    }
-
-    /// Settings has a section for each installed plugin with settings for
-    /// all its keys, whether or not its keys are on the deck; its fields are
-    /// edits like any other, and Settings beside the plugin in the Plugins
-    /// section brings it into view.
+    /// Settings has a section for each installed plugin whether or not its
+    /// keys are on the deck, and the action list's Settings link opens it.
     #[gpui::test]
     fn a_plugin_has_its_own_settings_section(cx: &mut TestAppContext) {
         let path = scratch_deck("plugin-section");
         install_many(&path);
-        let (app, cx, fake) = open(cx, &path);
-        cx.simulate_resize(gpui::size(px(1080.), px(560.)));
+        let (app, cx, _) = open(cx, &path);
+        cx.simulate_resize(gpui::size(px(1120.), px(840.)));
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
+        click("nav com.example.many", cx);
         assert!(cx.debug_bounds("section com.example.many").is_some());
         assert!(!app.read_with(cx, |app, _| app.keeps_screen()));
 
+        // Typing holds off external reloads until the edit finishes.
         click("field plugin.console", cx);
         cx.simulate_input("https://10.0.0.1");
-        assert!(app.read_with(cx, |app, _| matches!(
-            &app.screen,
-            Screen::Deck(deck) if deck.edits.plugins["com.example.many"].get("console")
-                == Some(&serde_json::json!("https://10.0.0.1"))
-        )));
-        // Unsaved, like any other edit: a change to deck.toml waits, and Save
-        // is the main action.
         assert!(app.read_with(cx, |app, _| app.keeps_screen()));
-
-        let in_use = vec![crate::plugin::InUse {
-            uuid: "com.example.many".into(),
-            name: "Many".into(),
-            condition: Condition::Running { pid: None },
-        }];
-        fake.borrow()
-            ._state
-            .as_ref()
-            .expect("the deck was started")
-            .send_modify(|state| state.in_use = in_use);
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        scroll_down("settings screen", cx);
-        let screen = cx
-            .debug_bounds("settings screen")
-            .expect("the Settings screen");
-        assert!(
-            cx.debug_bounds("section com.example.many")
-                .is_some_and(|section| section.top() < screen.top()),
-            "the section is still in view"
-        );
-        click("plugin settings com.example.many", cx);
+        assert!(!app.read_with(cx, |app, _| app.keeps_screen()));
         assert_eq!(
-            cx.debug_bounds("section com.example.many")
-                .expect("the plugin's section")
-                .top(),
-            screen.top()
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.many"]
+                .get("console"),
+            Some(&serde_json::json!("https://10.0.0.1"))
         );
+
+        click("done", cx);
+        assert!(app.read_with(cx, |app, _| app.page == Page::Deck));
+        click("settings of com.example.many", cx);
+        assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
+        assert!(cx.debug_bounds("section com.example.many").is_some());
     }
 
     /// The deck stays where it is whatever key is selected: a plugin key
-    /// whose panel is taller than the window scrolls the panel, and never
-    /// pushes the deck down or out of the window.
+    /// whose inspector is taller than the area beneath the deck scrolls that
+    /// area by itself and never moves the deck.
     #[gpui::test]
     fn a_tall_key_panel_leaves_the_deck_in_place(cx: &mut TestAppContext) {
         let path = scratch_deck("tall-panel");
         install_many(&path);
         let (app, cx, _) = open(cx, &path);
-        click("back", cx);
+        click("done", cx);
         cx.simulate_resize(gpui::size(px(1080.), px(760.)));
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
 
         click("key 15", cx);
         let empty = cx.debug_bounds("deck").expect("the deck is on the screen");
-        click("Plugin", cx);
         click("com.example.many.show", cx);
         assert!(app.read_with(cx, |app, _| matches!(
             &app.screen,
@@ -2654,6 +2661,118 @@ mod tests {
             "the deck {plugin:?} is outside the window {window:?}"
         );
         assert_eq!(plugin, empty);
+    }
+
+    /// A deck that becomes read-only in the middle of an edit (a rebuild
+    /// links it into the Nix store) drops the edit, which can't be written,
+    /// and shows the file as it now is instead of waiting for a write.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_deck_that_becomes_read_only_mid_edit_shows_the_file(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = scratch_deck("read-only-mid-edit");
+        let (app, cx, _) = open(cx, &path);
+        click("nav stream-deck", cx);
+        let slider = cx
+            .debug_bounds("brightness")
+            .expect("the brightness slider is on the screen");
+        let at = |fraction: f32| {
+            gpui::point(
+                slider.origin.x + slider.size.width * fraction,
+                slider.center().y,
+            )
+        };
+        // Mid-drag: the mouse is down and never released.
+        cx.simulate_mouse_down(at(0.1), MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(at(0.2), MouseButton::Left, Modifiers::none());
+
+        let external = fs::read_to_string(&path)
+            .expect("read the deck")
+            .replace("brightness = 60", "brightness = 80");
+        fs::write(&path, &external).expect("edit deck.toml outside BareDeck");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444))
+            .expect("make deck.toml read-only");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.read_with(cx, |app, _| {
+            matches!(
+                &app.screen,
+                Screen::Deck(deck) if !deck.writable && deck.edits.brightness == 80
+            )
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "the read-only deck kept the unwritten edit instead of the file"
+            );
+            thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(fs::read_to_string(&path).expect("read the deck"), external);
+    }
+
+    /// A write when deck.toml changed on disk writes nothing and offers
+    /// Reload from file, which discards the unwritten edit and loads the file.
+    #[gpui::test]
+    fn a_write_after_external_change_writes_nothing_and_offers_reload(cx: &mut TestAppContext) {
+        let path = scratch_deck("conflict");
+        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
+        fs::write(folder.join("bin/net"), "").expect("write the plugin's program");
+        let manifest = serde_json::json!({
+            "Name": "Network",
+            "Version": "1.0.0",
+            "OS": [{ "Platform": crate::plugin::PLATFORM }],
+            "CodePath": "bin/net",
+            "Actions": [{ "UUID": "com.example.net.clients", "Name": "Clients" }],
+        });
+        fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
+        let (app, cx, _) = open(cx, &path);
+        click("done", cx);
+        cx.simulate_resize(gpui::size(px(1120.), px(840.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+
+        click("key 15", cx);
+        let external = fs::read_to_string(&path)
+            .expect("read the deck")
+            .replace("brightness = 60", "brightness = 80");
+        fs::write(&path, &external).expect("edit deck.toml outside BareDeck");
+
+        // The edit a click on the action makes, in the same update as the
+        // outside write: a simulated click runs the executor between mouse
+        // down and up, where the window could read the outside change first.
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.put_action(14, "com.example.net.clients".to_owned(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).expect("read the deck"), external);
+        assert!(cx.debug_bounds("reload").is_some());
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.screen,
+            Screen::Deck(deck) if deck.conflict
+        )));
+
+        click("reload", cx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.read_with(cx, |app, _| {
+            matches!(
+                &app.screen,
+                Screen::Deck(deck)
+                    if !deck.conflict
+                        && deck.edits.brightness == 80
+                        && same_key(&deck.edits.keys[14], &Key::Empty)
+            )
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "reload did not load the external deck.toml"
+            );
+            thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
     }
 
     /// GitHub as a test plays it: every repository's release holds one
@@ -2780,11 +2899,10 @@ mod tests {
     ) {
         let releases = Arc::new(Releases::new(archive));
         let (app, cx, fake) = open_with(cx, path, Arc::clone(&releases));
-        // Tall enough to show the whole Settings screen, which otherwise
-        // scrolls, with a release's confirmation in it.
-        cx.simulate_resize(gpui::size(px(1200.), px(2400.)));
+        cx.simulate_resize(gpui::size(px(1200.), px(1200.)));
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
+        click("nav install", cx);
         (app, cx, fake, releases)
     }
 
@@ -2837,12 +2955,13 @@ mod tests {
         );
         assert_eq!(plugins_folder(&path), ["com.example.net.sdPlugin"]);
         assert!(folder.join("baredeck-source.json").is_file());
-        // The window lists it, to update, and the deck looks its keys'
-        // plugins up again, without restarting BareDeck.
+        // The window lists it, to update in its Settings section, and the deck
+        // looks its keys' plugins up again, without restarting BareDeck.
         assert!(app.read_with(cx, |app, _| matches!(
             &app.installed,
             Some(Ok(installed)) if installed.iter().any(|plugin| plugin.uuid == "com.example.net" && plugin.source)
         )));
+        click("nav com.example.net", cx);
         assert!(cx.debug_bounds("update com.example.net").is_some());
         assert!(fake.borrow_mut().uses() > used);
     }
@@ -2936,7 +3055,9 @@ mod tests {
         assert_eq!(other_source(&app, cx), None);
         click("cancel install", cx);
 
-        // Update beside it: the latest release of where it came from.
+        // Update in the plugin's own Settings section: the latest release of
+        // where it came from.
+        click("nav com.example.net", cx);
         click("update com.example.net", cx);
         step(&app, cx);
         let (facts, kind) = offered(&app, cx).expect("the update is shown");
@@ -2974,6 +3095,93 @@ mod tests {
         // The deck looks its plugins up again, which has the host start the
         // new version (`host::replaced`).
         assert!(fake.borrow_mut().uses() > used);
+    }
+
+    /// Updating a plugin while one of its plugin-wide fields holds typed text
+    /// neither finishes that text nor loses it, even when the update describes
+    /// the field differently.
+    #[gpui::test]
+    fn an_update_keeps_what_is_typed_in_the_plugins_fields(cx: &mut TestAppContext) {
+        let fields = |label: &str| {
+            serde_json::json!({
+                "plugin": [{ "name": "console", "label": label, "type": "text" }],
+            })
+            .to_string()
+        };
+        let (old, new) = (fields("Console"), fields("Console address"));
+        let path = scratch_deck("install-typed");
+        let (app, cx, _, releases) = open_to_install(
+            cx,
+            &path,
+            good(
+                "1.2.0",
+                &[(
+                    "com.example.net.sdPlugin/baredeck.json",
+                    Entry::File(old.as_bytes()),
+                )],
+            )
+            .expect("archive"),
+        );
+        look_up("github.com/example/net", cx);
+        step(&app, cx);
+        click("install", cx);
+        step(&app, cx);
+        releases.hold(
+            good(
+                "1.3.0",
+                &[(
+                    "com.example.net.sdPlugin/baredeck.json",
+                    Entry::File(new.as_bytes()),
+                )],
+            )
+            .expect("archive"),
+        );
+
+        click("nav com.example.net", cx);
+        click("field plugin.console", cx);
+        cx.simulate_input("https://10.0");
+        click("update com.example.net", cx);
+        step(&app, cx);
+        click("install", cx);
+        step(&app, cx);
+        let done = doing(&app, cx);
+        assert!(done.starts_with("done: Updated Network 1.3.0"), "{done}");
+        assert!(
+            !fs::read_to_string(&path)
+                .expect("read the deck")
+                .contains("console")
+        );
+
+        // The text is still in the field, which Return then finishes.
+        click("field plugin.console", cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
+                .get("console"),
+            Some(&serde_json::json!("https://10.0"))
+        );
+
+        // Closing the window finishes what is typed, and so does Quit.
+        let console = || {
+            DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
+                .get("console")
+                .cloned()
+        };
+        click("field plugin.console", cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("https://10.0.0.2");
+        app.update(cx, |app, cx| app.detach(cx));
+        assert_eq!(console(), Some(serde_json::json!("https://10.0.0.2")));
+
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        click("nav com.example.net", cx);
+        click("field plugin.console", cx);
+        cx.simulate_keystrokes("secondary-a");
+        cx.simulate_input("https://10.0.0.3");
+        app.update(cx, |app, cx| app.quit(cx));
+        assert_eq!(console(), Some(serde_json::json!("https://10.0.0.3")));
     }
 
     #[gpui::test]

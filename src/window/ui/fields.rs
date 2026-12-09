@@ -1,12 +1,11 @@
 //! A plugin's settings as its `baredeck.json` describes them (ADR 0006
-//! decision 6): typed fields for a key's own `settings` in the key panel,
-//! and for the plugin's `[plugins."<uuid>"]` in its own section of the
-//! Settings screen (ADR 0005 decision 3, as amended), which the key panel
-//! points to. Each change is an edit Save writes to deck.toml. A key's own
-//! settings reach the deck at once; the plugin-wide ones only once saved
-//! (`AppView::edited_config`), as they name a server and its key, and a
-//! half-typed address is another server. A plugin without `baredeck.json`
-//! shows a key's settings read-only, as before.
+//! decision 6, ADR 0007): typed fields for a key's own `settings` under the
+//! deck, and for the plugin's `[plugins."<uuid>"]` in its own section of
+//! Settings. Switches, choices and chosen files write deck.toml at once;
+//! text, number and file fields stay in the input while typing and write only
+//! on Return or on leaving the key, section, screen or window, so a half-typed address or path reaches neither
+//! the file nor the deck nor a plugin. A plugin without `baredeck.json` shows
+//! a key's settings read-only.
 
 use gpui::{PathPromptOptions, Subscription};
 use serde_json::{Map, Value};
@@ -14,6 +13,14 @@ use serde_json::{Map, Value};
 use crate::plugin::fields::{Field, Kind};
 
 use super::*;
+
+/// Whether syncing fields from `edits` preserves fields the user is typing in
+/// or resets every field (as after a reload from disk).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SyncFields {
+    KeepDirty,
+    Reset,
+}
 
 /// Where a field's value goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,14 +41,17 @@ impl Target {
     }
 }
 
-/// The input of a text, number or file field, while the panel shows it.
+/// The input of a text, number or file field, while the window may show it.
 pub(super) struct FieldInput {
     target: Target,
     field: Field,
     input: Entity<TextInput>,
-    /// Why what was typed isn't applied, for a number.
+    /// Text was typed that has not been committed yet (or was refused).
+    dirty: bool,
+    /// Why what was typed isn't applied, for a number or file picker error.
     error: Option<String>,
     _typed: Subscription,
+    _confirmed: Subscription,
 }
 
 impl AppView {
@@ -72,9 +82,9 @@ impl AppView {
         }
     }
 
-    /// The text, number and file fields the window shows: the selected
-    /// key's own, in its panel, and every listed plugin's for all its keys,
-    /// on the Settings screen.
+    /// The text, number and file fields the window can show: the selected
+    /// key's own, under the deck, and every listed plugin's for all its keys,
+    /// in Settings.
     fn typed_fields(&self) -> Vec<(Target, Field)> {
         let Screen::Deck(deck) = &self.screen else {
             return Vec::new();
@@ -122,73 +132,61 @@ impl AppView {
             .collect()
     }
 
-    /// The listed plugins the Settings screen has a section for, in the
-    /// list's order.
-    pub(super) fn plugin_sections(&self, edits: &Edits) -> Vec<&plugin::Installed> {
-        let Some(Ok(installed)) = &self.installed else {
-            return Vec::new();
-        };
-        installed
+    /// Whether any text, number or file field holds typed text that has not
+    /// been written yet. A file picker's error alone is not an edit.
+    pub(super) fn has_unwritten_field(&self) -> bool {
+        self.field_inputs.iter().any(|input| input.dirty)
+    }
+
+    /// Commits every field that holds uncommitted typed text, as when leaving
+    /// a section, screen, key or window. A value the field refuses is then
+    /// dropped and the field shows what deck.toml holds again, as a key's
+    /// field does when another key is selected: nothing is left waiting
+    /// where the user no longer sees it.
+    pub(in crate::window) fn commit_dirty_fields(&mut self, cx: &mut Context<Self>) {
+        let pending: Vec<(Target, Field)> = self
+            .field_inputs
             .iter()
-            .filter(|plugin| has_section(plugin, edits))
-            .collect()
+            .filter(|input| input.dirty)
+            .map(|input| (input.target.clone(), input.field.clone()))
+            .collect();
+        for (target, field) in pending {
+            self.commit_field(&target, &field, cx);
+        }
+        if self.field_inputs.iter().any(|input| input.dirty) {
+            self.show_fields(SyncFields::Reset, cx);
+            self.show_pending(cx);
+        }
     }
 
-    /// The Settings screen's section for each plugin with settings for all
-    /// its keys, titled with its name, whether or not its keys are on the
-    /// deck; each found in tests as `section <uuid>`.
-    pub(super) fn render_plugin_settings(
-        &self,
-        deck: &DeckScreen,
-        availability: Availability,
-        cx: &mut Context<Self>,
-    ) -> Vec<gpui::Stateful<gpui::Div>> {
-        let none = Map::new();
-        self.plugin_sections(&deck.edits)
-            .into_iter()
-            .map(|plugin| {
-                let target = Target::Plugin(plugin.uuid.clone());
-                let shared = deck.edits.plugins.get(&plugin.uuid).unwrap_or(&none);
-                let body = match &plugin.fields {
-                    Some(Err(reason)) => div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(text(13., RED).line_height(relative(1.5)).child(format!(
-                            "{}'s baredeck.json can't be used: {reason}.",
-                            plugin.name
-                        )))
-                        .when(!shared.is_empty(), |this| {
-                            this.child(self.render_fields(
-                                &target,
-                                &[],
-                                shared,
-                                Availability::Disabled,
-                                cx,
-                            ))
-                        }),
-                    Some(Ok(fields)) => {
-                        self.render_fields(&target, &fields.plugin, shared, availability, cx)
-                    }
-                    None => self.render_fields(&target, &[], shared, availability, cx),
-                };
-                let selector = format!("section {}", plugin.uuid);
-                div()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector)
-                    .flex()
-                    .flex_col()
-                    .child(section(&plugin.name, body))
-            })
-            .collect()
-    }
-
-    /// Makes the inputs of the fields the panel shows now, keeping the ones
-    /// it showed already, and puts what the edits hold in each. Called
-    /// whenever the selected key, its action, the plugin list or the edits
-    /// as a whole change, so text typed for one key never reaches another.
-    pub(super) fn show_fields(&mut self, cx: &mut Context<Self>) {
+    /// Makes the inputs of the fields the window shows now, keeping the ones
+    /// it showed already, and puts what the edits hold in each (leaving
+    /// dirty inputs untouched unless `SyncFields::Reset`).
+    pub(super) fn show_fields(&mut self, sync: SyncFields, cx: &mut Context<Self>) {
         let wanted = self.typed_fields();
+        // What is typed in a field whose description changed (a plugin update
+        // while its section shows) but whose target and name stay: the input
+        // is made again for the new description, keeping the typed text.
+        let carried: Vec<(Target, String, String)> = self
+            .field_inputs
+            .iter()
+            .filter(|input| {
+                input.dirty
+                    && !wanted
+                        .iter()
+                        .any(|(target, field)| *target == input.target && *field == input.field)
+                    && wanted.iter().any(|(target, field)| {
+                        *target == input.target && field.name == input.field.name
+                    })
+            })
+            .map(|input| {
+                (
+                    input.target.clone(),
+                    input.field.name.clone(),
+                    input.input.read(cx).text().to_owned(),
+                )
+            })
+            .collect();
         self.field_inputs.retain(|input| {
             wanted
                 .iter()
@@ -213,13 +211,31 @@ impl AppView {
                 let text = entity.read(cx).text().to_owned();
                 app.field_typed(&typed_target, &typed_field, text, cx);
             });
+            let (confirmed_target, confirmed_field) = (target.clone(), field.clone());
+            let confirmed = cx.subscribe(&entity, move |app, _, _: &input::Confirmed, cx| {
+                app.commit_field(&confirmed_target, &confirmed_field, cx);
+            });
             self.field_inputs.push(FieldInput {
                 target,
                 field,
                 input: entity,
+                dirty: false,
                 error: None,
                 _typed: typed,
+                _confirmed: confirmed,
             });
+        }
+        if sync != SyncFields::Reset {
+            for (target, name, text) in carried {
+                if let Some(input) = self
+                    .field_inputs
+                    .iter_mut()
+                    .find(|input| input.target == target && input.field.name == name)
+                {
+                    input.dirty = true;
+                    input.input.update(cx, |field, cx| field.set_text(text, cx));
+                }
+            }
         }
         let texts: Vec<String> = self
             .field_inputs
@@ -232,13 +248,16 @@ impl AppView {
             })
             .collect();
         for (input, text) in self.field_inputs.iter_mut().zip(texts) {
-            input.error = None;
-            input.input.update(cx, |field, cx| field.set_text(text, cx));
+            if sync == SyncFields::Reset || (!input.dirty && input.error.is_none()) {
+                input.dirty = false;
+                input.error = None;
+                input.input.update(cx, |field, cx| field.set_text(text, cx));
+            }
         }
     }
 
-    /// Text typed into a field's input: an edit, unless it is a number
-    /// that can't be used, which says why under the field instead.
+    /// Text typed into a field's input: kept in the field only, reaching
+    /// neither `edits` nor the deck nor `deck.toml` until it is finished.
     fn field_typed(
         &mut self,
         target: &Target,
@@ -246,27 +265,83 @@ impl AppView {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        let value = match field.kind {
-            Kind::Number { min, max } => number(&text, min, max),
-            _ => Ok((!text.is_empty()).then_some(Value::String(text))),
-        };
+        let saved = self
+            .settings_of(target)
+            .and_then(|settings| settings.get(&field.name))
+            .map(shown)
+            .unwrap_or_default();
+        let dirty = text != saved;
         if let Some(input) = self
             .field_inputs
             .iter_mut()
             .find(|input| input.target == *target && input.field.name == field.name)
         {
-            input.error = value.as_ref().err().cloned();
+            input.dirty = dirty;
+            input.error = None;
         }
-        match value {
-            Ok(value) => self.set_setting(target, &field.name, value, cx),
-            Err(_) => cx.notify(),
+        if !dirty {
+            self.show_pending(cx);
+        }
+        cx.notify();
+    }
+
+    /// Return in a text, number or file field, or leaving its key, section,
+    /// screen or window: validates and, if accepted, writes the setting to
+    /// `deck.toml` at once. Focus moving within the window commits nothing:
+    /// GPUI reports focus loss when the window merely deactivates, misses it
+    /// on the click that brings the window back, and a replaced window
+    /// looks like one, and a half-typed address must never be sent on.
+    fn commit_field(&mut self, target: &Target, field: &Field, cx: &mut Context<Self>) {
+        if !self.deck().is_some_and(|deck| deck.writable) {
+            // Read-only now: the typed value can't be written and is dropped.
+            self.write_edits(None, cx);
+            return;
+        }
+        let Some(text) = self
+            .field_inputs
+            .iter()
+            .find(|input| input.target == *target && input.field.name == field.name)
+            .map(|input| input.input.read(cx).text().to_owned())
+        else {
+            return;
+        };
+        let parsed = match field.kind {
+            Kind::Number { min, max } => number(&text, min, max),
+            _ => Ok((!text.is_empty()).then_some(Value::String(text))),
+        };
+        match parsed {
+            Ok(value) => {
+                let normalized = value.as_ref().map(shown).unwrap_or_default();
+                if let Some(input) = self
+                    .field_inputs
+                    .iter_mut()
+                    .find(|input| input.target == *target && input.field.name == field.name)
+                {
+                    input.dirty = false;
+                    input.error = None;
+                    input
+                        .input
+                        .update(cx, |field, cx| field.set_text(normalized, cx));
+                }
+                self.commit_setting(target, &field.name, value, cx);
+            }
+            Err(reason) => {
+                if let Some(input) = self
+                    .field_inputs
+                    .iter_mut()
+                    .find(|input| input.target == *target && input.field.name == field.name)
+                {
+                    input.dirty = true;
+                    input.error = Some(reason);
+                }
+                cx.notify();
+            }
         }
     }
 
-    /// Sets or, with `None`, removes setting `name` of `target`: an edit
-    /// Save writes. A key's setting reaches the deck at once; a plugin-wide
-    /// one only once saved.
-    fn set_setting(
+    /// Sets or, with `None`, removes setting `name` of `target`, and writes
+    /// `deck.toml` at once through the shared save path.
+    fn commit_setting(
         &mut self,
         target: &Target,
         name: &str,
@@ -287,6 +362,8 @@ impl AppView {
             Target::Plugin(uuid) => deck.edits.plugins.entry(uuid.clone()).or_default(),
         };
         if settings.get(name) == value.as_ref() {
+            self.show_pending(cx);
+            cx.notify();
             return;
         }
         match value {
@@ -297,18 +374,15 @@ impl AppView {
                 settings.remove(name);
             }
         }
-        deck.notice = None;
-        match target {
-            Target::Key { .. } => self.use_edits(cx),
-            // The deck's config holds the saved ones, so it has not changed.
-            Target::Plugin(_) => self.show_status(),
-        }
-        cx.notify();
+        self.write_edits(None, cx);
     }
 
     /// Choose…, beside a file field: the system's file picker, whose path
-    /// goes into the field.
+    /// goes into the field and writes `deck.toml` at once.
     fn choose_file(&mut self, target: Target, name: String, cx: &mut Context<Self>) {
+        if !self.deck().is_some_and(|deck| deck.writable) {
+            return;
+        }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -353,12 +427,13 @@ impl AppView {
                     .iter_mut()
                     .find(|input| input.target == target && input.field.name == name)
                 {
+                    input.dirty = false;
                     input.error = None;
                     input
                         .input
                         .update(cx, |field, cx| field.set_text(path.clone(), cx));
                 }
-                app.set_setting(&target, &name, Some(Value::String(path)), cx);
+                app.commit_setting(&target, &name, Some(Value::String(path)), cx);
             });
         })
         .detach();
@@ -375,11 +450,46 @@ impl AppView {
         }
     }
 
-    /// The selected plugin key's settings: the fields its plugin's
+    /// One plugin's plugin-wide settings card for its Settings section, when
+    /// it has plugin fields, a broken `baredeck.json`, or settings already in
+    /// `[plugins."<uuid>"]`.
+    pub(super) fn render_plugin_fields(
+        &self,
+        plugin: &plugin::Installed,
+        deck: &DeckScreen,
+        availability: Availability,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        if !has_plugin_settings(plugin, &deck.edits) {
+            return None;
+        }
+        let none = Map::new();
+        let target = Target::Plugin(plugin.uuid.clone());
+        let shared = deck.edits.plugins.get(&plugin.uuid).unwrap_or(&none);
+        let body = match &plugin.fields {
+            Some(Err(reason)) => div()
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(text(13., RED).line_height(relative(1.5)).child(format!(
+                    "{}'s baredeck.json can't be used: {reason}.",
+                    plugin.name
+                )))
+                .when(!shared.is_empty(), |this| {
+                    this.child(self.render_fields(&target, &[], shared, Availability::Disabled, cx))
+                }),
+            Some(Ok(fields)) => {
+                self.render_fields(&target, &fields.plugin, shared, availability, cx)
+            }
+            None => self.render_fields(&target, &[], shared, availability, cx),
+        };
+        Some(section("Settings", body))
+    }
+
+    /// The selected plugin key's own settings: the fields its plugin's
     /// `baredeck.json` describes for this key, with any other settings
-    /// read-only beneath them, and a way to the plugin's section of the
-    /// Settings screen, which holds its settings for all its keys; or,
-    /// without that file, every setting read-only. `None` for other keys.
+    /// read-only beneath them; or, without that file, every setting read-only.
+    /// `None` for other keys.
     pub(super) fn render_key_settings(
         &self,
         deck: &DeckScreen,
@@ -389,11 +499,11 @@ impl AppView {
         let Key::Plugin { action, settings } = &deck.edits.keys[index] else {
             return None;
         };
-        let (plugin, fields) = match self
+        let fields = match self
             .plugin_of(action)
             .and_then(|plugin| Some((plugin, plugin.fields.as_ref()?)))
         {
-            Some((plugin, Ok(fields))) => (plugin, fields),
+            Some((_, Ok(fields))) => fields,
             Some((plugin, Err(reason))) => {
                 return Some(read_only(settings).child(
                     text(13., RED).line_height(relative(1.5)).child(format!(
@@ -414,42 +524,10 @@ impl AppView {
             action: action.clone(),
         };
         let own = fields.actions.get(action).map_or(&[][..], Vec::as_slice);
-        let this_key = section(
+        Some(section(
             "This key",
             self.render_fields(&key, own, settings, availability, cx),
-        );
-        let all_keys = has_section(plugin, &deck.edits).then(|| {
-            let uuid = plugin.uuid.clone();
-            div()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(8.))
-                .child(text(13., MUTED).line_height(relative(1.5)).child(format!(
-                    "{}'s settings for all its keys are in Settings.",
-                    plugin.name
-                )))
-                .child(
-                    button(
-                        format!("settings of {uuid}"),
-                        &format!("{} settings", plugin.name),
-                        Emphasis::Secondary,
-                    )
-                    .on_click(cx.listener(
-                        move |app, _: &ClickEvent, _, cx| {
-                            app.show_plugin_settings(uuid.clone(), cx)
-                        },
-                    )),
-                )
-        });
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .child(this_key)
-                .children(all_keys),
-        )
+        ))
     }
 
     /// One group's fields, then the settings it holds that no field
@@ -575,7 +653,7 @@ impl AppView {
                 .debug_selector(move || selector)
                 .when(enabled, |this| {
                     this.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                        app.set_setting(&target, &name, Some(Value::Bool(!on)), cx)
+                        app.commit_setting(&target, &name, Some(Value::Bool(!on)), cx)
                     }))
                 })
                 .into_any_element()
@@ -599,7 +677,7 @@ impl AppView {
                         let (target, name, value) =
                             (target.clone(), field.name.clone(), choice.value.clone());
                         pill = pill.on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
-                            app.set_setting(&target, &name, Some(value.clone()), cx)
+                            app.commit_setting(&target, &name, Some(value.clone()), cx)
                         }));
                     }
                     row = row.child(pill);
@@ -631,6 +709,17 @@ impl AppView {
                 .debug_selector(move || selector)
                 .child(error)
         });
+        // Typed but not saved: only Return, or leaving the key or section,
+        // writes it.
+        let unsaved = input
+            .filter(|input| input.dirty && input.error.is_none())
+            .map(|_| {
+                let selector = format!("unsaved {id}");
+                text(12., AMBER)
+                    .line_height(relative(1.4))
+                    .debug_selector(move || selector)
+                    .child("Not saved yet. Press Return to save it.")
+            });
         div()
             .flex()
             .flex_col()
@@ -645,15 +734,16 @@ impl AppView {
                     .child(help.clone())
             }))
             .children(note.map(|note| text(12., MUTED).line_height(relative(1.4)).child(note)))
+            .children(unsaved)
             .children(error)
     }
 }
 
-/// Whether the Settings screen has a section for `plugin`: its
+/// Whether `plugin`'s Settings section shows a Settings card: its
 /// `baredeck.json` describes settings for all its keys, or can't be used,
 /// or `edits` hold some for it, which show read-only where no field
 /// describes them.
-fn has_section(plugin: &plugin::Installed, edits: &Edits) -> bool {
+fn has_plugin_settings(plugin: &plugin::Installed, edits: &Edits) -> bool {
     let held = edits
         .plugins
         .get(&plugin.uuid)

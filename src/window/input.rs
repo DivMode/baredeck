@@ -38,6 +38,7 @@ actions!(
         Paste,
         Cut,
         Copy,
+        Confirm,
     ]
 );
 
@@ -60,11 +61,15 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-x", Cut, context),
         KeyBinding::new("home", Home, context),
         KeyBinding::new("end", End, context),
+        KeyBinding::new("enter", Confirm, context),
     ]
 }
 
 /// Sent after every change made by typing, pasting, cutting or deleting.
 pub struct Changed;
+
+/// Sent when Return is pressed in the field.
+pub struct Confirmed;
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -79,6 +84,7 @@ pub struct TextInput {
 }
 
 impl EventEmitter<Changed> for TextInput {}
+impl EventEmitter<Confirmed> for TextInput {}
 
 impl TextInput {
     pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
@@ -203,6 +209,10 @@ impl TextInput {
             ));
             self.replace_text_in_range(None, "", window, cx)
         }
+    }
+
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(Confirmed);
     }
 
     fn move_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -635,6 +645,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::confirm))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
