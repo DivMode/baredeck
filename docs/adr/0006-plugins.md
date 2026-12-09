@@ -490,7 +490,9 @@ There were four ways to add integrations without growing the core:
         its keys is on the deck. Amended: UniFi's Integration API has no
         push channel an API key can open, so the UniFi plugin polls only the
         feeds its visible keys show: clients every 15 s, throughput every
-        5 s, the device list and the gateway's statistics every 30 s, and a
+        second (the console refreshes its WAN rates about every 5 s, so a
+        1 s poll shows each refresh within a second), the device list and
+        the gateway's statistics every 30 s, and a
         failed request again after 5 s, doubling to 60 s. A console whose
         device list doesn't mark the gateway (a UCG Industrial on Network
         11.1.61) is asked for its `stat/device-basic` list as well, only
@@ -541,7 +543,10 @@ There were four ways to add integrations without growing the core:
     thread; the plugin itself used 0.00 s of CPU and 3.2 MB;
   - the UniFi plugin polling a console (a fake one, over real TLS) used at
     most 10 ms of CPU a minute and a 2.6 MB footprint, whether the console
-    answered or not;
+    answered or not, at the 5 s WAN poll with text faces. At the 1 s WAN
+    poll with SVG faces (0.2.0), against a real console with all four keys
+    shown, it used 40 ms a minute and 2.1 MB, and BareDeck 0.22 s a minute
+    (0.12 s with 0.1.1), most of the difference drawing each changed face;
   - the Grafana plugin with one firing-count key, answered every 30 s by a
     local server, used under 10 ms of CPU a minute and a 3.3 MB footprint,
     after 60 ms to start, most of it reading the system's trust store,

@@ -1,4 +1,4 @@
-//! Why a key can't show its figure: a short label for the key and the
+//! Why a key can't show its figure: a few words for the key and the
 //! detail for the log.
 
 use std::fmt;
@@ -41,9 +41,9 @@ impl Failure {
         )
     }
 
-    /// The key's face: the plugin's name over the problem.
-    pub fn face(&self) -> String {
-        let problem = match self {
+    /// The problem in a few words, for the key's face (face.rs).
+    pub fn problem(&self) -> String {
+        match self {
             Self::NoConsole => "NO CONSOLE".to_owned(),
             Self::BadConsole(_) => "BAD CONSOLE".to_owned(),
             Self::BadSetting(_) => "BAD SETTING".to_owned(),
@@ -55,8 +55,7 @@ impl Failure {
             Self::NoGateway => "NO GATEWAY".to_owned(),
             Self::Status(status) => format!("HTTP {status}"),
             Self::BadReply(_) => "BAD REPLY".to_owned(),
-        };
-        format!("UniFi\n{problem}")
+        }
     }
 }
 

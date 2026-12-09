@@ -21,7 +21,7 @@ use tokio::{
 use crate::{
     api::{self, ChosenSite, Console},
     config::{Config, KeyReader},
-    face::{self, Data, Results},
+    face::{self, Brand, Data, Results},
     failure::Failure,
     schedule::{self, Feed, Key, Record, Schedule},
     tls::{Fingerprint, Pin},
@@ -46,9 +46,9 @@ pub enum Event {
     Globals(Map<String, Value>),
 }
 
-/// Where faces and saved settings go: the OpenAction host.
+/// Where faces, as SVG images, and saved settings go: the OpenAction host.
 pub trait Host: Send + 'static {
-    fn show(&mut self, context: &str, text: &str) -> impl Future<Output = ()> + Send;
+    fn show(&mut self, context: &str, svg: &str) -> impl Future<Output = ()> + Send;
     fn save_globals(&mut self, globals: &Map<String, Value>) -> impl Future<Output = ()> + Send;
 }
 
@@ -159,8 +159,14 @@ impl<H: Host> Poller<H> {
                     Some(Value::Object(pins)) => pins.clone(),
                     _ => Map::new(),
                 };
-                if config != self.config {
-                    self.reconfigure(config).await;
+                match (&config, &self.config) {
+                    // Only the look changed: the faces are redrawn from
+                    // what is known, with no new requests.
+                    (Some(Ok(new)), Some(Ok(old))) if new.same_console(old) => {
+                        self.config = config;
+                    }
+                    _ if config != self.config => self.reconfigure(config).await,
+                    _ => {}
                 }
             }
         }
@@ -363,24 +369,25 @@ impl<H: Host> Poller<H> {
 
     /// Gives each key its face, when it changed.
     async fn show(&mut self) {
-        let setup = match &self.config {
-            Some(Err(failure)) => Some(failure),
-            _ => None,
+        let (setup, brand) = match &self.config {
+            Some(Err(failure)) => (Some(failure), Brand::default()),
+            Some(Ok(config)) => (None, config.brand),
+            None => (None, Brand::default()),
         };
         let mut changed = Vec::new();
         for (context, key) in &self.keys {
-            let text = if self.config.is_none() {
-                face::WAITING.to_owned()
+            let face = if self.config.is_none() {
+                face::waiting(brand)
             } else {
-                face::face(*key, setup, &self.results)
+                face::face(*key, setup, &self.results, brand)
             };
-            if self.shown.get(context) != Some(&text) {
-                changed.push((context.clone(), text));
+            if self.shown.get(context) != Some(&face) {
+                changed.push((context.clone(), face));
             }
         }
-        for (context, text) in changed {
-            self.host.show(&context, &text).await;
-            self.shown.insert(context, text);
+        for (context, face) in changed {
+            self.host.show(&context, &face).await;
+            self.shown.insert(context, face);
         }
     }
 }
@@ -523,7 +530,8 @@ mod tests {
     /// What the poller sent the host.
     #[derive(Debug, PartialEq)]
     enum Sent {
-        Title(String, String),
+        /// The image's text, as read from the top (face::tests::read).
+        Image(String, String),
         Globals(Map<String, Value>),
     }
 
@@ -540,8 +548,8 @@ mod tests {
     }
 
     impl Host for Recorder {
-        async fn show(&mut self, context: &str, text: &str) {
-            self.record(Sent::Title(context.to_owned(), text.to_owned()));
+        async fn show(&mut self, context: &str, svg: &str) {
+            self.record(Sent::Image(context.to_owned(), face::tests::read(svg)));
         }
 
         async fn save_globals(&mut self, globals: &Map<String, Value>) {
@@ -665,8 +673,8 @@ mod tests {
         }
     }
 
-    fn title(context: &str, text: &str) -> Sent {
-        Sent::Title(context.to_owned(), text.to_owned())
+    fn image(context: &str, text: &str) -> Sent {
+        Sent::Image(context.to_owned(), text.to_owned())
     }
 
     /// `{"pins": {origin: fingerprint, ...}}`.
@@ -693,7 +701,7 @@ mod tests {
         })?;
         assert_eq!(
             plugin.sent(2).await?,
-            [title("a", "UniFi"), title("b", "UniFi")]
+            [image("a", "UniFi Waiting"), image("b", "UniFi Waiting")]
         );
         plugin.quiet().await?;
 
@@ -704,8 +712,8 @@ mod tests {
             plugin.sent(3).await?,
             [
                 Sent::Globals(pins(&[(&plugin.console, plugin.certified.fingerprint())])),
-                title("a", "17\nwired"),
-                title("b", "1 OFFLINE\n2/3\ndevices"),
+                image("a", "WIRED CLIENTS 17"),
+                image("b", "DEVICES 2/3 online 1 OFFLINE"),
             ]
         );
         assert_eq!(
@@ -769,9 +777,9 @@ mod tests {
         assert_eq!(
             plugin.sent(3).await?,
             [
-                title("a", "UniFi"),
+                image("a", "UniFi Waiting"),
                 Sent::Globals(pins(&[first])),
-                title("a", "1 OFFLINE\n2/3\ndevices"),
+                image("a", "DEVICES 2/3 online 1 OFFLINE"),
             ]
         );
 
@@ -787,11 +795,53 @@ mod tests {
         assert_eq!(
             plugin.sent(3).await?,
             [
-                title("a", "UniFi"),
+                image("a", "UniFi Waiting"),
                 Sent::Globals(pins(&[first, (&second, certified.fingerprint())])),
-                title("a", "1 OFFLINE\n2/3\ndevices"),
+                image("a", "DEVICES 2/3 online 1 OFFLINE"),
             ]
         );
+        Ok(())
+    }
+
+    /// Turning `show_brand` on or off redraws every key at once, from the
+    /// figures it has, without asking the console again.
+    #[tokio::test(start_paused = true)]
+    async fn the_unifi_tag_comes_and_goes_with_its_switch() -> Result<()> {
+        let mut plugin = plugin("brand").await?;
+        plugin.send(Event::Appear {
+            context: "a".into(),
+            key: Key::Devices,
+        })?;
+        plugin.send(Event::Globals(plugin.globals.clone()))?;
+        let pinned = pins(&[(&plugin.console, plugin.certified.fingerprint())]);
+        assert_eq!(
+            plugin.sent(3).await?,
+            [
+                image("a", "UniFi Waiting"),
+                Sent::Globals(pinned.clone()),
+                image("a", "DEVICES 2/3 online 1 OFFLINE"),
+            ]
+        );
+        plugin.requests(3).await?;
+        plugin.quiet().await?;
+
+        let mut globals = plugin.globals.clone();
+        globals.extend(pinned);
+        globals.insert("show_brand".to_owned(), Value::Bool(true));
+        plugin.send(Event::Globals(globals.clone()))?;
+        assert_eq!(
+            plugin.sent(1).await?,
+            [image("a", "UNIFI DEVICES 2/3 online 1 OFFLINE")]
+        );
+        plugin.quiet().await?;
+
+        globals.insert("show_brand".to_owned(), Value::Bool(false));
+        plugin.send(Event::Globals(globals))?;
+        assert_eq!(
+            plugin.sent(1).await?,
+            [image("a", "DEVICES 2/3 online 1 OFFLINE")]
+        );
+        plugin.quiet().await?;
         Ok(())
     }
 
@@ -813,7 +863,7 @@ mod tests {
         assert_eq!(
             plugin.sent(2).await?,
             [
-                title("a", "UniFi"),
+                image("a", "UniFi Waiting"),
                 Sent::Globals(pins(&[(&plugin.console, plugin.certified.fingerprint())])),
             ]
         );
@@ -831,7 +881,7 @@ mod tests {
         })?;
         assert_eq!(
             plugin.sent(2).await?,
-            [title("a", "UniFi"), title("a", "UniFi\nNO KEY")]
+            [image("a", "UniFi Waiting"), image("a", "UniFi NO KEY")]
         );
         plugin.quiet().await?;
 
@@ -840,7 +890,7 @@ mod tests {
             context: "a".into(),
         })?;
         let sent = plugin.sent(2).await?;
-        assert_eq!(sent.last(), Some(&title("a", "42\nclients")));
+        assert_eq!(sent.last(), Some(&image("a", "CLIENTS 42")));
         Ok(())
     }
 
@@ -960,14 +1010,14 @@ mod tests {
             context: "a".into(),
             key: Key::Gateway,
         })?;
-        assert_eq!(plugin.sent(1).await?, [title("a", "UniFi")]);
+        assert_eq!(plugin.sent(1).await?, [image("a", "UniFi Waiting")]);
 
         plugin.send(Event::Globals(plugin.globals.clone()))?;
         assert_eq!(
             plugin.sent(2).await?,
             [
                 Sent::Globals(pins(&[(&plugin.console, plugin.certified.fingerprint())])),
-                title("a", "Online\nCPU 12%\nMEM 49%"),
+                image("a", "GATEWAY Online CPU 12% MEM 49%"),
             ]
         );
         assert_eq!(

@@ -27,6 +27,13 @@
       "type": "text",
       "placeholder": "AB:CD:…",
       "help": "Pins the console's certificate: its SHA-256 fingerprint. Leave it empty to trust the certificate the plugin meets first."
+    },
+    {
+      "name": "show_brand",
+      "label": "Show the UniFi tag",
+      "type": "switch",
+      "default": false,
+      "help": "Puts a small UNIFI tag at the top of each UniFi key. The blue bar marks them either way."
     }
   ],
   "actions": {

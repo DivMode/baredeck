@@ -599,7 +599,7 @@ the window can't update a plugin that a key is using: quit BareDeck and run
 [`plugins/unifi`](plugins/unifi) is a plugin, `com.divmode.unifi`, that shows
 a UniFi Network console's status through its local Network Integration API. It
 asks only while one of its keys is on the deck, and only for what those keys
-show: the clients every 15 seconds, the WAN rate every 5, the gateway and
+show: the clients every 15 seconds, the WAN rate every second, the gateway and
 devices every 30. A press fetches that key's figure at once. To find the
 gateway, the plugin looks for a device carrying the Integration API's
 `gateway` feature and, on consoles whose device list omits it, matches the MAC
@@ -608,14 +608,16 @@ small request, made only while the gateway isn't known: once on a console
 that has one, and with every device poll on a site that has none. It speaks the
 protocol OpenDeck uses, but it has no property inspector, so its settings
 come only from BareDeck's `deck.toml`: edited there, or in the window through
-its `baredeck.json`.
+its `baredeck.json`. Each key is drawn as a panel with a UniFi-blue bar along
+its top and what it shows (WAN, GATEWAY, CLIENTS, DEVICES) as its heading, so
+it reads as the network's, not the computer's.
 
 | Action | Shows |
 | --- | --- |
 | `com.divmode.unifi.clients` | Connected clients; `settings = { kind = "wired" }` or `"wireless"` counts one kind (default `"all"`) |
 | `com.divmode.unifi.throughput` | The gateway's WAN download and upload rate, in bits per second |
 | `com.divmode.unifi.gateway` | The gateway's state, CPU and memory use |
-| `com.divmode.unifi.devices` | Adopted devices online out of the total, led by how many the console cannot reach |
+| `com.divmode.unifi.devices` | Adopted devices online out of the total, then how many the console cannot reach, if any |
 
 It comes with `BareDeck.app`, the Homebrew formula and the release archives
 (see [Plugins that come with BareDeck](#plugins-that-come-with-baredeck)).
@@ -644,6 +646,9 @@ api_key_file = "~/.config/baredeck/unifi-key"
 # site = "default"
 # Optional: the SHA-256 fingerprint the console's certificate must have.
 # certificate = "AB:CD:…"
+# Optional: a small UNIFI tag at the top of each key; the blue bar marks
+# them either way.
+# show_brand = true
 ```
 
 Create the key in UniFi Network under Settings → Control Plane →

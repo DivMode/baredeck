@@ -892,8 +892,8 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(
-            refused.map(|failure| failure.face()),
-            Some("UniFi\nCERT CHANGED".to_owned())
+            refused.map(|failure| failure.problem()),
+            Some("CERT CHANGED".to_owned())
         );
         Ok(())
     }
