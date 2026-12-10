@@ -41,7 +41,10 @@ jobs:
         run: just clippy
       - name: Test
         run: just test
+      # No release ships for Windows, so its clippy and tests are enough there:
+      # a release build is the slowest step on the slowest runner.
       - name: Build
+        if: runner.os != 'Windows'
         run: cargo build --release --locked --workspace
 
   # Compiles nothing, and deny.toml already covers every target platform, so

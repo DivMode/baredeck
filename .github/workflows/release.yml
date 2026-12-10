@@ -9,11 +9,15 @@ name: release
 #
 # A pull request that changes this file, the macOS app, its signature check
 # or dependencies, or a plugin's manifest builds the binaries without releasing.
+# So does such a change landing on main: a tag's run can restore only the
+# caches its own tag or main saved, so main's run keeps the compiled
+# dependencies warm for the next release. (GitHub does not evaluate path
+# filters for tag pushes, so every `v*` tag still runs.)
 on:
   push:
     tags: ["v*"]
-  pull_request:
-    paths:
+    branches: [main]
+    paths: &release-paths
       [
         ".github/workflows/release.yml",
         "macos/**",
@@ -22,6 +26,8 @@ on:
         "assets/icon.svg",
         "plugins/*/manifest.json",
       ]
+  pull_request:
+    paths: *release-paths
 
 permissions:
   contents: read
@@ -29,6 +35,14 @@ permissions:
 env:
   TAG: ${{ github.ref_name }}
   GH_TOKEN: ${{ github.token }}
+  # What `file` says of a program built for each target.
+  EXECUTABLES: >-
+    {
+      "aarch64-apple-darwin": "Mach-O 64-bit executable arm64",
+      "x86_64-apple-darwin": "Mach-O 64-bit executable x86_64",
+      "x86_64-unknown-linux-gnu": "ELF 64-bit LSB .*, x86-64",
+      "aarch64-unknown-linux-gnu": "ELF 64-bit LSB .*, ARM aarch64"
+    }
 
 jobs:
   draft:
@@ -47,41 +61,42 @@ jobs:
 
   binaries:
     needs: draft
-    # Runs on pull requests too, where `draft` is skipped.
+    # Runs on pull requests and main too, where `draft` is skipped.
     if: ${{ !failure() && !cancelled() }}
-    name: ${{ matrix.target }}
+    name: ${{ join(matrix.targets, ' + ') }}
     strategy:
       fail-fast: false
-      # code_path: the manifest field naming a plugin's program on this
-      # system (CodePath when it is missing). executable: what `file` says
-      # of a program built for the target.
+      # targets: what this runner builds. Both macOS targets build on one
+      # Apple silicon runner, so a release waits for one macOS runner, not
+      # two. code_path: the manifest field naming a plugin's program on this
+      # system (CodePath when it is missing).
       matrix:
         include:
           - os: macos-latest
-            target: aarch64-apple-darwin
+            targets: [aarch64-apple-darwin, x86_64-apple-darwin]
             code_path: CodePathMac
-            executable: "Mach-O 64-bit executable arm64"
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            code_path: CodePathMac
-            executable: "Mach-O 64-bit executable x86_64"
           - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: [x86_64-unknown-linux-gnu]
             code_path: CodePathLin
-            executable: "ELF 64-bit LSB .*, x86-64"
           - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+            targets: [aarch64-unknown-linux-gnu]
             code_path: CodePathLin
-            executable: "ELF 64-bit LSB .*, ARM aarch64"
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
+    env:
+      TARGETS: ${{ join(matrix.targets, ' ') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-          targets: ${{ matrix.target }}
+          targets: ${{ join(matrix.targets, ',') }}
+      # The compiled dependencies, saved by main's runs and restored by a
+      # tag's, so a release compiles only the workspace's own crates.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ join(matrix.targets, '-') }}
       # Same list as ci.yml. Ubuntu 22.04 keeps the glibc the binary needs at 2.35.
       - name: Linux libraries
         if: runner.os == 'Linux'
@@ -95,35 +110,39 @@ jobs:
         run: brew install librsvg
       # BareDeck and the first-party plugins in plugins/ (ADR 0006 decision 7).
       - name: Build
-        run: cargo build --release --locked --workspace --target ${{ matrix.target }}
-      # Each plugin's folder as it is installed: its manifest, baredeck.json
-      # and imgs/ when it has them, and its program at the manifest's code
-      # path, which names the program cargo built for it.
+        run: |
+          targets=()
+          for target in $TARGETS; do targets+=(--target "$target"); done
+          cargo build --release --locked --workspace "${targets[@]}"
+      # Each plugin's folder as it is installed, for each target: its
+      # manifest, baredeck.json and imgs/ when it has them, and its program
+      # at the manifest's code path, which names the program cargo built for it.
       - name: Plugin folders
         run: |
-          plugins="$RUNNER_TEMP/plugins"
-          mkdir "$plugins"
-          for manifest in plugins/*/manifest.json; do
-            source=$(dirname "$manifest")
-            # This step reads only the code path for the system; a plugin
-            # that chooses its program another way would ship a folder
-            # BareDeck can't run, which the check below couldn't see.
-            if jq -e 'has("CodePaths")' "$manifest" > /dev/null || compgen -G "$source/manifest.*.json" > /dev/null; then
-              echo "$source uses CodePaths or a manifest.<os>.json overlay, which this step can't package yet"
-              exit 1
-            fi
-            uuid=$(jq -er .UUID "$manifest")
-            code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$manifest")
-            folder="$plugins/$uuid.sdPlugin"
-            mkdir -p "$folder/$(dirname "$code")"
-            cp "$manifest" "$folder/"
-            if [[ -f "$source/baredeck.json" ]]; then cp "$source/baredeck.json" "$folder/"; fi
-            if [[ -d "$source/imgs" ]]; then cp -R "$source/imgs" "$folder/"; fi
-            cp LICENSE-MIT LICENSE-APACHE "$folder/"
-            cp -R LICENSES "$folder/"
-            cp "target/${{ matrix.target }}/release/$(basename "$code")" "$folder/$code"
+          for target in $TARGETS; do
+            plugins="$RUNNER_TEMP/plugins/$target"
+            mkdir -p "$plugins"
+            for manifest in plugins/*/manifest.json; do
+              source=$(dirname "$manifest")
+              # This step reads only the code path for the system; a plugin
+              # that chooses its program another way would ship a folder
+              # BareDeck can't run, which the check below couldn't see.
+              if jq -e 'has("CodePaths")' "$manifest" > /dev/null || compgen -G "$source/manifest.*.json" > /dev/null; then
+                echo "$source uses CodePaths or a manifest.<os>.json overlay, which this step can't package yet"
+                exit 1
+              fi
+              uuid=$(jq -er .UUID "$manifest")
+              code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$manifest")
+              folder="$plugins/$uuid.sdPlugin"
+              mkdir -p "$folder/$(dirname "$code")"
+              cp "$manifest" "$folder/"
+              if [[ -f "$source/baredeck.json" ]]; then cp "$source/baredeck.json" "$folder/"; fi
+              if [[ -d "$source/imgs" ]]; then cp -R "$source/imgs" "$folder/"; fi
+              cp LICENSE-MIT LICENSE-APACHE "$folder/"
+              cp -R LICENSES "$folder/"
+              cp "target/$target/release/$(basename "$code")" "$folder/$code"
+            done
           done
-          echo "PLUGINS=$plugins" >> "$GITHUB_ENV"
       # Each plugin's folder also goes on the release by itself, as
       # <UUID>-<target>.streamDeckPlugin, for `cargo install` users and
       # OpenDeck: a zip whose one top-level entry is <UUID>.sdPlugin/, as
@@ -135,9 +154,12 @@ jobs:
         run: |
           files="$RUNNER_TEMP/plugin-files"
           mkdir "$files"
-          for folder in "$PLUGINS"/*.sdPlugin; do
-            uuid=$(basename "$folder" .sdPlugin)
-            (cd "$PLUGINS" && zip -q -r -X "$files/$uuid-${{ matrix.target }}.streamDeckPlugin" "$uuid.sdPlugin")
+          for target in $TARGETS; do
+            plugins="$RUNNER_TEMP/plugins/$target"
+            for folder in "$plugins"/*.sdPlugin; do
+              uuid=$(basename "$folder" .sdPlugin)
+              (cd "$plugins" && zip -q -r -X "$files/$uuid-$target.streamDeckPlugin" "$uuid.sdPlugin")
+            done
           done
           echo "PLUGIN_FILES=$files" >> "$GITHUB_ENV"
       # On macOS the program ships as BareDeck.app; the command is its
@@ -152,18 +174,16 @@ jobs:
       # plugins' programs, inside the app, are signed with it first, so the
       # app's signature seals them signed. On Linux the plugins are beside
       # the binary; on macOS they are only inside the app, which installs
-      # them from there.
+      # them from there. Each target's archive is <PREFIX>-<target>.tar.gz.
       - name: Package
         env:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
         run: |
-          name="baredeck-${TAG#v}-${{ matrix.target }}"
-          [[ "$TAG" == v* ]] || name="baredeck-pr-${{ matrix.target }}"
-          binary="target/${{ matrix.target }}/release/baredeck"
-          mkdir "$name"
+          prefix="baredeck-${TAG#v}"
+          [[ "$TAG" == v* ]] || prefix="baredeck-pr"
+          echo "PREFIX=$prefix" >> "$GITHUB_ENV"
           if [[ "$RUNNER_OS" == macOS ]]; then
-            macos/bundle.sh "$binary" "$name" "$PLUGINS"
             keychain="$RUNNER_TEMP/signing.keychain-db"
             keychain_password=$(openssl rand -hex 16)
             security create-keychain -p "$keychain_password" "$keychain"
@@ -175,91 +195,106 @@ jobs:
             # codesign finds identities only in keychains on the search list.
             security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
             security find-identity -p codesigning "$keychain"
-            find "$name/BareDeck.app/Contents/Resources/plugins" -type f -perm -u+x \
-              -exec codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C {} +
-            codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C "$name/BareDeck.app"
-            security delete-keychain "$keychain"
-            codesign --verify --strict "$name/BareDeck.app"
-            codesign -d -r- "$name/BareDeck.app" 2>&1 | grep -F 'designated => identifier "io.github.divmode.baredeck" and certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
-            # The app refuses to run without that signature (src/signature.rs),
-            # so the signed app must run. Only the runner's own architecture runs here.
-            if [[ "${{ matrix.target }}" == aarch64-* ]]; then
-              "$name/BareDeck.app/Contents/MacOS/baredeck" --version
-            fi
-          else
-            cp "$binary" "$name/"
-            cp -R "$PLUGINS" "$name/plugins"
           fi
-          cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
-          cp -R LICENSES "$name/"
-          tar -czf "$name.tar.gz" "$name"
-          echo "NAME=$name" >> "$GITHUB_ENV"
-          echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
-      # Proves the layout from the archive itself: every first-party plugin's
-      # folder, with its manifest and its program, executable and built for
-      # this target, and on macOS signed with the app's identity inside an
-      # app whose signature still verifies.
-      - name: Check the plugins in the archive
-        run: |
-          check="$RUNNER_TEMP/check"
-          mkdir "$check"
-          tar -xzf "$ARCHIVE" -C "$check"
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            app="$check/$NAME/BareDeck.app"
-            installed="$app/Contents/Resources/plugins"
-            codesign --verify --strict "$app"
-          else
-            installed="$check/$NAME/plugins"
-          fi
-          for manifest in plugins/*/manifest.json; do
-            uuid=$(jq -er .UUID "$manifest")
-            folder="$installed/$uuid.sdPlugin"
-            code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
-            program="$folder/$code"
-            test -x "$program" || { echo "$program is missing or not executable"; exit 1; }
-            description=$(file -b "$program")
-            echo "$program: $description"
-            grep -Eq "^${{ matrix.executable }}" <<< "$description" || { echo "$program is not built for ${{ matrix.target }}"; exit 1; }
+          for target in $TARGETS; do
+            name="$prefix-$target"
+            binary="target/$target/release/baredeck"
+            plugins="$RUNNER_TEMP/plugins/$target"
+            mkdir "$name"
             if [[ "$RUNNER_OS" == macOS ]]; then
-              codesign --verify --strict "$program"
-              codesign -d -r- "$program" 2>&1 | grep -F 'certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
+              macos/bundle.sh "$binary" "$name" "$plugins"
+              find "$name/BareDeck.app/Contents/Resources/plugins" -type f -perm -u+x \
+                -exec codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C {} +
+              codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C "$name/BareDeck.app"
+              codesign --verify --strict "$name/BareDeck.app"
+              codesign -d -r- "$name/BareDeck.app" 2>&1 | grep -F 'designated => identifier "io.github.divmode.baredeck" and certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
+              # The app refuses to run without that signature (src/signature.rs),
+              # so the signed app must run. Only the runner's own architecture runs here.
+              if [[ "$target" == aarch64-* ]]; then
+                "$name/BareDeck.app/Contents/MacOS/baredeck" --version
+              fi
+            else
+              cp "$binary" "$name/"
+              cp -R "$plugins" "$name/plugins"
             fi
+            cp README.md LICENSE-MIT LICENSE-APACHE "$name/"
+            cp -R LICENSES "$name/"
+            tar -czf "$name.tar.gz" "$name"
+          done
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            security delete-keychain "$keychain"
+          fi
+      # Proves the layout from each archive itself: every first-party
+      # plugin's folder, with its manifest and its program, executable and
+      # built for that target, and on macOS signed with the app's identity
+      # inside an app whose signature still verifies.
+      - name: Check the plugins in the archives
+        run: |
+          for target in $TARGETS; do
+            name="$PREFIX-$target"
+            executable=$(jq -er --arg target "$target" '.[$target]' <<< "$EXECUTABLES")
+            check="$RUNNER_TEMP/check/$target"
+            mkdir -p "$check"
+            tar -xzf "$name.tar.gz" -C "$check"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              app="$check/$name/BareDeck.app"
+              installed="$app/Contents/Resources/plugins"
+              codesign --verify --strict "$app"
+            else
+              installed="$check/$name/plugins"
+            fi
+            for manifest in plugins/*/manifest.json; do
+              uuid=$(jq -er .UUID "$manifest")
+              folder="$installed/$uuid.sdPlugin"
+              code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
+              program="$folder/$code"
+              test -x "$program" || { echo "$program is missing or not executable"; exit 1; }
+              description=$(file -b "$program")
+              echo "$program: $description"
+              grep -Eq "^$executable" <<< "$description" || { echo "$program is not built for $target"; exit 1; }
+              if [[ "$RUNNER_OS" == macOS ]]; then
+                codesign --verify --strict "$program"
+                codesign -d -r- "$program" 2>&1 | grep -F 'certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
+              fi
+            done
           done
       # The same from each .streamDeckPlugin, unzipped as an installer
       # would: its one top-level entry is the folder named for the plugin,
       # whose manifest has that UUID and whose program is executable and
-      # built for this target.
+      # built for its target.
       - name: Check the plugin files
         run: |
-          check="$RUNNER_TEMP/check-files"
-          mkdir "$check"
-          for manifest in plugins/*/manifest.json; do
-            uuid=$(jq -er .UUID "$manifest")
-            file="$PLUGIN_FILES/$uuid-${{ matrix.target }}.streamDeckPlugin"
-            unzipped="$check/$uuid"
-            mkdir "$unzipped"
-            unzip -q "$file" -d "$unzipped"
-            top=$(ls -A "$unzipped")
-            test "$top" = "$uuid.sdPlugin" || { echo "$file holds $top, where it should hold only $uuid.sdPlugin"; exit 1; }
-            folder="$unzipped/$uuid.sdPlugin"
-            declared=$(jq -er .UUID "$folder/manifest.json")
-            test "$declared" = "$uuid" || { echo "$file's manifest has the UUID $declared, not $uuid"; exit 1; }
-            code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
-            program="$folder/$code"
-            test -x "$program" || { echo "$file: $code is missing or not executable"; exit 1; }
-            description=$(file -b "$program")
-            echo "$file: $code: $description"
-            grep -Eq "^${{ matrix.executable }}" <<< "$description" || { echo "$file: $code is not built for ${{ matrix.target }}"; exit 1; }
+          for target in $TARGETS; do
+            executable=$(jq -er --arg target "$target" '.[$target]' <<< "$EXECUTABLES")
+            for manifest in plugins/*/manifest.json; do
+              uuid=$(jq -er .UUID "$manifest")
+              file="$PLUGIN_FILES/$uuid-$target.streamDeckPlugin"
+              unzipped="$RUNNER_TEMP/check-files/$target/$uuid"
+              mkdir -p "$unzipped"
+              unzip -q "$file" -d "$unzipped"
+              top=$(ls -A "$unzipped")
+              test "$top" = "$uuid.sdPlugin" || { echo "$file holds $top, where it should hold only $uuid.sdPlugin"; exit 1; }
+              folder="$unzipped/$uuid.sdPlugin"
+              declared=$(jq -er .UUID "$folder/manifest.json")
+              test "$declared" = "$uuid" || { echo "$file's manifest has the UUID $declared, not $uuid"; exit 1; }
+              code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
+              program="$folder/$code"
+              test -x "$program" || { echo "$file: $code is missing or not executable"; exit 1; }
+              description=$(file -b "$program")
+              echo "$file: $code: $description"
+              grep -Eq "^$executable" <<< "$description" || { echo "$file: $code is not built for $target"; exit 1; }
+            done
           done
       - name: Upload to the draft release
         if: startsWith(github.ref, 'refs/tags/v')
-        run: gh release upload "$TAG" "$ARCHIVE" "$PLUGIN_FILES"/*.streamDeckPlugin
+        run: gh release upload "$TAG" "$PREFIX"-*.tar.gz "$PLUGIN_FILES"/*.streamDeckPlugin
 
   # crates.io installs resolve dependencies afresh unless the user passes
-  # --locked: check that such an install still builds on Linux.
+  # --locked: check that such an install still builds on Linux. Only the
+  # crates.io publish waits for it; the GitHub release does not.
   unlocked:
     needs: draft
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -275,7 +310,7 @@ jobs:
         run: cargo install --path . --root "$RUNNER_TEMP/unlocked"
 
   publish-release:
-    needs: [binaries, unlocked]
+    needs: binaries
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -289,7 +324,7 @@ jobs:
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false
 
   crates-io:
-    needs: publish-release
+    needs: [publish-release, unlocked]
     runs-on: macos-latest
     environment: release
     permissions:
