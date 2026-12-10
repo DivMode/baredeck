@@ -15,7 +15,7 @@ use skrifa::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
-use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, Windows};
+use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, Weekly, Windows};
 
 /// BareDeck's one font, the core's own copy.
 const INTER: &[u8] = include_bytes!("../../../assets/Inter-Bold.ttf");
@@ -263,10 +263,11 @@ impl Renderer {
 
     /// A limits key: the provider's five-hour and weekly windows, or its
     /// weekly window alone when it shows no five-hour one, in the provider's
-    /// brand colour. The binding window, the one with less left (the weekly
-    /// one on a tie, as it resets later), has its label in the brand colour
-    /// and its reset shown. A figure at or below 35% left warns in its own
-    /// colour.
+    /// brand colour. The binding window, the fresh one with less left (the
+    /// weekly one on a tie, as it resets later), has its label in the brand
+    /// colour. A figure at or below 35% left warns in its own colour; a spent
+    /// window shows, in its figure's place, when it comes back. The weekly
+    /// reset shows at the bottom, as it says how fast the week can be spent.
     fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
@@ -284,31 +285,53 @@ impl Renderer {
             vec![("WK", weekly, 44)]
         };
         let binding = match (five_hour, weekly) {
-            (Some(five_hour), Some(weekly)) if five_hour.left < weekly.left => 0,
+            // A five-hour window goes stale at its reset, while the weekly one
+            // is still good: the fresh one binds first.
+            (Some(five_hour), Some(weekly))
+                if (five_hour.stale, five_hour.left) < (weekly.stale, weekly.left) =>
+            {
+                0
+            }
             (Some(_), None) => 0,
             _ => rows.len() - 1,
         };
-        let stale = rows
-            .iter()
-            .any(|(_, window, _)| window.is_some_and(|w| w.stale));
-        let reset = rows[binding].1.and_then(|window| window.reset_date.clone());
+        // A spent window's reset, when the window is fresh and reports one.
+        fn comes_back(window: &Weekly) -> Option<&str> {
+            (window.left == 0 && !window.stale)
+                .then_some(window.reset_date.as_deref())
+                .flatten()
+        }
         for (index, (label, window, baseline)) in rows.into_iter().enumerate() {
             let label_color = if index == binding { accent } else { MUTED };
             self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
-            let figure =
-                window.map_or_else(|| "–".to_owned(), |window| format!("{}%", window.left));
-            let figure_color = match window.map(|window| window.left) {
-                _ if stale => MUTED,
-                Some(0..=15) => RED,
-                Some(16..=35) => AMBER,
-                _ => TEXT,
+            let (figure, figure_color) = match window {
+                None => ("–".to_owned(), TEXT),
+                Some(window) if window.stale => (format!("{}%", window.left), MUTED),
+                Some(window) => match comes_back(window) {
+                    Some(reset) => (format!("↻ {reset}"), RED),
+                    None => (
+                        format!("{}%", window.left),
+                        match window.left {
+                            0..=15 => RED,
+                            16..=35 => AMBER,
+                            _ => TEXT,
+                        },
+                    ),
+                },
             };
             self.text(tile, &figure, 17.0, (47, baseline), 42.0, figure_color);
         }
-        if stale {
-            self.text(tile, "STALE", 9.0, (36, 65), 64.0, MUTED);
-        } else if let Some(reset) = reset {
-            self.text(tile, &format!("↻ {reset}"), 10.0, (36, 65), 64.0, TEXT);
+        match weekly {
+            Some(weekly) if weekly.stale => {
+                self.text(tile, "STALE", 9.0, (36, 65), 64.0, MUTED);
+            }
+            // A spent weekly window already shows its reset in its row.
+            Some(weekly) if comes_back(weekly).is_none() => {
+                if let Some(reset) = &weekly.reset_date {
+                    self.text(tile, &format!("↻ {reset}"), 10.0, (36, 65), 64.0, TEXT);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -514,10 +537,7 @@ mod tests {
     use anyhow::Context;
 
     use super::*;
-    use crate::{
-        controls::{Badge, ControlFace, Cue, Icon, ReviewFace, ULTRATHINK_COLORS},
-        state::Weekly,
-    };
+    use crate::controls::{Badge, ControlFace, Cue, Icon, ReviewFace, ULTRATHINK_COLORS};
 
     /// A control face: `icon` and `label`, with nothing else shown.
     fn control(icon: Icon, label: &str) -> ControlFace {
@@ -851,6 +871,26 @@ mod tests {
                         weekly(0, Some("14:42"), false),
                         weekly(64, Some("Dec 8"), false),
                     ),
+                ),
+            ),
+            // A five-hour window past its reset goes stale until the next
+            // check; the weekly one keeps its figure and its date.
+            (
+                "limits-codex-5h-stale",
+                Face::Limits(
+                    Provider::Codex,
+                    limits(
+                        weekly(0, Some("14:42"), true),
+                        weekly(64, Some("Dec 8"), false),
+                    ),
+                ),
+            ),
+            // A spent weekly window shows its date in its row, not twice.
+            (
+                "limits-claude-spent",
+                Face::Limits(
+                    Provider::ClaudeAgent,
+                    limits(None, weekly(0, Some("Dec 8"), false)),
                 ),
             ),
             (
