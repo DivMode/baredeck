@@ -358,12 +358,13 @@ A `com.divmode.t3code.weekly` key shows a provider's usage limits
 provider's name in its brand colour (Claude orange, Codex white, Gemini purple,
 from Gemini's gradient, kept clear of the UniFi keys' blue) over the share left of
 its five-hour window (**5H**) and of its weekly window (**WK**). Claude's key
-shows its weekly window alone. The window with less left is the binding one:
-its label takes the brand colour and its reset shows beneath, the local time of
-day for the five-hour window and the date for the weekly one, so a spent
-five-hour window says when it comes back. A figure turns amber at 35% left and
-red at 15%. A window the provider does not report reads **–**. Model-specific
-windows (Claude's Sonnet or Fable weekly) are not shown.
+shows its weekly window alone. Each window's reset shows on the line under it,
+the local time of day for the five-hour window and the date for the weekly
+one, so a spent window says when it comes back. The window with less left is
+the binding one: its label takes the brand colour and its reset is white, the
+other's grey. A figure turns amber at 35% left and red at 15%. A window the
+provider does not report reads **–**. Model-specific windows (Claude's Sonnet
+or Fable weekly) are not shown.
 
 When the provider cannot run or its limits cannot be read, the key says why
 instead, first match wins. A provider that cannot run shows even if a hub
@@ -378,7 +379,9 @@ still reports fresh numbers for it:
 | **NO ACCESS** | With no fresh figure left, T3 Code needs usage access to read the limits. |
 
 A provider is fine when any enabled instance is installed, ready or in warning,
-and signed in. An old figure alone reads **STALE**.
+and signed in. A window whose reading is old, or whose reset has passed since,
+greys its figure and reads **STALE** under it until T3 Code checks again; a
+fresh window, if there is one, binds.
 
 An `"antigravity"` key shows Antigravity's Gemini models, which T3 Code reads
 with `agy usage` (T3 Code 0.1.14 or newer, Antigravity 1.5.22 or newer, and
@@ -789,7 +792,7 @@ connects to T3 Code only while one of its keys is on the deck.
 | `com.divmode.t3code.unseen` | How many finished threads you have not looked at yet, and the newest one's title. Press to open it in T3 Code. |
 | `com.divmode.t3code.urgent` | The thread that needs you most: an approval, a question, a failure or a finished run, blinking while it waits on you. Press to open it in T3 Code. |
 | `com.divmode.t3code.overview` | Working, needs, new and failed thread counts on one key; the needs quadrant blinks while any thread waits on you. |
-| `com.divmode.t3code.weekly` | The share of a provider's five-hour and weekly usage left (Claude: weekly only) and when the binding one resets: `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models). Press to refresh the limits ([Usage limit keys](#usage-limit-keys)). |
+| `com.divmode.t3code.weekly` | The share of a provider's five-hour and weekly usage left (Claude: weekly only) and when each resets: `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models). Press to refresh the limits ([Usage limit keys](#usage-limit-keys)). |
 | `com.divmode.t3code.new` | Starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
 | `com.divmode.t3code.model` | Shows and cycles the selected thread's model. |
 | `com.divmode.t3code.effort` | Shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |

@@ -263,36 +263,40 @@ impl Renderer {
 
     /// A limits key: the provider's five-hour and weekly windows, or its
     /// weekly window alone when it shows no five-hour one, in the provider's
-    /// brand colour. The binding window, the one with less left (the weekly
-    /// one on a tie, as it resets later), has its label in the brand colour
-    /// and its reset shown. A figure at or below 35% left warns in its own
-    /// colour.
+    /// brand colour, each with its own reset on the line under it. The
+    /// binding window, the fresh one with less left (the weekly one on a tie,
+    /// as it resets later), has its label in the brand colour and its reset in
+    /// full white. A figure at or below 35% left warns in its own colour.
     fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
-        self.text(tile, provider_label(provider), 10.0, (36, 15), 64.0, accent);
+        self.text(tile, provider_label(provider), 10.0, (36, 14), 64.0, accent);
         let Some(windows) = windows else {
             self.text(tile, "No data", 12.0, (36, 43), 64.0, TEXT);
             self.text(tile, "LIMITS", 9.0, (36, 61), 64.0, MUTED);
             return;
         };
         let (five_hour, weekly) = (windows.five_hour.as_ref(), windows.weekly.as_ref());
-        // Each row: its label, its window, its baseline.
+        // Each row: its label, its window, the baseline of its figure.
         let rows = if provider.shows_five_hour() {
-            vec![("5H", five_hour, 35), ("WK", weekly, 52)]
+            vec![("5H", five_hour, 31), ("WK", weekly, 56)]
         } else {
-            vec![("WK", weekly, 44)]
+            vec![("WK", weekly, 42)]
         };
         let binding = match (five_hour, weekly) {
-            (Some(five_hour), Some(weekly)) if five_hour.left < weekly.left => 0,
+            // A stale window has usually just reset, so a fresh one binds first.
+            (Some(five_hour), Some(weekly))
+                if (five_hour.stale, five_hour.left) < (weekly.stale, weekly.left) =>
+            {
+                0
+            }
             (Some(_), None) => 0,
             _ => rows.len() - 1,
         };
-        let stale = rows
-            .iter()
-            .any(|(_, window, _)| window.is_some_and(|w| w.stale));
-        let reset = rows[binding].1.and_then(|window| window.reset_date.clone());
         for (index, (label, window, baseline)) in rows.into_iter().enumerate() {
+            // A five-hour window goes stale at its reset while the weekly one
+            // is still good, so each row is greyed on its own.
+            let stale = window.is_some_and(|window| window.stale);
             let label_color = if index == binding { accent } else { MUTED };
             self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
             let figure =
@@ -304,11 +308,13 @@ impl Renderer {
                 _ => TEXT,
             };
             self.text(tile, &figure, 17.0, (47, baseline), 42.0, figure_color);
-        }
-        if stale {
-            self.text(tile, "STALE", 9.0, (36, 65), 64.0, MUTED);
-        } else if let Some(reset) = reset {
-            self.text(tile, &format!("↻ {reset}"), 10.0, (36, 65), 64.0, TEXT);
+            let under = (36, baseline + 11);
+            if stale {
+                self.text(tile, "STALE", 9.0, under, 64.0, MUTED);
+            } else if let Some(reset) = window.and_then(|window| window.reset_date.as_deref()) {
+                let reset_color = if index == binding { TEXT } else { MUTED };
+                self.text(tile, &format!("↻ {reset}"), 9.0, under, 64.0, reset_color);
+            }
         }
     }
 
@@ -849,6 +855,18 @@ mod tests {
                     Provider::Codex,
                     limits(
                         weekly(0, Some("14:42"), false),
+                        weekly(64, Some("Dec 8"), false),
+                    ),
+                ),
+            ),
+            // A five-hour window past its reset goes stale until the next
+            // check; the weekly one keeps its figure and its date.
+            (
+                "limits-codex-5h-stale",
+                Face::Limits(
+                    Provider::Codex,
+                    limits(
+                        weekly(0, Some("14:42"), true),
                         weekly(64, Some("Dec 8"), false),
                     ),
                 ),
