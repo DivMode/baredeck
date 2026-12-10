@@ -36,8 +36,9 @@ const RED: Rgb = [255, 129, 137];
 const CLAUDE: Rgb = [217, 119, 87];
 /// OpenAI's brand is monochrome: Codex is white.
 const CODEX: Rgb = [255, 255, 255];
-/// The Gemini wordmark's blue (#4893FC).
-const GEMINI: Rgb = [72, 147, 252];
+/// The purple of Gemini's own gradient (#9B72CB): its blue sits too close to
+/// the UniFi keys' blue.
+const GEMINI: Rgb = [155, 114, 203];
 
 /// The embedded Inter, read in place from its bytes: a glyph's outline is
 /// read only while it is drawn.
@@ -260,11 +261,12 @@ impl Renderer {
         Ok(tile)
     }
 
-    /// A limits key: the provider's five-hour and weekly windows, in the
-    /// provider's brand colour. The binding window, the one with less left
-    /// (the weekly one on a tie, as it resets later), has its label in the
-    /// brand colour and its reset shown. A figure at or below 35% left warns
-    /// in its own colour.
+    /// A limits key: the provider's five-hour and weekly windows, or its
+    /// weekly window alone when it shows no five-hour one, in the provider's
+    /// brand colour. The binding window, the one with less left (the weekly
+    /// one on a tie, as it resets later), has its label in the brand colour
+    /// and its reset shown. A figure at or below 35% left warns in its own
+    /// colour.
     fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
@@ -274,19 +276,23 @@ impl Renderer {
             self.text(tile, "LIMITS", 9.0, (36, 61), 64.0, MUTED);
             return;
         };
-        let rows = [
-            ("5H", windows.five_hour.as_ref()),
-            ("WK", windows.weekly.as_ref()),
-        ];
-        let binding = match (rows[0].1, rows[1].1) {
+        let (five_hour, weekly) = (windows.five_hour.as_ref(), windows.weekly.as_ref());
+        // Each row: its label, its window, its baseline.
+        let rows = if provider.shows_five_hour() {
+            vec![("5H", five_hour, 35), ("WK", weekly, 52)]
+        } else {
+            vec![("WK", weekly, 44)]
+        };
+        let binding = match (five_hour, weekly) {
             (Some(five_hour), Some(weekly)) if five_hour.left < weekly.left => 0,
             (Some(_), None) => 0,
-            _ => 1,
+            _ => rows.len() - 1,
         };
         let stale = rows
             .iter()
-            .any(|(_, window)| window.is_some_and(|w| w.stale));
-        for (index, ((label, window), baseline)) in rows.into_iter().zip([35, 52]).enumerate() {
+            .any(|(_, window, _)| window.is_some_and(|w| w.stale));
+        let reset = rows[binding].1.and_then(|window| window.reset_date.clone());
+        for (index, (label, window, baseline)) in rows.into_iter().enumerate() {
             let label_color = if index == binding { accent } else { MUTED };
             self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
             let figure =
@@ -301,10 +307,7 @@ impl Renderer {
         }
         if stale {
             self.text(tile, "STALE", 9.0, (36, 65), 64.0, MUTED);
-        } else if let Some(reset) = rows[binding]
-            .1
-            .and_then(|window| window.reset_date.as_ref())
-        {
+        } else if let Some(reset) = reset {
             self.text(tile, &format!("↻ {reset}"), 10.0, (36, 65), 64.0, TEXT);
         }
     }
@@ -809,8 +812,9 @@ mod tests {
                     failed: 0,
                 },
             ),
-            // Each provider in its brand colour, with both windows: the weekly
-            // one binds in the first two, the five-hour one in the third.
+            // Each provider in its brand colour: Codex with both windows and
+            // the weekly one binding, Claude with its weekly window alone, and
+            // Gemini with both and the five-hour one binding.
             (
                 "limits-codex",
                 Face::Limits(
@@ -825,10 +829,7 @@ mod tests {
                 "limits-claude",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(
-                        weekly(94, Some("14:42"), false),
-                        weekly(28, Some("Dec 8"), false),
-                    ),
+                    limits(None, weekly(28, Some("Dec 8"), false)),
                 ),
             ),
             (
@@ -852,22 +853,11 @@ mod tests {
                     ),
                 ),
             ),
-            // Claude without a five-hour window, as T3 Code sends it while none is running.
-            (
-                "limits-claude-no-5h",
-                Face::Limits(
-                    Provider::ClaudeAgent,
-                    limits(None, weekly(22, Some("Dec 8"), false)),
-                ),
-            ),
             (
                 "limits-claude-stale",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(
-                        weekly(94, Some("14:42"), true),
-                        weekly(64, Some("Dec 8"), false),
-                    ),
+                    limits(None, weekly(64, Some("Dec 8"), true)),
                 ),
             ),
             (

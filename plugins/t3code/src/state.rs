@@ -40,6 +40,15 @@ pub enum Provider {
     Antigravity,
 }
 
+impl Provider {
+    /// Whether the key shows a five-hour window beside the weekly one.
+    /// Claude's key shows its weekly window alone: Anthropic reports no
+    /// five-hour window for some accounts, and the key never shows one.
+    pub fn shows_five_hour(self) -> bool {
+        self != Self::ClaudeAgent
+    }
+}
+
 /// What a send key sends (the core's `config::SendTemplate`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -89,7 +98,8 @@ pub struct Weekly {
     pub stale: bool,
 }
 
-/// A provider's five-hour and weekly windows.
+/// A provider's five-hour and weekly windows. A provider that does not
+/// show a five-hour window ([`Provider::shows_five_hour`]) has none.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Windows {
     pub five_hour: Option<Weekly>,
@@ -633,16 +643,13 @@ impl Account<'_> {
 }
 
 // T3 Code (MIT), packages/shared/src/usageLimits.ts, the plan capacities:
-// Codex's apply to its five-hour and weekly windows, Claude's published
-// multipliers to its five-hour (session) window only.
+// Codex's apply to its five-hour and weekly windows. Claude's published
+// multipliers apply to its five-hour window only, which its key does not show.
 fn capacity(driver: &str, kind: &str, plan: &str) -> Option<f64> {
     match (driver, kind, plan) {
-        ("codex", "session" | "weekly", "ChatGPT Plus Subscription")
-        | ("claudeAgent", "session", "Pro") => Some(1.0),
-        ("codex", "session" | "weekly", "ChatGPT Pro 100 Subscription")
-        | ("claudeAgent", "session", "Max") => Some(5.0),
-        ("codex", "session" | "weekly", "ChatGPT Pro 200 Subscription")
-        | ("claudeAgent", "session", "Ultra") => Some(20.0),
+        ("codex", "session" | "weekly", "ChatGPT Plus Subscription") => Some(1.0),
+        ("codex", "session" | "weekly", "ChatGPT Pro 100 Subscription") => Some(5.0),
+        ("codex", "session" | "weekly", "ChatGPT Pro 200 Subscription") => Some(20.0),
         _ => None,
     }
 }
@@ -650,10 +657,11 @@ fn capacity(driver: &str, kind: &str, plan: &str) -> Option<f64> {
 // T3 Code (MIT), packages/shared/src/usageLimits.ts. The limit of every model
 // in one window of `driver`, pooled across accounts: `kind` is "session" for
 // the five-hour window and "weekly" for the weekly one. T3 Code reports Codex's
-// five-hour window as `primary`, Claude's as `five_hour` and its weekly one as
-// `seven_day`, apart from model-named windows such as `seven_day_fable`, and
-// `agy usage` meters the Gemini models in windows whose IDs start `gemini-`,
-// apart from Claude and GPT's `3p-` ones.
+// five-hour window as `primary` and Claude's weekly one as `seven_day`, apart
+// from model-named windows such as `seven_day_fable`; Claude's `five_hour`
+// window is never read, as its key does not show one
+// ([`Provider::shows_five_hour`]). `agy usage` meters the Gemini models in
+// windows whose IDs start `gemini-`, apart from Claude and GPT's `3p-` ones.
 fn window(
     config: &ServerConfig,
     driver: &str,
@@ -663,10 +671,9 @@ fn window(
     pooled(config, driver, now, |window| {
         window.kind == kind
             && window.model_ids.is_none()
-            && match (driver, kind) {
-                ("claudeAgent", "session") => window.id == "five_hour",
-                ("claudeAgent", _) => matches!(window.id.as_str(), "seven_day" | "weekly"),
-                ("antigravity", _) => window.id.starts_with("gemini-"),
+            && match driver {
+                "claudeAgent" => matches!(window.id.as_str(), "seven_day" | "weekly"),
+                "antigravity" => window.id.starts_with("gemini-"),
                 _ => true,
             }
     })
@@ -1721,7 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_and_claude_show_their_five_hour_and_weekly_windows() -> Result<()> {
+    fn codex_shows_its_five_hour_and_weekly_windows_and_claude_its_weekly_one() -> Result<()> {
         const NOW: &str = "2026-12-03T13:10:00.000Z";
         let face = |driver: Provider, edit: &dyn Fn(&mut Value)| -> Result<Face> {
             let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
@@ -1776,7 +1783,8 @@ mod tests {
         // Claude as T3 Code sends it: `five_hour` beside `seven_day`, and
         // model-named weekly windows (`claudeUsageResponseToLimits`'
         // `scopedWindow`), which carry no `modelIds`. Those are not the weekly
-        // window, even when they come first.
+        // window, even when they come first, and Claude's key shows no
+        // five-hour window even when Anthropic reports one.
         let claude = face(Provider::ClaudeAgent, &|config| {
             config["providers"][2]["usageLimits"]["windows"] = json!([
                 {"id": "seven_day_fable", "kind": "weekly", "label": "Weekly · Fable",
@@ -1796,7 +1804,7 @@ mod tests {
             Face::Limits(
                 Provider::ClaudeAgent,
                 Some(Windows {
-                    five_hour: window(65, "time", "2026-12-03T17:15:00.000Z")?,
+                    five_hour: None,
                     weekly: window(22, "date", "2026-12-08T12:00:00.000Z")?,
                 })
             )
