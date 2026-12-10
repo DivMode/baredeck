@@ -285,7 +285,7 @@ impl Renderer {
         };
         let binding = match (five_hour, weekly) {
             (Some(five_hour), Some(weekly)) if five_hour.left < weekly.left => 0,
-            (Some(_), None) if provider.shows_five_hour() => 0,
+            (Some(_), None) => 0,
             _ => rows.len() - 1,
         };
         let stale = rows

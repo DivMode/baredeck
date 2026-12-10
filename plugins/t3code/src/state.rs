@@ -152,34 +152,16 @@ impl View {
         if let Some(config) = config {
             view.environment_id
                 .clone_from(&config.environment.environment_id);
-            for (provider, driver, reading, trouble) in [
-                (
-                    Provider::Codex,
-                    "codex",
-                    &mut view.codex,
-                    &mut view.codex_trouble,
-                ),
-                (
-                    Provider::ClaudeAgent,
-                    "claudeAgent",
-                    &mut view.claude,
-                    &mut view.claude_trouble,
-                ),
-                (
-                    Provider::Antigravity,
-                    "antigravity",
-                    &mut view.gemini,
-                    &mut view.gemini_trouble,
-                ),
+            for (driver, reading, trouble) in [
+                ("codex", &mut view.codex, &mut view.codex_trouble),
+                ("claudeAgent", &mut view.claude, &mut view.claude_trouble),
+                ("antigravity", &mut view.gemini, &mut view.gemini_trouble),
             ] {
                 let [five_hour, weekly] = ["session", "weekly"].map(|kind| {
-                    (kind == "weekly" || provider.shows_five_hour())
-                        .then(|| window(config, driver, kind, now))
-                        .flatten()
-                        .map(|(window, reset)| {
-                            wake = wake.into_iter().chain(reset).min();
-                            window
-                        })
+                    window(config, driver, kind, now).map(|(window, reset)| {
+                        wake = wake.into_iter().chain(reset).min();
+                        window
+                    })
                 });
                 *trouble = trouble_of(config, driver, weekly.as_ref().or(five_hour.as_ref()));
                 *reading = (five_hour.is_some() || weekly.is_some())
@@ -676,9 +658,10 @@ fn capacity(driver: &str, kind: &str, plan: &str) -> Option<f64> {
 // in one window of `driver`, pooled across accounts: `kind` is "session" for
 // the five-hour window and "weekly" for the weekly one. T3 Code reports Codex's
 // five-hour window as `primary` and Claude's weekly one as `seven_day`, apart
-// from model-named windows such as `seven_day_fable`, and `agy usage` meters
-// the Gemini models in windows whose IDs start `gemini-`, apart from Claude and
-// GPT's `3p-` ones.
+// from model-named windows such as `seven_day_fable`; Claude's `five_hour`
+// window is never read, as its key does not show one
+// ([`Provider::shows_five_hour`]). `agy usage` meters the Gemini models in
+// windows whose IDs start `gemini-`, apart from Claude and GPT's `3p-` ones.
 fn window(
     config: &ServerConfig,
     driver: &str,

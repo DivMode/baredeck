@@ -356,7 +356,7 @@ that was pressed. T3 Code assigns these RPC scopes in `RpcAuthorization.ts`.
 A `com.divmode.t3code.weekly` key shows a provider's usage limits
 (`settings = { provider = "codex" }`, `"claudeAgent"` or `"antigravity"`): the
 provider's name in its brand colour (Claude orange, Codex white, Gemini purple,
-from Gemini's gradient, apart from the UniFi keys' blue) over the share left of
+from Gemini's gradient, kept clear of the UniFi keys' blue) over the share left of
 its five-hour window (**5H**) and of its weekly window (**WK**). Claude's key
 shows its weekly window alone. The window with less left is the binding one:
 its label takes the brand colour and its reset shows beneath, the local time of
