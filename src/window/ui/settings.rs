@@ -226,7 +226,7 @@ impl AppView {
         listed: &[ListedPlugin<'_>],
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let availability = if deck.writable {
+        let availability = if deck.session.writable() {
             Availability::Enabled
         } else {
             Availability::Disabled
@@ -257,7 +257,7 @@ impl AppView {
         availability: Availability,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let enabled = deck.writable;
+        let enabled = deck.session.writable();
         let other = match &self.login.item {
             Some(LoginItem::Other(other)) => Some(other.clone()),
             _ => None,
@@ -280,12 +280,12 @@ impl AppView {
         } else {
             Availability::Disabled
         };
-        let start_at_login = if deck.file.config.start_at_login {
+        let start_at_login = if deck.session.file().config.start_at_login {
             Turn::On
         } else {
             Turn::Off
         };
-        let show_icon = if deck.file.config.show_menu_bar_icon {
+        let show_icon = if deck.session.file().config.show_menu_bar_icon {
             Turn::On
         } else {
             Turn::Off
@@ -336,8 +336,8 @@ impl AppView {
     }
 
     fn render_stream_deck_section(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> gpui::Div {
-        let enabled = deck.writable;
-        let brightness = deck.edits.brightness;
+        let enabled = deck.session.writable();
+        let brightness = deck.session.edits().brightness;
         let slider_bounds = self.slider.clone();
         let fraction = f32::from(brightness) / 100.;
         let slider = div()
