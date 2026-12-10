@@ -6,6 +6,7 @@
 mod deck;
 mod input;
 mod keys;
+mod session;
 mod status;
 mod tray;
 mod ui;
@@ -227,7 +228,7 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
         // window, which finishes any field being typed (ADR 0007).
         #[cfg(target_os = "linux")]
         window.on_window_should_close(cx, move |window, cx| {
-            closing.update(cx, |app, cx| app.commit_dirty_fields(cx));
+            closing.update(cx, |app, cx| app.leave_window(cx));
             window.minimize_window();
             false
         });

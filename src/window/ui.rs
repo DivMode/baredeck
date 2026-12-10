@@ -32,9 +32,10 @@ use gpui::{
 };
 
 use super::{
-    deck::{self as deck_file, DeckFile, Edits, SaveError, Switch, Turn, writable},
+    deck::{self as deck_file, DeckFile, Edits, Switch, Turn, writable},
     input::{self, TextInput},
     keys,
+    session::{Access, Change, Device, EditSession, Flip, Next, Notice, Scope},
     status::{self, Facts, File, Status},
     tray,
 };
@@ -48,7 +49,6 @@ mod library;
 // Settings by section: General, Stream Deck, each installed plugin, Install.
 mod settings;
 
-use fields::SyncFields;
 use install::InstallTarget;
 use settings::SettingsSection;
 
@@ -128,10 +128,6 @@ pub struct AppView {
     reading: Option<Reading>,
     /// Whether that read has taken longer than `WAIT_NOTICE`.
     waiting: bool,
-    /// deck.toml as last read, when it is not shown yet because this window
-    /// holds an unwritten edit (a field being typed, a slider being dragged,
-    /// or a failed write).
-    pending: Option<FileState<DeckFile>>,
     /// Whether the default deck is being written, because there was none.
     writing: bool,
     /// The switches of the deck file last loaded.
@@ -142,9 +138,6 @@ pub struct AppView {
     /// flipped.
     tray_error: Option<String>,
     slider: Rc<Cell<Bounds<Pixels>>>,
-    /// True while the user is dragging the brightness slider (previews on the
-    /// deck; writes `deck.toml` on mouse release).
-    dragging_brightness: bool,
     effects: Effects,
 }
 
@@ -226,13 +219,9 @@ enum Screen {
 }
 
 struct DeckScreen {
-    file: DeckFile,
-    edits: Edits,
-    writable: bool,
+    /// The deck file and its editing rules (ADR 0007).
+    session: EditSession,
     selected: Option<usize>,
-    notice: Option<(String, u32)>,
-    /// deck.toml changed outside this window; writes are refused until it is reloaded.
-    conflict: bool,
 }
 
 impl AppView {
@@ -250,7 +239,6 @@ impl AppView {
             install_target: InstallTarget::Install,
             reading: None,
             waiting: false,
-            pending: None,
             writing: false,
             screen: Screen::Reading,
             renderer,
@@ -270,7 +258,6 @@ impl AppView {
             tray: None,
             tray_error: None,
             slider: Rc::new(Cell::new(Bounds::default())),
-            dragging_brightness: false,
             effects,
             program,
             path,
@@ -321,14 +308,14 @@ impl AppView {
         self.list_plugins(cx);
     }
 
-    /// The window closed; commit any field being typed, then release window
-    /// resources while the deck and icon stay.
+    /// The window closed; finish any field being typed and a drag of the
+    /// slider, then release window resources while the deck and icon stay.
     pub fn detach(&mut self, cx: &mut Context<Self>) {
-        self.commit_dirty_fields(cx);
-        if self.dragging_brightness {
+        self.leave_window(cx);
+        if let Some(deck) = self.deck() {
             // As a release would: the previewed brightness is written.
-            self.dragging_brightness = false;
-            self.write_edits(None, cx);
+            let next = deck.session.end_drag(None);
+            self.settle(next, None, cx);
         }
         self.window = None;
         self.refresh_images(None, cx);
@@ -336,7 +323,40 @@ impl AppView {
         self.installed = None;
         self.listing = None;
         self.forget_install();
-        self.show_fields(SyncFields::Reset, cx);
+        self.show_fields(cx);
+    }
+
+    /// Leaving the window, by closing it or quitting: every field being
+    /// typed is finished.
+    pub(in crate::window) fn leave_window(&mut self, cx: &mut Context<Self>) {
+        self.leave(Scope::All, None, cx);
+    }
+
+    /// Leaving `scope` finishes its fields (ADR 0007): each is written, or,
+    /// refused, goes.
+    fn leave(&mut self, scope: Scope<'_>, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(deck) = self.deck() {
+            let next = deck.session.finish(scope);
+            self.settle(next, window, cx);
+        }
+    }
+
+    /// Does what comes next after an operation on the session: the fields
+    /// show what it holds, the Stream Deck is told what it may show when
+    /// that changed, a read of deck.toml that waited shows, and the window
+    /// draws again.
+    fn settle(&mut self, next: Next, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.show_fields(cx);
+        if next.device == Device::Changed {
+            self.use_edits(cx);
+        }
+        match next.show {
+            Some(state) => self.use_state(state, cx),
+            None => {
+                self.refresh_images(window, cx);
+                cx.notify();
+            }
+        }
     }
 
     /// Whether the open window lists the installed plugins: both the deck
@@ -369,7 +389,7 @@ impl AppView {
             )]
             let _ = this.update(cx, |app, cx| {
                 app.installed = Some(read);
-                app.show_fields(SyncFields::KeepDirty, cx);
+                app.show_fields(cx);
                 cx.notify();
             });
         }));
@@ -379,7 +399,7 @@ impl AppView {
     /// Has the deck look its keys' plugins up again, as it does when given
     /// a config.
     fn find_plugins_again(&self) {
-        if let (Some(running), Some(config)) = (&self.deck, self.edited_config()) {
+        if let (Some(running), Some(config)) = (&self.deck, self.device_config()) {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "a deck that stopped already says so in the status line"
@@ -413,21 +433,24 @@ impl AppView {
         self.show_settings_section(SettingsSection::General, cx);
     }
 
-    /// Opens the Settings screen at `section`.
+    /// Opens the Settings screen at `section`, leaving the deck screen.
     fn show_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
-        self.commit_dirty_fields(cx);
+        self.leave(Scope::All, None, cx);
         self.page = Page::Settings;
         self.settings_section = section;
         self.list_plugins(cx);
         cx.notify();
     }
 
-    /// Switches to another section while already on Settings.
+    /// Switches to another section while already on Settings, leaving the
+    /// one shown.
     fn select_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if self.settings_section == section {
             return;
         }
-        self.commit_dirty_fields(cx);
+        if let SettingsSection::Plugin(uuid) = self.settings_section.clone() {
+            self.leave(Scope::Section(&uuid), None, cx);
+        }
         self.settings_section = section;
         cx.notify();
     }
@@ -438,9 +461,9 @@ impl AppView {
         self.show_settings_section(SettingsSection::Plugin(uuid), cx);
     }
 
-    /// Done in the title bar: returns to the deck screen.
+    /// Done in the title bar: leaves Settings for the deck screen.
     fn done_settings(&mut self, cx: &mut Context<Self>) {
-        self.commit_dirty_fields(cx);
+        self.leave(Scope::All, None, cx);
         self.page = Page::Deck;
         self.list_plugins(cx);
         cx.notify();
@@ -560,7 +583,7 @@ impl AppView {
     /// Quit: finishes any field being typed, as closing the window does,
     /// then turns the Stream Deck off and takes the icon away.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
-        self.commit_dirty_fields(cx);
+        self.leave_window(cx);
         if let Some(running) = self.deck.take() {
             running.stop(QUIT_LIMIT);
         }
@@ -568,53 +591,45 @@ impl AppView {
     }
 
     /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
-    /// unless that would discard unsaved changes here.
+    /// unless that would discard something unwritten here.
     fn file_changed(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
-        if !self.keeps_screen() {
-            self.pending = None;
-            self.use_state(state, cx);
-            return;
-        }
-        // The switches and writability still follow the file.
-        if let FileState::Loaded { file, writable } = &state {
-            self.settings = Some(Settings::of(&file.config));
-            self.show_icon();
-            self.apply_login(cx);
-            if let Screen::Deck(deck) = &mut self.screen
-                && deck.writable != *writable
-            {
-                deck.writable = *writable;
-                cx.notify();
-            }
-        }
-        self.pending = Some(state);
-        // Read-only now: what was left unwritten can't be written, so it is
-        // dropped and the file shows, rather than waiting for a write that
-        // will never come.
-        if self.deck().is_some_and(|deck| !deck.writable) {
-            self.write_edits(None, cx);
-        }
+        let switches = match &state {
+            FileState::Loaded { file, .. } => Some(Settings::of(&file.config)),
+            FileState::Missing | FileState::Unreadable(_) => None,
+        };
+        let state = match &mut self.screen {
+            Screen::Deck(deck) => match deck.session.outside_change(state) {
+                Some(state) => state,
+                None => {
+                    // The switches still follow the file.
+                    if let Some(switches) = switches {
+                        self.settings = Some(switches);
+                        self.show_icon();
+                        self.apply_login(cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+            Screen::Reading | Screen::Broken(_) => state,
+        };
+        self.use_state(state, cx);
     }
 
     /// Whether a change to deck.toml waits to be shown: this window holds an
     /// unwritten edit (a field being typed, a slider being dragged, or a write
     /// that failed or hit a conflict).
+    #[cfg(test)]
     fn keeps_screen(&self) -> bool {
         match &self.screen {
-            Screen::Deck(deck) => {
-                !deck.edits.same(&deck.file.saved)
-                    || self.dragging_brightness
-                    || self.has_unwritten_field()
-            }
+            Screen::Deck(deck) => deck.session.holds_screen(),
             Screen::Reading | Screen::Broken(_) => false,
         }
     }
 
     /// Shows deck.toml as last read, once nothing here keeps it waiting.
-    fn show_pending(&mut self, cx: &mut Context<Self>) {
-        if !self.keeps_screen()
-            && let Some(state) = self.pending.take()
-        {
+    fn show_held(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.deck().and_then(|deck| deck.session.release()) {
             self.use_state(state, cx);
         }
     }
@@ -622,14 +637,7 @@ impl AppView {
     /// Shows deck.toml as read. When there is none, writes the default deck,
     /// which is shown once the `deck.toml` thread reads it.
     fn use_state(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
-        let (selected, notice) = match (&self.screen, &state) {
-            (Screen::Deck(deck), FileState::Loaded { file, .. }) => (
-                deck.selected,
-                // BareDeck's own save shows the same deck, and keeps saying so.
-                deck.notice.clone().filter(|_| shows_same(&deck.file, file)),
-            ),
-            _ => (None, None),
-        };
+        let shown = std::mem::replace(&mut self.screen, Screen::Reading);
         self.screen = match state {
             FileState::Missing => {
                 self.write_default_deck(cx);
@@ -638,17 +646,24 @@ impl AppView {
             FileState::Unreadable(reason) => Screen::Broken(reason),
             FileState::Loaded { file, writable } => {
                 self.settings = Some(Settings::of(&file.config));
-                Screen::Deck(Box::new(DeckScreen {
-                    edits: file.saved.clone(),
-                    writable,
-                    file,
-                    selected,
-                    notice,
-                    conflict: false,
-                }))
+                let access = if writable {
+                    Access::Writable
+                } else {
+                    Access::ReadOnly
+                };
+                match shown {
+                    Screen::Deck(mut deck) => {
+                        deck.session.show(file, access);
+                        Screen::Deck(deck)
+                    }
+                    Screen::Reading | Screen::Broken(_) => Screen::Deck(Box::new(DeckScreen {
+                        session: EditSession::new(file, access),
+                        selected: None,
+                    })),
+                }
             }
         };
-        self.show_fields(SyncFields::Reset, cx);
+        self.show_fields(cx);
         self.use_edits(cx);
         if self.installed.is_none() && self.listing.is_none() {
             self.list_plugins(cx);
@@ -661,11 +676,11 @@ impl AppView {
         cx.notify();
     }
 
-    /// Shows the deck file and its unsaved edits on the Stream Deck, starting
-    /// the deck the first time. A deck file that can't be read leaves the
-    /// deck showing the last one that could.
+    /// Shows what deck.toml holds on the Stream Deck, with the brightness
+    /// while it is dragged, starting the deck the first time. A deck file
+    /// that can't be read leaves the deck showing the last one that could.
     fn use_edits(&mut self, cx: &mut Context<Self>) {
-        let Some(config) = self.edited_config() else {
+        let Some(config) = self.device_config() else {
             self.show_status();
             return;
         };
@@ -688,20 +703,16 @@ impl AppView {
         self.show_status();
     }
 
-    /// The deck file with its unsaved edits, as the deck shows it.
-    fn edited_config(&self) -> Option<Config> {
-        let Screen::Deck(screen) = &self.screen else {
-            return None;
-        };
-        // A plugin's settings for all its keys take effect once saved, as
-        // they name its server and its key: https://192.168.1 on the way to
-        // https://192.168.1.1 is another server, which the plugin would send
-        // its key to.
-        Some(Config {
-            keys: screen.edits.keys.clone(),
-            brightness: screen.edits.brightness,
-            ..screen.file.config.clone()
-        })
+    /// What the Stream Deck may show (`EditSession::device_config`). A
+    /// plugin's settings for all its keys take effect once written, as they
+    /// name its server and its key: https://192.168.1 on the way to
+    /// https://192.168.1.1 is another server, which the plugin would send its
+    /// key to.
+    fn device_config(&self) -> Option<Config> {
+        match &self.screen {
+            Screen::Deck(deck) => Some(deck.session.device_config()),
+            Screen::Reading | Screen::Broken(_) => None,
+        }
     }
 
     /// Follows the deck's state until its thread ends.
@@ -787,7 +798,7 @@ impl AppView {
             self.show_status();
             cx.notify();
         }
-        self.show_pending(cx);
+        self.show_held(cx);
     }
 
     /// Shows or hides the icon as the deck file says; shown until a deck file
@@ -857,7 +868,7 @@ impl AppView {
 
     fn keys(&self) -> Option<[Key; KEYS]> {
         match &self.screen {
-            Screen::Deck(deck) => Some(deck.edits.keys.clone()),
+            Screen::Deck(deck) => Some(deck.session.edits().keys.clone()),
             _ => None,
         }
     }
@@ -908,78 +919,6 @@ impl AppView {
         }
     }
 
-    /// Writes `deck.edits` to `deck.toml` through `DeckFile::save`, sending
-    /// the saved config to the deck on success, or showing why the write was
-    /// refused (leaving the edit shown until the next write or a reload).
-    pub(super) fn write_edits(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some(deck) = self.deck() else {
-            return;
-        };
-        if !deck.writable {
-            // The file became read-only under an unfinished edit (a rebuild
-            // linked it into the Nix store): it can't be written, so the
-            // edit and any typed field go, and the file as read shows.
-            deck.edits = deck.file.saved.clone();
-            self.dragging_brightness = false;
-            self.show_fields(SyncFields::Reset, cx);
-            self.use_edits(cx);
-            self.show_pending(cx);
-            self.refresh_images(window, cx);
-            cx.notify();
-            return;
-        }
-        if deck.edits.same(&deck.file.saved) {
-            // Nothing is left unwritten, so a failed write's notice is stale.
-            if !deck.conflict {
-                deck.notice = None;
-            }
-            self.show_pending(cx);
-            cx.notify();
-            return;
-        }
-        let saved = deck.file.save(&deck.edits);
-        let applied = saved.is_ok();
-        match saved {
-            Err(SaveError::ChangedOnDisk) => {
-                deck.conflict = true;
-                deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
-            }
-            Err(SaveError::Failed(error)) => {
-                deck.notice = Some((format!("Could not save: {error:#}"), RED));
-            }
-            Ok(()) => {
-                deck.edits = deck.file.saved.clone();
-                deck.conflict = false;
-                deck.notice = None;
-                // The file is now what this window wrote, newer than any
-                // read that waited.
-                self.pending = None;
-            }
-        }
-        if applied {
-            self.show_fields(SyncFields::KeepDirty, cx);
-            self.use_edits(cx);
-        }
-        self.refresh_images(window, cx);
-        cx.notify();
-    }
-
-    /// Applies a finished edit and writes `deck.toml` at once.
-    fn edit_and_save(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Edits),
-    ) {
-        let Some(deck) = self.deck().filter(|deck| deck.writable) else {
-            return;
-        };
-        change(&mut deck.edits);
-        // The key may have become another action's, with other fields.
-        self.show_fields(SyncFields::KeepDirty, cx);
-        self.write_edits(Some(window), cx);
-    }
-
     /// Puts `action` on key `index` with empty settings and writes `deck.toml`.
     pub(super) fn put_action(
         &mut self,
@@ -988,16 +927,20 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = Key::Plugin {
-            action,
-            settings: serde_json::Map::new(),
-        };
-        self.edit_and_save(window, cx, |edits| edits.keys[index] = key);
+        self.edit(Change::Put { index, action }, Some(window), cx);
     }
 
     /// Clears key `index` to `Key::Empty` and writes `deck.toml`.
     fn clear_key(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.edit_and_save(window, cx, |edits| edits.keys[index] = Key::Empty);
+        self.edit(Change::Clear(index), Some(window), cx);
+    }
+
+    /// A finished edit, which writes `deck.toml` at once.
+    fn edit(&mut self, change: Change, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if let Some(deck) = self.deck() {
+            let next = deck.session.edit(change);
+            self.settle(next, window, cx);
+        }
     }
 
     /// Drops an action from the list or another key onto key `target`.
@@ -1008,93 +951,65 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.deck().is_some_and(|deck| deck.writable) {
+        let Some(deck) = self.deck().filter(|deck| deck.session.writable()) else {
             return;
+        };
+        let selected = deck.selected;
+        let change = match drag {
+            // Onto the key it is on: nothing moves.
+            DragPayload::Key { index: from, .. } if *from == target => return,
+            DragPayload::Key { index: from, .. } => Change::Swap(*from, target),
+            DragPayload::Action { uuid, .. } => Change::Put {
+                index: target,
+                action: uuid.clone(),
+            },
+        };
+        // Leaving the selected key for another finishes its fields; dropping
+        // the action it has onto it leaves it, and what is typed, alone. A
+        // swap changes the selected key or leaves it.
+        if let Some(left) = selected
+            && (left != target || matches!(change, Change::Swap(..)))
+        {
+            self.leave(Scope::Key(left), Some(&mut *window), cx);
         }
-        match drag {
-            DragPayload::Action { uuid, .. } => {
-                // Dropping onto another key leaves the selected one, which
-                // finishes its fields; onto the selected key it doesn't.
-                if self
-                    .deck()
-                    .is_some_and(|deck| deck.selected != Some(target))
-                {
-                    self.commit_dirty_fields(cx);
-                }
-                let Some(deck) = self.deck() else {
-                    return;
-                };
-                deck.selected = Some(target);
-                // The key has this action already: keep its settings.
-                if matches!(&deck.edits.keys[target], Key::Plugin { action, .. } if action == uuid)
-                {
-                    self.show_fields(SyncFields::KeepDirty, cx);
-                    cx.notify();
-                    return;
-                }
-                self.put_action(target, uuid.clone(), window, cx);
-            }
-            DragPayload::Key { index: from, .. } => {
-                let from = *from;
-                if from == target {
-                    return;
-                }
-                self.commit_dirty_fields(cx);
-                if let Some(deck) = self.deck() {
-                    deck.selected = Some(target);
-                }
-                self.edit_and_save(window, cx, |edits| edits.keys.swap(from, target));
-            }
+        if let Some(deck) = self.deck() {
+            deck.selected = Some(target);
         }
+        self.edit(change, Some(window), cx);
     }
 
     /// A switch, written to deck.toml and applied as soon as it is flipped.
     fn flip(&mut self, switch: Switch, cx: &mut Context<Self>) {
         let other = matches!(self.login.item, Some(LoginItem::Other(_)));
-        let Screen::Deck(deck) = &mut self.screen else {
-            return;
-        };
-        if !deck.writable || (other && matches!(switch, Switch::StartAtLogin)) {
+        if other && matches!(switch, Switch::StartAtLogin) {
             return;
         }
-        let is_on = match switch {
-            Switch::StartAtLogin => deck.file.config.start_at_login,
-            Switch::ShowMenuBarIcon => deck.file.config.show_menu_bar_icon,
+        let Some(deck) = self.deck() else {
+            return;
         };
-        let turn = if is_on { Turn::Off } else { Turn::On };
-        match deck.file.set(switch, turn) {
-            Ok(()) => {
-                self.settings = Some(Settings::of(&deck.file.config));
-                if deck.edits.same(&deck.file.saved) {
-                    deck.conflict = false;
-                    deck.notice = None;
-                    // The file is now what this window wrote.
-                    self.pending = None;
+        if deck.session.flip(switch) == Flip::Written {
+            let settings = Settings::of(&deck.session.file().config);
+            self.settings = Some(settings);
+            match switch {
+                Switch::StartAtLogin => self.apply_login(cx),
+                Switch::ShowMenuBarIcon => {
+                    self.tray_error = None;
+                    self.show_icon();
                 }
-                match switch {
-                    Switch::StartAtLogin => self.apply_login(cx),
-                    Switch::ShowMenuBarIcon => {
-                        self.tray_error = None;
-                        self.show_icon();
-                    }
-                }
-            }
-            Err(SaveError::ChangedOnDisk) => {
-                deck.conflict = true;
-                deck.notice = Some((CHANGED_ON_DISK.into(), AMBER));
-            }
-            Err(SaveError::Failed(error)) => {
-                deck.notice = Some((format!("Could not change deck.toml: {error:#}"), RED));
             }
         }
         cx.notify();
     }
 
     fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.commit_dirty_fields(cx);
+        // Leaving the selected key, for another or for none, finishes its
+        // fields.
+        if let Some(left) = self.deck().and_then(|deck| deck.selected) {
+            self.leave(Scope::Key(left), None, cx);
+        }
         if let Some(deck) = self.deck() {
             deck.selected = (deck.selected != Some(index)).then_some(index);
-            self.show_fields(SyncFields::KeepDirty, cx);
+            self.show_fields(cx);
             if self.installed.is_none() && self.listing.is_none() {
                 self.list_plugins(cx);
             }
@@ -1119,31 +1034,19 @@ impl AppView {
     /// Mouse down on the brightness slider: starts dragging and previews on
     /// the deck without writing `deck.toml` yet.
     pub(super) fn begin_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        if !self.deck().is_some_and(|deck| deck.writable) {
-            return;
+        let at = self.brightness_at(x);
+        if let Some(deck) = self.deck() {
+            let next = deck.session.begin_drag(at);
+            self.settle(next, None, cx);
         }
-        self.dragging_brightness = true;
-        self.preview_brightness_at(x, cx);
     }
 
     /// Dragging the brightness slider: previews on the deck without writing.
     pub(super) fn drag_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        if self.dragging_brightness {
-            self.preview_brightness_at(x, cx);
-        }
-    }
-
-    fn preview_brightness_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
-        let Some(brightness) = self.brightness_at(x) else {
-            return;
-        };
-        let Some(deck) = self.deck().filter(|deck| deck.writable) else {
-            return;
-        };
-        if deck.edits.brightness != brightness {
-            deck.edits.brightness = brightness;
-            self.use_edits(cx);
-            cx.notify();
+        let at = self.brightness_at(x);
+        if let Some(deck) = self.deck() {
+            let next = deck.session.drag(at);
+            self.settle(next, None, cx);
         }
     }
 
@@ -1154,29 +1057,21 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dragging_brightness {
-            return;
+        let at = self.brightness_at(x);
+        // Any mouse-up in the section lands here; only a drag's ends one.
+        if let Some(deck) = self.deck().filter(|deck| deck.session.dragging()) {
+            let next = deck.session.end_drag(at);
+            self.settle(next, Some(window), cx);
         }
-        self.dragging_brightness = false;
-        self.preview_brightness_at(x, cx);
-        self.write_edits(Some(window), cx);
     }
 
     /// Reload from file: discards any unwritten edit and shows deck.toml as
     /// the `deck.toml` thread last read it, or as it next reads it.
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dragging_brightness = false;
-        let Some(deck) = self.deck() else {
-            return;
-        };
-        deck.edits = deck.file.saved.clone();
-        deck.conflict = false;
-        deck.notice = None;
-        self.show_fields(SyncFields::Reset, cx);
-        self.use_edits(cx);
-        self.show_pending(cx);
-        self.refresh_images(Some(window), cx);
-        cx.notify();
+        if let Some(deck) = self.deck() {
+            let next = deck.session.reload();
+            self.settle(next, Some(window), cx);
+        }
     }
 
     /// Restart: the deck stops plugin `uuid` and starts it again now, rather
@@ -1223,13 +1118,6 @@ impl AppView {
         })
         .detach();
     }
-}
-
-/// Whether two reads of deck.toml show the same deck and switches.
-fn shows_same(a: &DeckFile, b: &DeckFile) -> bool {
-    a.saved.same(&b.saved)
-        && a.config.start_at_login == b.config.start_at_login
-        && a.config.show_menu_bar_icon == b.config.show_menu_bar_icon
 }
 
 // Drawing.
@@ -1529,9 +1417,10 @@ impl Render for AppView {
             Page::Settings => title_button("done", "Done")
                 .on_click(cx.listener(|app, _: &ClickEvent, _, cx| app.done_settings(cx))),
         });
+        let dragging = matches!(&self.screen, Screen::Deck(deck) if deck.session.dragging());
         div()
             .size_full()
-            .when(self.dragging_brightness, |this| {
+            .when(dragging, |this| {
                 this.on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
                     if event.dragging() {
                         app.drag_brightness_at(event.position.x, cx)
@@ -1586,7 +1475,7 @@ impl Render for AppView {
 impl AppView {
     /// Says that the deck file can't be changed from here, when it can't.
     fn banner(&self, deck: &DeckScreen, then: &str) -> Option<gpui::Div> {
-        (!deck.writable).then(|| {
+        (!deck.session.writable()).then(|| {
             div()
                 .mx(px(24.))
                 .mt(px(16.))
@@ -1614,10 +1503,15 @@ impl AppView {
     /// Write conflict or failure notice, with "Reload from file" while an
     /// edit is left unwritten, so it can always be discarded.
     fn render_notice(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        if deck.notice.is_none() && !deck.conflict {
+        let session = &deck.session;
+        if session.notice().is_none() && !session.conflict() {
             return None;
         }
-        let unwritten = deck.conflict || !deck.edits.same(&deck.file.saved);
+        let unwritten = session.offers_reload();
+        let notice = session.notice().map(|notice| match notice {
+            Notice::ChangedOnDisk => (CHANGED_ON_DISK.to_owned(), AMBER),
+            Notice::Failed(message) => (message.clone(), RED),
+        });
         Some(
             div()
                 .flex_none()
@@ -1638,12 +1532,12 @@ impl AppView {
                             })),
                     )
                 })
-                .children(deck.notice.as_ref().map(|(message, color)| {
-                    text(13., *color)
+                .children(notice.map(|(message, color)| {
+                    text(13., color)
                         .flex_1()
                         .min_w(px(0.))
                         .line_height(relative(1.4))
-                        .child(message.clone())
+                        .child(message)
                 })),
         )
     }
@@ -1696,7 +1590,7 @@ impl AppView {
                     .hover(|style| style.bg(rgb(0x252a34)))
                     .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.select(index, cx)));
 
-                if deck.writable {
+                if deck.session.writable() {
                     tile = tile
                         .on_drag(
                             DragPayload::Key {
@@ -1819,7 +1713,7 @@ impl AppView {
             .gap(px(12.));
 
         let Some(index) = deck.selected else {
-            let prompt = if deck.writable {
+            let prompt = if deck.session.writable() {
                 "Click a key to see what it does and change it, or drag an action onto any key."
             } else {
                 "Click a key to see what it does."
@@ -1828,7 +1722,7 @@ impl AppView {
                 .child(content.child(text(14., MUTED).line_height(relative(1.5)).child(prompt)));
         };
 
-        let key = &deck.edits.keys[index];
+        let key = &deck.session.edits().keys[index];
         let key_heading = label(format!(
             "Key {} · row {}, column {}",
             index + 1,
@@ -1837,7 +1731,7 @@ impl AppView {
         ));
 
         let Key::Plugin { action, .. } = key else {
-            let message = if deck.writable {
+            let message = if deck.session.writable() {
                 "Pick an action on the right, or drag one onto this key."
             } else {
                 "A dark key. Editing is off because this deck is managed elsewhere."
@@ -1859,8 +1753,8 @@ impl AppView {
         let settings = self.render_key_settings(deck, index, cx);
 
         let clear = button("clear key", "Clear key", Emphasis::Secondary)
-            .when(!deck.writable, |this| this.opacity(0.5))
-            .when(deck.writable, |this| {
+            .when(!deck.session.writable(), |this| this.opacity(0.5))
+            .when(deck.session.writable(), |this| {
                 this.on_click(cx.listener(move |app, _: &ClickEvent, window, cx| {
                     app.clear_key(index, window, cx)
                 }))
@@ -1896,7 +1790,7 @@ impl AppView {
             }))
             .children(settings)
             .child(div().flex().pt(px(4.)).child(clear))
-            .when(!deck.writable, |this| {
+            .when(!deck.session.writable(), |this| {
                 this.child(
                     text(13., MUTED)
                         .child("Editing is off because this deck is managed elsewhere."),
@@ -1935,6 +1829,9 @@ mod tests {
         /// The plugins' settings for all their keys, in the config the deck
         /// was last started with or told to use.
         plugins: PluginSettings,
+        /// The keys in the config the deck was last started with or told to
+        /// use.
+        keys: Vec<Key>,
         /// The plugins the deck was told to restart, oldest first.
         restarts: Vec<String>,
         received: Option<mpsc::UnboundedReceiver<Command>>,
@@ -1955,6 +1852,7 @@ mod tests {
                     Command::Use(config) => {
                         self.uses += 1;
                         self.plugins = config.plugins;
+                        self.keys = config.keys.to_vec();
                     }
                     Command::Restart(uuid) => self.restarts.push(uuid),
                     Command::Quit => {}
@@ -1966,6 +1864,12 @@ mod tests {
         fn plugins(&mut self) -> PluginSettings {
             self.receive();
             self.plugins.clone()
+        }
+
+        /// The keys the deck uses now.
+        fn keys(&mut self) -> Vec<Key> {
+            self.receive();
+            self.keys.clone()
         }
 
         /// How many configs the deck was started with or told to use so far.
@@ -2035,6 +1939,7 @@ mod tests {
                 let mut fake = started.borrow_mut();
                 fake.uses += 1;
                 fake.plugins = config.plugins;
+                fake.keys = config.keys.to_vec();
                 fake.received = Some(received);
                 fake._state = Some(state);
                 Ok(running)
@@ -2301,11 +2206,12 @@ mod tests {
             let Screen::Deck(deck) = &app.screen else {
                 panic!("no deck on the screen");
             };
-            let Key::Plugin { settings, .. } = &deck.edits.keys[0] else {
+            let Key::Plugin { settings, .. } = &deck.session.edits().keys[0] else {
                 panic!("key 1 is not a plugin key");
             };
             let shared = deck
-                .edits
+                .session
+                .edits()
                 .plugins
                 .get("com.example.net")
                 .cloned()
@@ -2549,7 +2455,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !app.read_with(
             cx,
-            |app, _| matches!(&app.screen, Screen::Deck(deck) if deck.edits.brightness == 80),
+            |app, _| matches!(&app.screen, Screen::Deck(deck) if deck.session.edits().brightness == 80),
         ) {
             assert!(
                 Instant::now() < deadline,
@@ -2652,7 +2558,7 @@ mod tests {
         click("com.example.many.show", cx);
         assert!(app.read_with(cx, |app, _| matches!(
             &app.screen,
-            Screen::Deck(deck) if matches!(&deck.edits.keys[14], Key::Plugin { action, .. } if action == "com.example.many.show")
+            Screen::Deck(deck) if matches!(&deck.session.edits().keys[14], Key::Plugin { action, .. } if action == "com.example.many.show")
         )));
         let plugin = cx.debug_bounds("deck").expect("the deck is on the screen");
         let window = cx.update(|window, _| window.viewport_size());
@@ -2698,7 +2604,7 @@ mod tests {
         while !app.read_with(cx, |app, _| {
             matches!(
                 &app.screen,
-                Screen::Deck(deck) if !deck.writable && deck.edits.brightness == 80
+                Screen::Deck(deck) if !deck.session.writable() && deck.session.edits().brightness == 80
             )
         }) {
             assert!(
@@ -2752,7 +2658,7 @@ mod tests {
         assert!(cx.debug_bounds("reload").is_some());
         assert!(app.read_with(cx, |app, _| matches!(
             &app.screen,
-            Screen::Deck(deck) if deck.conflict
+            Screen::Deck(deck) if deck.session.conflict()
         )));
 
         click("reload", cx);
@@ -2761,9 +2667,9 @@ mod tests {
             matches!(
                 &app.screen,
                 Screen::Deck(deck)
-                    if !deck.conflict
-                        && deck.edits.brightness == 80
-                        && same_key(&deck.edits.keys[14], &Key::Empty)
+                    if !deck.session.conflict()
+                        && deck.session.edits().brightness == 80
+                        && same_key(&deck.session.edits().keys[14], &Key::Empty)
             )
         }) {
             assert!(
@@ -2773,6 +2679,65 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
             cx.run_until_parked();
         }
+    }
+
+    /// An edit refused because deck.toml changed outside BareDeck stays in
+    /// the window with its notice and Reload, and never reaches the Stream
+    /// Deck: not even when Settings and Done have the deck look its plugins
+    /// up again (#98).
+    #[gpui::test]
+    fn a_refused_edit_never_reaches_the_stream_deck(cx: &mut TestAppContext) {
+        let path = scratch_deck("refused-device");
+        let folder = path.with_file_name("plugins/com.example.net.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
+        fs::write(folder.join("bin/net"), "").expect("write the plugin's program");
+        let manifest = serde_json::json!({
+            "Name": "Network",
+            "Version": "1.0.0",
+            "OS": [{ "Platform": crate::plugin::PLATFORM }],
+            "CodePath": "bin/net",
+            "Actions": [{ "UUID": "com.example.net.clients", "Name": "Clients" }],
+        });
+        fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
+        let (app, cx, fake) = open(cx, &path);
+        click("done", cx);
+        cx.simulate_resize(gpui::size(px(1120.), px(840.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        assert!(same_key(&fake.borrow_mut().keys()[14], &Key::Empty));
+
+        let external = fs::read_to_string(&path)
+            .expect("read the deck")
+            .replace("brightness = 60", "brightness = 80");
+        fs::write(&path, &external).expect("edit deck.toml outside BareDeck");
+        // In the same update as the outside write, as in the test above.
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.put_action(14, "com.example.net.clients".to_owned(), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(fs::read_to_string(&path).expect("read the deck"), external);
+        assert!(cx.debug_bounds("reload").is_some());
+
+        let used = fake.borrow_mut().uses();
+        click("settings", cx);
+        click("done", cx);
+        // Settings and Done told the deck which config to use again.
+        assert!(fake.borrow_mut().uses() > used);
+        let keys = fake.borrow_mut().keys();
+        assert!(
+            same_key(&keys[14], &Key::Empty),
+            "the Stream Deck got the refused edit: key 15 is {:?}",
+            keys[14]
+        );
+        // The window still shows the refused edit, with its notice and Reload.
+        assert!(cx.debug_bounds("reload").is_some());
+        assert!(app.read_with(cx, |app, _| matches!(
+            &app.screen,
+            Screen::Deck(deck) if deck.session.conflict()
+                && matches!(&deck.session.edits().keys[14], Key::Plugin { action, .. } if action == "com.example.net.clients")
+        )));
     }
 
     /// GitHub as a test plays it: every repository's release holds one

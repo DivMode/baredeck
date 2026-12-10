@@ -58,17 +58,17 @@ impl AppView {
                 ));
         }
 
-        let selected_action = deck
-            .selected
-            .and_then(|index| match &deck.edits.keys[index] {
-                Key::Plugin { action, .. } => Some(action.as_str()),
-                Key::Empty => None,
-            });
+        let selected_action =
+            deck.selected
+                .and_then(|index| match &deck.session.edits().keys[index] {
+                    Key::Plugin { action, .. } => Some(action.as_str()),
+                    Key::Empty => None,
+                });
 
         let mut position: usize = 0;
         for (group_index, plugin) in installed.iter().enumerate() {
             let runs = plugin.cannot_run.is_none();
-            let enabled = deck.writable && runs;
+            let enabled = deck.session.writable() && runs;
             let in_use = self
                 .state
                 .in_use
