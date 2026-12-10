@@ -93,10 +93,14 @@ jobs:
           toolchain: stable
           targets: ${{ join(matrix.targets, ',') }}
       # The compiled dependencies, saved by main's runs and restored by a
-      # tag's, so a release compiles only the workspace's own crates.
+      # tag's, so a release compiles only the workspace's own crates. Only
+      # main saves: the repository's cache storage is capped at 10 GB and
+      # the least recently used caches go first, so pull request and tag
+      # copies (which no later tag can restore) would evict main's.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ join(matrix.targets, '-') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Same list as ci.yml. Ubuntu 22.04 keeps the glibc the binary needs at 2.35.
       - name: Linux libraries
         if: runner.os == 'Linux'
