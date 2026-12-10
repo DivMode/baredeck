@@ -55,7 +55,7 @@
     {
       "UUID": "com.divmode.t3code.weekly",
       "Name": "Usage limits",
-      "Tooltip": "The share of a provider's five-hour and weekly usage left (Codex, Claude's weekly only, or Antigravity's Gemini models), and when each window resets. Press to have T3 Code check again.",
+      "Tooltip": "The share of a provider's five-hour and weekly usage left (Codex, Claude's weekly only, or Antigravity's Gemini models), the weekly reset, and when a spent window comes back. Press to have T3 Code check again.",
       "Icon": "imgs/weekly",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/weekly" }]
