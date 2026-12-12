@@ -2,7 +2,7 @@ name: release
 
 # A `v*` tag releases baredeck: BareDeck.app for macOS and binaries for
 # Linux on a GitHub release (the DivMode Homebrew tap installs those), with
-# each first-party plugin for each target as <UUID>-<target>.streamDeckPlugin,
+# each plugin for the targets it supports as <UUID>-<target>.streamDeckPlugin,
 # then the crate on crates.io through trusted publishing, so no registry token is
 # stored anywhere. crates.io accepts only this workflow file, in this repository,
 # running in the `release` environment, which only `v*` tags may use.
@@ -68,17 +68,20 @@ jobs:
       fail-fast: false
       # targets: what this runner builds. Both macOS targets build on one
       # Apple silicon runner, so a release waits for one macOS runner, not
-      # two. code_path: the manifest field naming a plugin's program on this
-      # system (CodePath when it is missing).
+      # two. platform: the OS name in the manifest. code_path: the field
+      # naming the program on this system (CodePath when it is missing).
       matrix:
         include:
           - os: macos-latest
+            platform: mac
             targets: [aarch64-apple-darwin, x86_64-apple-darwin]
             code_path: CodePathMac
           - os: ubuntu-22.04
+            platform: linux
             targets: [x86_64-unknown-linux-gnu]
             code_path: CodePathLin
           - os: ubuntu-22.04-arm
+            platform: linux
             targets: [aarch64-unknown-linux-gnu]
             code_path: CodePathLin
     runs-on: ${{ matrix.os }}
@@ -123,10 +126,16 @@ jobs:
       # at the manifest's code path, which names the program cargo built for it.
       - name: Plugin folders
         run: |
+          # Use the manifest's OS list just as the host does. Check both
+          # archives against this list, independently of what got copied.
+          jq -r --arg platform "${{ matrix.platform }}" \
+            'select(any(.OS[]; .Platform == $platform)) | input_filename' \
+            plugins/*/manifest.json > "$RUNNER_TEMP/manifests"
+          test -s "$RUNNER_TEMP/manifests"
           for target in $TARGETS; do
             plugins="$RUNNER_TEMP/plugins/$target"
             mkdir -p "$plugins"
-            for manifest in plugins/*/manifest.json; do
+            while IFS= read -r manifest; do
               source=$(dirname "$manifest")
               # This step reads only the code path for the system; a plugin
               # that chooses its program another way would ship a folder
@@ -145,7 +154,7 @@ jobs:
               cp LICENSE-MIT LICENSE-APACHE "$folder/"
               cp -R LICENSES "$folder/"
               cp "target/$target/release/$(basename "$code")" "$folder/$code"
-            done
+            done < "$RUNNER_TEMP/manifests"
           done
       # Each plugin's folder also goes on the release by itself, as
       # <UUID>-<target>.streamDeckPlugin, for `cargo install` users and
@@ -247,7 +256,7 @@ jobs:
             else
               installed="$check/$name/plugins"
             fi
-            for manifest in plugins/*/manifest.json; do
+            while IFS= read -r manifest; do
               uuid=$(jq -er .UUID "$manifest")
               folder="$installed/$uuid.sdPlugin"
               code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
@@ -260,7 +269,7 @@ jobs:
                 codesign --verify --strict "$program"
                 codesign -d -r- "$program" 2>&1 | grep -F 'certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
               fi
-            done
+            done < "$RUNNER_TEMP/manifests"
           done
       # The same from each .streamDeckPlugin, unzipped as an installer
       # would: its one top-level entry is the folder named for the plugin,
@@ -270,7 +279,7 @@ jobs:
         run: |
           for target in $TARGETS; do
             executable=$(jq -er --arg target "$target" '.[$target]' <<< "$EXECUTABLES")
-            for manifest in plugins/*/manifest.json; do
+            while IFS= read -r manifest; do
               uuid=$(jq -er .UUID "$manifest")
               file="$PLUGIN_FILES/$uuid-$target.streamDeckPlugin"
               unzipped="$RUNNER_TEMP/check-files/$target/$uuid"
@@ -287,7 +296,7 @@ jobs:
               description=$(file -b "$program")
               echo "$file: $code: $description"
               grep -Eq "^$executable" <<< "$description" || { echo "$file: $code is not built for $target"; exit 1; }
-            done
+            done < "$RUNNER_TEMP/manifests"
           done
       - name: Upload to the draft release
         if: startsWith(github.ref, 'refs/tags/v')

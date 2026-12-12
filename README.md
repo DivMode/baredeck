@@ -7,7 +7,8 @@ shows has changed.
 
 > Status: early. First-party plugins come with it for T3 Code (live thread
 > status, keys that blink when an agent is waiting on you, new thread, model,
-> effort, five-hour and weekly usage limits), UniFi Network and Grafana.
+> effort, five-hour and weekly usage limits), UniFi Network, Grafana and,
+> on macOS, System Monitor.
 
 ## Why
 
@@ -50,8 +51,8 @@ itself.
   Keys are drawn in Rust and sent as the small JPEGs the device expects.
 - **Declarative configuration.** A config file says what each key does, so a
   deck can live in version control or a Nix configuration.
-- **Integrations as native plugins.** Integrations — including T3 Code, UniFi
-  Network and Grafana, which ship as first-party plugins — are native programs
+- **Integrations as native plugins.** T3 Code, UniFi Network, Grafana and
+  System Monitor (macOS) ship as first-party plugins. They are native programs
   that speak the OpenAction protocol, with no web view or JavaScript runtime. A
   deck without plugin keys runs no plugin code: no thread, socket or timer.
 - **Nothing heavy in the background.** One process drives the deck and shows
@@ -520,9 +521,9 @@ Not yet supported: property inspectors. The design is
 
 #### Plugins that come with BareDeck
 
-BareDeck's own plugins, today [UniFi](#unifi-plugin),
-[Grafana](#grafana-plugin) and [T3 Code](#t3-code-plugin), come with it,
-built for the same system:
+BareDeck comes with [UniFi](#unifi-plugin), [Grafana](#grafana-plugin)
+and [T3 Code](#t3-code-plugin). On macOS it also includes
+[System Monitor](#system-monitor-plugin).
 
 - `BareDeck.app` (the cask, or the macOS archives) holds them in
   `BareDeck.app/Contents/Resources/plugins`;
@@ -577,6 +578,7 @@ carry each of its plugins this way, as
 baredeck plugin install github.com/DivMode/baredeck/com.divmode.t3code
 baredeck plugin install github.com/DivMode/baredeck/com.divmode.grafana
 baredeck plugin install github.com/DivMode/baredeck/com.divmode.unifi
+baredeck plugin install github.com/DivMode/baredeck/com.divmode.system-monitor  # macOS
 ```
 
 Before installing anything it checks the archive's list of entries:
@@ -626,6 +628,33 @@ does the same, the next time it looks plugins up, for a plugin updated from
 the command line. On Windows a running plugin's folder can't be moved, so
 the window can't update a plugin that a key is using: quit BareDeck and run
 `baredeck plugin update`.
+
+#### System Monitor plugin
+
+[System Monitor](plugins/system-monitor) shows the Mac running BareDeck.
+Choose a key and pick an action under **System Monitor**, or use its action
+ID in `deck.toml`. The same keys work with `baredeck run --config path/to/deck.toml`
+without a window or menu bar. No setup or account is needed.
+
+| Action | ID | What the key shows |
+|---|---|---|
+| CPU | `com.divmode.system-monitor.cpu` | CPU in use across all cores, from 0% to 100% |
+| Memory | `com.divmode.system-monitor.memory` | RAM in use out of the Mac's physical memory, in GB |
+| Overview | `com.divmode.system-monitor.overview` | CPU and RAM in use, both as percentages |
+
+The keys share one reading per second. CPU needs two readings, so the
+first percentage arrives after a second. Removing the last System Monitor
+key stops the plugin.
+
+Memory includes app, wired and compressed memory. It excludes cached files
+and purgeable pages. The meters turn amber at 75% and red at 90% of
+capacity. The RAM meter shows the share in use, separate from macOS
+memory pressure.
+
+With all three keys running on an Apple silicon Mac, the release build
+of the plugin used 2.6 MiB of memory and 9.9 ms of CPU time in 63 seconds.
+This measures the plugin alone, with BareDeck's headless plugin host and
+no USB device.
 
 #### UniFi plugin
 

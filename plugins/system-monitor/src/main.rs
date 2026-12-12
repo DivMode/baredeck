@@ -1,0 +1,144 @@
+//! `com.divmode.system-monitor`: the CPU and memory use of the Mac BareDeck
+//! runs on, on Stream Deck keys, as an OpenAction plugin. It reads them from
+//! macOS once a second, and only while one of its keys is on the deck. It
+//! has no settings, and reaches nothing beyond this Mac.
+
+#[cfg(target_os = "macos")]
+mod face;
+#[cfg(target_os = "macos")]
+mod monitor;
+#[cfg(target_os = "macos")]
+mod sample;
+
+use std::process::ExitCode;
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> ExitCode {
+    eprintln!("The System Monitor plugin runs only on macOS.");
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Could not start: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(actions::serve())
+}
+
+/// The plugin's actions, which tell the monitor which keys are on the deck.
+#[cfg(target_os = "macos")]
+mod actions {
+    use std::{marker::PhantomData, process::ExitCode};
+
+    use openaction::{Action, Instance, OpenActionResult, async_trait};
+    use serde_json::Value;
+    use tokio::sync::mpsc::UnboundedSender;
+
+    use crate::{
+        face::Kind,
+        monitor::{self, Event},
+        sample::System,
+    };
+
+    pub async fn serve() -> ExitCode {
+        let (events, received) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(monitor::run(received, OpenAction, System::new()));
+        openaction::register_action(Shows::<Cpu>::new(events.clone())).await;
+        openaction::register_action(Shows::<Memory>::new(events.clone())).await;
+        openaction::register_action(Shows::<Overview>::new(events)).await;
+        match openaction::run(std::env::args().collect()).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("The connection to the Stream Deck app failed: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    /// The OpenAction host the plugin was started by.
+    struct OpenAction;
+
+    impl monitor::Host for OpenAction {
+        /// The face as an SVG image, with no title over it.
+        async fn show(&mut self, context: &str, svg: &str) {
+            if let Some(instance) = openaction::get_instance(context.to_owned()).await
+                && let Err(error) = instance.set_image(Some(svg), None).await
+            {
+                eprintln!("Could not set a key's image: {error}");
+            }
+        }
+    }
+
+    fn tell(events: &UnboundedSender<Event>, event: Event) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only once the monitor has stopped, as the plugin exits"
+        )]
+        let _ = events.send(event);
+    }
+
+    /// The actions, by what they show.
+    trait Shown: Send + Sync + 'static {
+        const UUID: &'static str;
+        const KIND: Kind;
+    }
+
+    struct Cpu;
+    struct Memory;
+    struct Overview;
+
+    impl Shown for Cpu {
+        const UUID: &'static str = "com.divmode.system-monitor.cpu";
+        const KIND: Kind = Kind::Cpu;
+    }
+
+    impl Shown for Memory {
+        const UUID: &'static str = "com.divmode.system-monitor.memory";
+        const KIND: Kind = Kind::Memory;
+    }
+
+    impl Shown for Overview {
+        const UUID: &'static str = "com.divmode.system-monitor.overview";
+        const KIND: Kind = Kind::Overview;
+    }
+
+    struct Shows<S>(UnboundedSender<Event>, PhantomData<S>);
+
+    impl<S> Shows<S> {
+        fn new(events: UnboundedSender<Event>) -> Self {
+            Self(events, PhantomData)
+        }
+    }
+
+    #[async_trait]
+    impl<S: Shown> Action for Shows<S> {
+        const UUID: &'static str = S::UUID;
+        type Settings = Value;
+
+        async fn will_appear(&self, instance: &Instance, _: &Value) -> OpenActionResult<()> {
+            let context = instance.instance_id.clone();
+            tell(
+                &self.0,
+                Event::Appear {
+                    context,
+                    kind: S::KIND,
+                },
+            );
+            Ok(())
+        }
+
+        async fn will_disappear(&self, instance: &Instance, _: &Value) -> OpenActionResult<()> {
+            let context = instance.instance_id.clone();
+            tell(&self.0, Event::Disappear { context });
+            Ok(())
+        }
+    }
+}
