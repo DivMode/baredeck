@@ -31,7 +31,7 @@ pub(super) struct FieldInput {
 
 impl AppView {
     /// The listed plugin with `action`, as `offer` finds it.
-    fn plugin_of(&self, action: &str) -> Option<&plugin::Installed> {
+    pub(super) fn plugin_of(&self, action: &str) -> Option<&plugin::Installed> {
         let Some(Ok(installed)) = &self.installed else {
             return None;
         };
@@ -273,8 +273,8 @@ impl AppView {
         Some(section("Settings", body))
     }
 
-    /// Also offer per-key choices and switches in the plugin's section.
-    /// These edits are complete on click. Typed drafts stay in the inspector.
+    /// Every assignment links to its inspector, including keys without a
+    /// schema. Choices and switches can also be edited here.
     pub(super) fn render_key_options(
         &self,
         plugin: &plugin::Installed,
@@ -283,23 +283,23 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> Vec<gpui::Div> {
         let mut cards = Vec::new();
-        let Some(Ok(schema)) = &plugin.fields else {
-            return cards;
-        };
+        let schema = plugin
+            .fields
+            .as_ref()
+            .and_then(|fields| fields.as_ref().ok());
         let mut hints = Vec::new();
-        for offered in plugin.actions.iter().filter(|action| action.for_keys) {
-            let Some(fields) = schema.actions.get(&offered.uuid) else {
-                continue;
-            };
-            let options: Vec<_> = fields
-                .iter()
+        for offered in &plugin.actions {
+            let options: Vec<_> = schema
+                .and_then(|schema| schema.actions.get(&offered.uuid))
+                .into_iter()
+                .flatten()
                 .filter(|field| matches!(field.kind, Kind::Choice(_) | Kind::Switch))
                 .collect();
-            if options.is_empty() {
-                continue;
-            }
             let mut keys = deck.assigned_keys(&offered.uuid).peekable();
             if keys.peek().is_none() {
+                if options.is_empty() || !offered.for_keys {
+                    continue;
+                }
                 let how = if availability == Availability::Enabled && plugin.cannot_run.is_none() {
                     format!(
                         "Drag {} from Actions onto a key to configure it here.",
@@ -331,17 +331,24 @@ impl AppView {
                 let Some(values) = deck.session.settings(&target) else {
                     continue;
                 };
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .children(options.iter().map(|field| {
-                        self.render_field(&target, field, values.get(&field.name), availability, cx)
-                    }));
-                cards.push(section(
-                    &format!("Key {} · {}", index + 1, offered.name),
-                    body,
-                ));
+                let controls = (!options.is_empty()).then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .px(px(14.))
+                        .pb(px(14.))
+                        .children(options.iter().map(|field| {
+                            self.render_field(
+                                &target,
+                                field,
+                                values.get(&field.name),
+                                availability,
+                                cx,
+                            )
+                        }))
+                });
+                cards.push(self.settings_key_card(deck, index, &offered.name, controls, cx));
             }
         }
         cards.extend(hints);

@@ -104,16 +104,48 @@ impl AppView {
                 any_action = true;
                 let indices: Vec<_> = deck.assigned_keys(&offered.uuid).collect();
                 let chosen = deck.selected.is_some_and(|index| indices.contains(&index));
-                let assignment = match indices.as_slice() {
-                    [] => "Unused".to_owned(),
-                    [index] => format!("Key {}", index + 1),
-                    many => format!(
-                        "Keys {}",
-                        many.iter()
-                            .map(|index| (index + 1).to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
+                let assignment = if indices.is_empty() {
+                    text(12., MUTED)
+                        .debug_selector(|| format!("{} Unused", offered.uuid))
+                        .child("Unused")
+                } else {
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap(px(4.))
+                        .max_w(px(116.))
+                        .children(indices.into_iter().map(|index| {
+                            let selected = deck.selected == Some(index);
+                            div()
+                                .id(("assigned", index))
+                                .debug_selector(move || format!("action key {}", index + 1))
+                                .flex_none()
+                                .w(px(26.))
+                                .h(px(22.))
+                                .text_size(px(12.))
+                                .line_height(px(22.))
+                                .text_center()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .rounded(px(5.))
+                                .bg(if selected {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgba(0x82b2ff22)
+                                })
+                                .text_color(rgb(if selected { BACKGROUND } else { ACCENT }))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(TEXT)).text_color(rgb(BACKGROUND)))
+                                .child((index + 1).to_string())
+                                // Keep the parent row's drag and assignment
+                                // handlers off this navigation target.
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    app.select(Some(index), cx)
+                                }))
+                        }))
                 };
                 let selector = offered.uuid.clone();
                 let mut row = div()
@@ -145,14 +177,7 @@ impl AppView {
                             .truncate()
                             .child(offered.name.clone()),
                     )
-                    .child(
-                        text(12., if indices.is_empty() { MUTED } else { ACCENT })
-                            .debug_selector(|| format!("{} {assignment}", offered.uuid))
-                            .flex_none()
-                            .max_w(px(122.))
-                            .text_right()
-                            .child(assignment),
-                    );
+                    .child(assignment);
                 position += 1;
 
                 if enabled {

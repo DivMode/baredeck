@@ -251,16 +251,20 @@ why on the deck itself (see [T3 Code plugin](#t3-code-plugin)), and its log in
 `deck.toml` is the deck. The window shows the 15 keys in the middle exactly as
 the Stream Deck draws them, live from their plugins, the selected key's name,
 description, settings and Clear key underneath, and every installed plugin's
-actions on the right. Each action lists the keys that use it or says **Unused**.
-The highlight follows the selected key. The dot beside a plugin shows its
-status. Select a key and click an action, drag an action onto any
-key, or drag one key onto another to swap them, settings and all. It has no
-settings of its own: everything it shows comes from the file, and everything it
-changes is a line you could also edit by hand.
+actions on the right. The editor numbers the keys 1–15 from left to right,
+top to bottom, and highlights the selected number and border. Click a number
+beside an action to select that key. **Unused** means no key uses the action.
+The dot beside a plugin shows its status. Select a key and click an action's
+name, drag an action onto any key, or drag one key onto another to swap them,
+settings and all. The editor has no settings of its own. Everything it shows
+comes from the file, and every change is a line you could also edit by hand.
 
 The Settings button at the top of the window (or Cmd-, on macOS, Ctrl-, on
 Linux and Windows) opens Settings in the same window, with a section list on
-the left. **Done** and the mouse Back button both return to the keys.
+the left. If the selected key belongs to an installed plugin, Settings opens
+that plugin and highlights the key. Otherwise it opens **General**.
+Click a numbered key heading in Settings to select it on the deck.
+**Done** and the mouse Back button both return to the keys.
 On macOS you can also press **⌘[**.
 
 - **General.** Resource usage shows the total memory and CPU used by BareDeck

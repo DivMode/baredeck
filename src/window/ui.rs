@@ -88,6 +88,9 @@ pub struct AppView {
     page: Page,
     /// Which Settings section is shown when `page == Page::Settings`.
     settings_section: SettingsSection,
+    settings_scroll: gpui::ScrollHandle,
+    /// Reveal the selected key once, leaving subsequent scrolling to the user.
+    reveal_selection: bool,
     /// The repository to install a plugin from, in Settings.
     install_field: Entity<TextInput>,
     /// What installing or updating a plugin from GitHub is doing.
@@ -216,6 +219,8 @@ impl AppView {
         let mut app = Self {
             page: Page::Deck,
             settings_section: SettingsSection::General,
+            settings_scroll: gpui::ScrollHandle::new(),
+            reveal_selection: false,
             install_field,
             install: install::Install::Idle,
             install_target: InstallTarget::Install,
@@ -371,6 +376,17 @@ impl AppView {
             )]
             let _ = this.update(cx, |app, cx| {
                 app.installed = Some(read);
+                // A later sidebar choice replaces ForAction and takes priority.
+                if app.page == Page::Settings
+                    && let SettingsSection::ForAction(action) = &app.settings_section
+                {
+                    let section = app
+                        .plugin_of(action)
+                        .map_or(SettingsSection::General, |plugin| {
+                            SettingsSection::Plugin(plugin.uuid.clone())
+                        });
+                    app.enter_settings_section(section);
+                }
                 app.show_fields(cx);
                 cx.notify();
             });
@@ -404,16 +420,24 @@ impl AppView {
         }
     }
 
-    /// Opens the Settings screen at General.
+    /// The title button and shortcut follow the selected key's action owner.
     fn show_settings(&mut self, cx: &mut Context<Self>) {
-        self.show_settings_section(SettingsSection::General, cx);
+        // Plugin discovery can start later, when the host finishes installation.
+        if let Screen::Deck(deck) = &self.screen
+            && let Some(index) = deck.selected
+            && let Key::Plugin { action, .. } = &deck.session.edits().keys[index]
+        {
+            self.show_settings_section(SettingsSection::ForAction(action.clone()), cx);
+        } else {
+            self.show_settings_section(SettingsSection::General, cx);
+        }
     }
 
     /// Opens the Settings screen at `section`, leaving the deck screen.
     fn show_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         self.leave(Scope::All, None, cx);
         self.page = Page::Settings;
-        self.settings_section = section;
+        self.enter_settings_section(section);
         // Start the first app reading now, even if the plugin sampler was
         // sleeping. Keep its last readings for the next CPU calculation.
         self.measuring = None;
@@ -431,8 +455,14 @@ impl AppView {
         if let SettingsSection::Plugin(uuid) = self.settings_section.clone() {
             self.leave(Scope::Section(&uuid), None, cx);
         }
-        self.settings_section = section;
+        self.enter_settings_section(section);
         cx.notify();
+    }
+
+    fn enter_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        self.settings_scroll.set_offset(Default::default());
+        self.reveal_selection = true;
     }
 
     /// Settings link beside a plugin in the action list: opens that plugin's
@@ -878,14 +908,18 @@ impl AppView {
         cx.notify();
     }
 
-    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select(&mut self, selection: Option<usize>, cx: &mut Context<Self>) {
+        let selected = self.deck().and_then(|deck| deck.selected);
+        if selected == selection {
+            return;
+        }
         // Leaving the selected key, for another or for none, finishes its
         // fields.
-        if let Some(left) = self.deck().and_then(|deck| deck.selected) {
+        if let Some(left) = selected {
             self.leave(Scope::Key(left), None, cx);
         }
         if let Some(deck) = self.deck() {
-            deck.selected = (deck.selected != Some(index)).then_some(index);
+            deck.selected = selection;
             self.show_fields(cx);
             if self.installed.is_none() && self.listing.is_none() {
                 self.list_plugins(cx);
@@ -1233,6 +1267,7 @@ impl Render for AppView {
                     .when(self.waiting, |this| this.child(text(14., AMBER).child(self.status().waiting)))
                     .into_any_element(),
             };
+        self.reveal_selection = false;
         // Settings and Done, for a deck that loaded.
         let page = matches!(self.screen, Screen::Deck(_)).then(|| match self.page {
             Page::Deck => title_button("settings", "Settings")
@@ -1397,7 +1432,9 @@ impl AppView {
     }
 
     fn render_deck(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut rows = div().flex().flex_col().gap(px(GAP));
+        // Number tabs use the space between rows and the frame's insets.
+        // Keep the whole tab clickable without covering the key's image.
+        let mut rows = div().flex().flex_col().gap(px(4.));
         for row in 0..3 {
             let mut line = div().flex().gap(px(GAP));
             for column in 0..5 {
@@ -1408,6 +1445,15 @@ impl AppView {
                 let mut tile = div()
                     .id(("key", index))
                     .debug_selector(move || format!("key {}", index + 1))
+                    .relative()
+                    .flex()
+                    .justify_center()
+                    .pt(px(14.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                        app.select((!selected).then_some(index), cx)
+                    }));
+                let mut bezel = div()
                     .p(px(3.))
                     .rounded(px(17.))
                     .border_2()
@@ -1416,9 +1462,7 @@ impl AppView {
                     } else {
                         Hsla::transparent_black()
                     })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0x252a34)))
-                    .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| app.select(index, cx)));
+                    .hover(|style| style.bg(rgb(0x252a34)));
 
                 if deck.session.writable() {
                     tile = tile
@@ -1429,38 +1473,53 @@ impl AppView {
                             },
                             |drag, _, _, cx| cx.new(|_| DragPreview(drag.clone())),
                         )
-                        .drag_over::<DragPayload>(move |style, drag, _, _| {
-                            if matches!(drag, DragPayload::Key { index: from, .. } if *from == index)
-                            {
-                                style
-                            } else {
-                                style.border_color(rgb(ACCENT)).bg(rgba(0x82b2ff33))
-                            }
-                        })
-                        .on_drop(cx.listener(
-                            move |app, drag: &DragPayload, window, cx| {
-                                app.drop_on_key(index, drag, window, cx)
-                            },
-                        ));
+                        .on_drop(cx.listener(move |app, drag: &DragPayload, window, cx| {
+                            app.drop_on_key(index, drag, window, cx)
+                        }));
+                    bezel = bezel.drag_over::<DragPayload>(move |style, drag, _, _| {
+                        if matches!(drag, DragPayload::Key { index: from, .. } if *from == index) {
+                            style
+                        } else {
+                            style.border_color(rgb(ACCENT)).bg(rgba(0x82b2ff33))
+                        }
+                    });
                 }
 
-                line = line.child(
-                    tile.child(
-                        div()
-                            .size(px(KEY))
-                            .rounded(px(12.))
-                            .overflow_hidden()
-                            .bg(rgb(0x000000))
-                            .children(image.map(|image| img(image).size(px(KEY)).rounded(px(12.)))),
-                    ),
-                );
+                let number = text(13., if selected { BACKGROUND } else { TEXT })
+                    .debug_selector(move || {
+                        if selected {
+                            format!("selected number {}", index + 1)
+                        } else {
+                            format!("number {}", index + 1)
+                        }
+                    })
+                    .absolute()
+                    .top(px(0.))
+                    .w(px(28.))
+                    .h(px(18.))
+                    .line_height(px(18.))
+                    .text_center()
+                    .font_weight(FontWeight::BOLD)
+                    .rounded(px(6.))
+                    .bg(rgb(if selected { ACCENT } else { EDGE }))
+                    .child((index + 1).to_string());
+                let face = div()
+                    .debug_selector(move || format!("face {}", index + 1))
+                    .size(px(KEY))
+                    .rounded(px(12.))
+                    .overflow_hidden()
+                    .bg(rgb(0x000000))
+                    .children(image.map(|image| img(image).size(px(KEY)).rounded(px(12.))));
+                line = line.child(tile.child(bezel.child(face)).child(number));
             }
             rows = rows.child(line);
         }
 
         let frame = div()
             .debug_selector(|| "deck".into())
-            .p(px(26.))
+            .px(px(26.))
+            .pt(px(12.))
+            .pb(px(18.))
             .rounded(px(30.))
             .bg(rgb(FRAME))
             .border_1()
@@ -1742,7 +1801,16 @@ mod tests {
         &'a mut VisualTestContext,
         Rc<RefCell<FakeDeck>>,
     ) {
-        open_with(cx, path, Arc::new(Releases::new(Vec::new())))
+        open_with(cx, path, Arc::new(Releases::new(Vec::new())), ready_host())
+    }
+
+    fn ready_host() -> View {
+        View {
+            host: std::process::id() + 3,
+            bundled: true,
+            login: Some(Ok(LoginItem::Off)),
+            ..View::default()
+        }
     }
 
     /// `open`, with GitHub's releases from `releases`.
@@ -1750,6 +1818,7 @@ mod tests {
         cx: &'a mut TestAppContext,
         path: &Path,
         releases: Arc<Releases>,
+        initial: View,
     ) -> (
         Entity<AppView>,
         &'a mut VisualTestContext,
@@ -1770,15 +1839,7 @@ mod tests {
         let deck_path = path.to_owned();
         let (app, cx) = cx.add_window_view(|_, cx| {
             let mut app = AppView::new(deck_path, effects, cx);
-            app.update_host(
-                View {
-                    host: std::process::id() + 3,
-                    bundled: true,
-                    login: Some(Ok(LoginItem::Off)),
-                    ..View::default()
-                },
-                cx,
-            );
+            app.update_host(initial, cx);
             app
         });
         cx.update(|window, _| window.activate_window());
@@ -2089,9 +2150,19 @@ mod tests {
         assert!(cx.debug_bounds("save").is_none());
         assert!(cx.debug_bounds("com.example.net.clients Unused").is_some());
 
-        click("key 15", cx);
+        let number = cx.debug_bounds("number 15").expect("last key number");
+        let face = cx.debug_bounds("face 15").expect("last key image");
+        let above = cx.debug_bounds("face 10").expect("image above it");
+        assert!(above.bottom() <= number.top() && number.bottom() <= face.top());
+        assert_eq!(face.size, gpui::size(px(108.), px(108.)));
+        assert_eq!(number.center().x, face.center().x);
+        click("number 15", cx);
+        click("settings", cx);
+        assert!(app.read_with(cx, |app, _| app.page == Page::Settings
+            && app.settings_section == SettingsSection::General));
+        click("done", cx);
         click("com.example.net.clients", cx);
-        assert!(cx.debug_bounds("com.example.net.clients Key 15").is_some());
+        assert!(cx.debug_bounds("action key 15").is_some());
         let wanted = Key::Plugin {
             action: "com.example.net.clients".into(),
             settings: serde_json::Map::new(),
@@ -2109,19 +2180,13 @@ mod tests {
         );
 
         drag("com.example.net.clients", "key 2", cx);
-        assert!(
-            cx.debug_bounds("com.example.net.clients Keys 2, 15")
-                .is_some()
-        );
+        assert!(cx.debug_bounds("action key 2").is_some());
         drag("key 2", "key 1", cx);
-        assert!(
-            cx.debug_bounds("com.example.net.clients Keys 1, 15")
-                .is_some()
-        );
+        assert!(cx.debug_bounds("action key 1").is_some());
         click("key 15", cx);
         click("clear key", cx);
         let single = cx
-            .debug_bounds("com.example.net.clients Key 1")
+            .debug_bounds("com.example.net.clients")
             .expect("only key 1");
         let mut cleared = DeckFile::load(&path).expect("load the cleared deck");
         assert!(
@@ -2145,13 +2210,9 @@ mod tests {
         });
         cx.run_until_parked();
         let row = cx.debug_bounds("com.example.net.clients").expect("clients");
-        let keys = cx
-            .debug_bounds(
-                "com.example.net.clients Keys 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
-            )
-            .expect("every key");
+        let keys = cx.debug_bounds("action key 15").expect("last key");
         assert!(
-            keys.size.height > single.size.height
+            row.size.height > single.size.height
                 && keys.right() <= row.right()
                 && keys.bottom() <= row.bottom(),
             "{keys:?} in {row:?}"
@@ -2191,6 +2252,7 @@ mod tests {
         click("done", cx);
         drag("com.divmode.system-monitor.overview", "key 1", cx);
         drag("com.divmode.system-monitor.overview", "key 15", cx);
+        drag("com.divmode.system-monitor.cpu", "key 8", cx);
         drag("com.divmode.system-monitor.cpu", "key 9", cx);
         drag("com.divmode.system-monitor.storage", "key 9", cx);
         drag("com.divmode.system-monitor.memory", "key 10", cx);
@@ -2216,6 +2278,63 @@ mod tests {
         assert_eq!(saved.keys, wanted.keys);
         assert_eq!(host.borrow_mut().keys(), wanted.keys);
 
+        // Even at minimum height a later key with the same action opens
+        // with its own controls in view. The heading returns to that key.
+        click("done", cx);
+        cx.simulate_resize(gpui::size(px(1060.), px(760.)));
+        click("key 15", cx);
+        let before = fs::read(&path).expect("assigned deck");
+        click("settings", cx);
+        assert!(app.read_with(cx, |app, _| app.page == Page::Settings
+            && app.settings_section
+                == SettingsSection::Plugin("com.divmode.system-monitor".into())));
+        let viewport = cx.debug_bounds("settings screen").expect("Settings");
+        let selected = cx.debug_bounds("selected settings key 15").expect("key 15");
+        let option = cx.debug_bounds("field key 15.ram=Percent").expect("RAM");
+        assert!(app.read_with(cx, |app, _| app.settings_scroll.offset().y < px(0.)));
+        assert!(
+            selected.top() >= viewport.top() && option.bottom() <= viewport.bottom(),
+            "{selected:?} and {option:?} in {viewport:?}"
+        );
+        let on_deck = |cx: &mut VisualTestContext| {
+            app.read_with(cx, |app, _| match &app.screen {
+                Screen::Deck(deck) if app.page == Page::Deck => deck.selected.map(|i| i + 1),
+                _ => None,
+            })
+        };
+        click("settings key 15", cx);
+        assert_eq!(on_deck(cx), Some(15));
+
+        // The plugin's Settings link should reveal the same key as the title button.
+        click("settings of com.divmode.system-monitor", cx);
+        let option = cx.debug_bounds("field key 15.ram=Percent").expect("RAM");
+        assert!(
+            option.top() >= viewport.top() && option.bottom() <= viewport.bottom(),
+            "{option:?} in {viewport:?}"
+        );
+        click("done", cx);
+
+        // Clicking a number inside a different action must never assign it.
+        click("action key 8", cx);
+        assert_eq!(on_deck(cx), Some(8));
+        assert!(cx.debug_bounds("selected number 8").is_some());
+        click("settings", cx);
+        assert!(cx.debug_bounds("selected settings key 8").is_some());
+        click("settings key 8", cx);
+        click("action key 1", cx);
+        assert_eq!(on_deck(cx), Some(1));
+        click("action key 15", cx);
+        assert_eq!(on_deck(cx), Some(15));
+        click("action key 9", cx);
+        click("settings", cx);
+        assert!(cx.debug_bounds("selected settings key 9").is_some());
+        click("settings key 9", cx);
+        assert_eq!(on_deck(cx), Some(9));
+        assert_eq!(fs::read(&path).expect("after navigation"), before);
+
+        cx.simulate_resize(gpui::size(px(1060.), px(1100.)));
+        click("action key 10", cx);
+        click("settings of com.divmode.system-monitor", cx);
         // Let the watcher report the actual permission change. A pending
         // writable snapshot from the edits above must already be drained.
         let original = fs::metadata(&path).expect("read permissions").permissions();
@@ -2240,11 +2359,18 @@ mod tests {
             wanted.keys
         );
         click("done", cx);
-        assert!(
-            cx.debug_bounds("com.divmode.system-monitor.overview Keys 1, 15")
-                .is_some()
-        );
+        let overview = cx
+            .debug_bounds("com.divmode.system-monitor.overview")
+            .expect("Overview");
+        assert!(overview.contains(&cx.debug_bounds("action key 1").expect("first").center()));
+        assert!(overview.contains(&cx.debug_bounds("action key 15").expect("last").center()));
         assert!(cx.debug_bounds("field key 10.ram=Percent").is_some());
+        click("action key 8", cx);
+        assert_eq!(on_deck(cx), Some(8));
+        click("settings", cx);
+        click("settings key 10", cx);
+        assert_eq!(on_deck(cx), Some(10));
+        assert_eq!(fs::read(&path).expect("managed deck"), before);
         fs::set_permissions(&path, original).expect("restore scratch file permissions");
     }
 
@@ -2381,6 +2507,7 @@ mod tests {
         // key for another finishes it.
         click("field key 1.site", cx);
         cx.simulate_input("lab");
+        click("action key 1", cx);
         drag("com.example.net.clients", "key 1", cx);
         assert!(
             !fs::read_to_string(&path)
@@ -2603,6 +2730,54 @@ mod tests {
         fs::write(folder.join("baredeck.json"), fields.to_string()).expect("write baredeck.json");
     }
 
+    /// A plugin installed outside the editor can first appear in the scan
+    /// triggered by opening Settings for an already assigned key.
+    #[gpui::test]
+    fn settings_follows_a_newly_installed_plugin(cx: &mut TestAppContext) {
+        check_settings_discovery(cx, "settings-discovery", ready_host());
+    }
+
+    #[gpui::test]
+    fn settings_waits_for_bundled_plugins_at_startup(cx: &mut TestAppContext) {
+        let mut starting = ready_host();
+        starting.bundled = false;
+        check_settings_discovery(cx, "settings-startup", starting);
+    }
+
+    fn check_settings_discovery(cx: &mut TestAppContext, name: &str, initial: View) {
+        let path = scratch_deck(name);
+        let mut file = DeckFile::load(&path).expect("deck");
+        let mut edits = file.saved.clone();
+        edits.keys[2] = Key::Plugin {
+            action: "com.example.many.show".into(),
+            settings: serde_json::Map::new(),
+        };
+        file.save(&edits).expect("assign the missing plugin");
+        let bundled = initial.bundled;
+        let (app, cx, _) = open_with(cx, &path, Arc::new(Releases::new(Vec::new())), initial);
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        click("done", cx);
+        click("key 3", cx);
+        install_many(&path);
+        click("settings", cx);
+        if !bundled {
+            app.update(cx, |app, cx| app.update_host(ready_host(), cx));
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("nav com.example.many").is_some());
+        assert!(cx.debug_bounds("selected settings key 3").is_some());
+
+        // Choose another section before the background scan can finish.
+        click("done", cx);
+        app.update(cx, |app, cx| {
+            app.open_settings(cx);
+            app.select_settings_section(SettingsSection::StreamDeck, cx);
+        });
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.settings_section
+            == SettingsSection::StreamDeck));
+    }
+
     /// Settings has a section for each installed plugin whether or not its
     /// keys are on the deck, and the action list's Settings link opens it.
     #[gpui::test]
@@ -2635,6 +2810,20 @@ mod tests {
         click("settings of com.example.many", cx);
         assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
         assert!(cx.debug_bounds("section com.example.many").is_some());
+
+        // A key with only text fields links to its inspector. Leaving by
+        // that link finishes the plugin draft just like Done.
+        click("done", cx);
+        drag("com.example.many.show", "key 3", cx);
+        click("settings", cx);
+        click("field plugin.every", cx);
+        cx.simulate_input("10");
+        click("settings key 3", cx);
+        assert!(cx.debug_bounds("field key 3.line1").is_some());
+        assert_eq!(
+            Config::load(&path).expect("deck").plugins["com.example.many"]["every"],
+            10
+        );
     }
 
     /// Back acts like Done, including when the mouse utility sends a
@@ -3020,7 +3209,7 @@ mod tests {
         Arc<Releases>,
     ) {
         let releases = Arc::new(Releases::new(archive));
-        let (app, cx, fake) = open_with(cx, path, Arc::clone(&releases));
+        let (app, cx, fake) = open_with(cx, path, Arc::clone(&releases), ready_host());
         cx.simulate_resize(gpui::size(px(1200.), px(1200.)));
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
         cx.run_until_parked();
