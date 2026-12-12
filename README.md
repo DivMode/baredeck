@@ -43,6 +43,19 @@ same keys against the same server. A blinking key
 costs the plugin nothing: it asks once, and BareDeck alternates the two frames
 itself.
 
+The background host and editor now run separately. In a December 2026
+test on Apple silicon with USB access blocked, macOS `footprint` reported
+the following for the release build. The host was retrying the device
+connection. Each row excludes the plugin's own memory.
+
+| BareDeck with one System Monitor key | Host | Editor |
+|---|---:|---:|
+| Started hidden | 20.4 MiB | No process |
+| Window open | 21.2 MiB | 372.1 MiB |
+
+The editor owns the window's graphics allocations. Closing it ends that
+process. Settings includes the editor in the total while it is open.
+
 ## Design
 
 - **One native host process**, plus one small native process for each plugin
@@ -56,8 +69,8 @@ itself.
   that speak the OpenAction protocol, with no web view or JavaScript runtime. A
   deck without plugin keys runs no plugin code: no thread, socket or timer.
 - **Nothing heavy in the background.** One process drives the deck and shows
-  a menu bar or tray icon; its window (GPUI) exists only while you have it
-  open.
+  a menu bar or tray icon. The same program runs the editor in a separate
+  process only while its window is open.
 - **macOS, Linux and Windows**, each checked by CI on every change.
 
 See [`docs/adr/0001-architecture.md`](docs/adr/0001-architecture.md).
@@ -204,13 +217,14 @@ VoiceOver or the keyboard on macOS; right-clicking it opens its menu, which
 says what the deck is doing (such as "Deck running" or "Stream Deck unplugged")
 and has Show BareDeck and Quit BareDeck.
 
-Closing the window leaves the deck running, with the icon; on Linux the window
-minimizes instead. Show BareDeck, or opening BareDeck again, brings the
-window back: only one BareDeck runs at a time. Quit BareDeck, from the icon,
-the app menu or Cmd-Q on macOS, or from the window's title bar on Linux and
-Windows, clears the keys, turns the deck's backlight
-off and exits. An unplugged Stream Deck does not stop BareDeck: it finds the
-deck again within a few seconds of plugging it in.
+Closing the window ends the editor and releases its graphics memory. The
+deck, plugins and icon keep running. Show BareDeck, or opening BareDeck
+again, brings the editor forward or starts it if closed. There is only one
+host and at most one editor, both from the same installation. Quit BareDeck
+clears the keys, turns off the backlight and exits both processes. Choose
+Quit from the icon, the app menu or Cmd-Q on macOS, or the window's title
+bar on Linux and Windows. BareDeck keeps running if you unplug the Stream
+Deck and finds it within a few seconds of plugging it back in.
 
 The "Show the icon in the menu bar" switch in Settings ("in the tray" on Linux
 and Windows; `show_menu_bar_icon` in `deck.toml`) hides the icon. Without it,
@@ -241,12 +255,12 @@ Linux and Windows) opens Settings in the same window, with a section list on
 the left; Done returns to the keys:
 
 - **General.** Resource usage shows the total memory and CPU used by BareDeck
-  and its plugins, with separate figures for the app, the plugins together
-  and each plugin the keys use. Click a plugin to open its settings. Readings
-  refresh every two seconds. CPU is measured per core, so the total can
-  exceed 100%. A dash means a reading is missing, including CPU until the
-  second reading. General also has "Start when I log in", the icon's switch
-  and the deck file's path.
+  and its plugins, with separate figures for the background host, the editor,
+  the plugins together and each plugin the keys use. Click a plugin to open
+  its settings. Readings refresh every two seconds. CPU is measured per
+  core, so the total can exceed 100%. A dash means a reading is missing,
+  including CPU until the second reading. General also has "Start when I log
+  in", the icon's switch and the deck file's path.
 - **Stream Deck.** Brightness.
 - **One section per installed plugin**, whether or not a key uses it: whether
   the deck runs it, its memory and CPU use and Restart (or that no key uses

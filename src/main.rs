@@ -39,6 +39,9 @@ struct Cli {
     #[cfg(windows)]
     #[arg(long, hide = true, requires = "hidden", requires = "config")]
     keep_alive: bool,
+    /// Internal child mode. Require the host's release and its inherited pipes.
+    #[arg(long, hide = true, requires = "config", conflicts_with = "hidden")]
+    editor: Option<String>,
     #[command(subcommand)]
     command: Option<Mode>,
 }
@@ -86,6 +89,13 @@ fn main() -> Result<()> {
     signature::check()?;
     let cli = Cli::parse();
     let Some(command) = cli.command else {
+        if let Some(version) = cli.editor {
+            anyhow::ensure!(
+                version == env!("CARGO_PKG_VERSION"),
+                "BareDeck was updated. Quit and reopen it."
+            );
+            return window::editor(cli.config.context("missing editor config")?);
+        }
         #[cfg(windows)]
         if cli.keep_alive
             && let Some(config) = &cli.config
@@ -115,7 +125,7 @@ fn main() -> Result<()> {
     }
 }
 
-/// GPUI runs on the main thread; the deck runs on its own.
+/// Only the background host detaches from a Windows console.
 fn open_app(config: Option<PathBuf>, start: window::Start) -> Result<()> {
     let path = match config {
         Some(path) => path,

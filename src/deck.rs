@@ -43,7 +43,7 @@ pub enum Command {
 }
 
 /// What the deck is doing, for the window and the menu bar icon.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct State {
     /// Whether a Stream Deck MK.2 is open.
     pub device: bool,
@@ -90,10 +90,7 @@ impl Running {
         })
     }
 
-    /// A deck with no thread, for the window's tests: they read the commands
-    /// sent to it. They keep the state sender, so the window's `follow` keeps
-    /// running rather than finding the deck stopped. With no thread to wait
-    /// for, `stop` returns at once.
+    /// Observe host commands in tests without opening USB or running plugins.
     #[cfg(test)]
     pub(crate) fn for_test() -> (Self, mpsc::UnboundedReceiver<Command>, watch::Sender<State>) {
         let (commands, received) = mpsc::unbounded_channel();

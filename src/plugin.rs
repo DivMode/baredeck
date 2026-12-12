@@ -158,6 +158,25 @@ impl Image {
     }
 }
 
+// Only the original image crosses the editor pipe. Rebuild the derived hash
+// and SVG pixels on the editor's reader thread, never on the deck's loop.
+impl serde::Serialize for Image {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::prelude::*;
+        serializer.serialize_str(&BASE64_STANDARD.encode(self.bytes()))
+    }
+}
+
+impl<'de> Deserialize<'de> for Image {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use base64::prelude::*;
+        let bytes = BASE64_STANDARD
+            .decode(String::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self::parse(bytes))
+    }
+}
+
 impl PartialEq for Image {
     fn eq(&self, other: &Self) -> bool {
         self.hash == other.hash && self.bytes == other.bytes
@@ -174,7 +193,7 @@ impl Hash for Image {
 
 /// A plugin the deck uses, for the window's plugin list (ADR 0006
 /// decision 11).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct InUse {
     pub uuid: String,
     /// Its name from its manifest, or its UUID when that can't be used.
@@ -183,7 +202,7 @@ pub struct InUse {
 }
 
 /// What a plugin the deck uses is doing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub enum Condition {
     /// Started, and not connected yet. A program that never connects still
     /// costs while it runs, so its cost is read too.

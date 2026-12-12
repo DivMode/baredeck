@@ -35,7 +35,7 @@ use windows as platform;
 pub use windows::{Handle, leave_own_console, supervise, wide};
 
 /// The login item, as `apply` left it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LoginItem {
     /// BareDeck does not start at login.
     Off,
