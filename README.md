@@ -43,6 +43,19 @@ same keys against the same server. A blinking key
 costs the plugin nothing: it asks once, and BareDeck alternates the two frames
 itself.
 
+The background host and editor now run separately. In a December 2026
+test on Apple silicon with USB access blocked, macOS `footprint` reported
+the following for the release build. The host was retrying the device
+connection. Each row excludes the plugin's own memory.
+
+| BareDeck with one System Monitor key | Host | Editor |
+|---|---:|---:|
+| Started hidden | 20.4 MiB | No process |
+| Window open | 21.2 MiB | 372.1 MiB |
+
+The editor owns the window's graphics allocations. Closing it ends that
+process. Settings includes the editor in the total while it is open.
+
 ## Design
 
 - **One native host process**, plus one small native process for each plugin
@@ -246,8 +259,8 @@ the left; Done returns to the keys:
   the plugins together and each plugin the keys use. Click a plugin to open
   its settings. Readings refresh every two seconds. CPU is measured per
   core, so the total can exceed 100%. A dash means a reading is missing,
-  including CPU until the second reading. General also has "Start when I log in", the icon's switch
-  and the deck file's path.
+  including CPU until the second reading. General also has "Start when I log
+  in", the icon's switch and the deck file's path.
 - **Stream Deck.** Brightness.
 - **One section per installed plugin**, whether or not a key uses it: whether
   the deck runs it, its memory and CPU use and Restart (or that no key uses

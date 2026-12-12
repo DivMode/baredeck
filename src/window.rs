@@ -144,6 +144,10 @@ pub fn editor(path: PathBuf) -> Result<()> {
         cx.on_window_closed(move |cx| {
             if cx.windows().is_empty() {
                 closed.set(Exit::Closed);
+                // GPUI already stops on last close on Linux and Windows.
+                // On X11, calling quit here would reborrow the client
+                // while it is dispatching WM_DELETE_WINDOW.
+                #[cfg(target_os = "macos")]
                 cx.quit();
             }
         })
