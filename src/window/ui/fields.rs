@@ -18,14 +18,6 @@ use crate::{
 
 use super::*;
 
-/// The field's place in debug selectors and element IDs.
-fn scope_name(target: &Target) -> &'static str {
-    match target {
-        Target::Key { .. } => "key",
-        Target::Plugin(_) => "plugin",
-    }
-}
-
 /// The input of a text, number or file field, while the window may show it.
 /// What it holds mirrors the session: typing goes to the session, and the
 /// session's text is put back in it.
@@ -281,6 +273,81 @@ impl AppView {
         Some(section("Settings", body))
     }
 
+    /// Also offer per-key choices and switches in the plugin's section.
+    /// These edits are complete on click. Typed drafts stay in the inspector.
+    pub(super) fn render_key_options(
+        &self,
+        plugin: &plugin::Installed,
+        deck: &DeckScreen,
+        availability: Availability,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Div> {
+        let mut cards = Vec::new();
+        let Some(Ok(schema)) = &plugin.fields else {
+            return cards;
+        };
+        let mut hints = Vec::new();
+        for offered in plugin.actions.iter().filter(|action| action.for_keys) {
+            let Some(fields) = schema.actions.get(&offered.uuid) else {
+                continue;
+            };
+            let options: Vec<_> = fields
+                .iter()
+                .filter(|field| matches!(field.kind, Kind::Choice(_) | Kind::Switch))
+                .collect();
+            if options.is_empty() {
+                continue;
+            }
+            let mut keys = deck.assigned_keys(&offered.uuid).peekable();
+            if keys.peek().is_none() {
+                let how = if availability == Availability::Enabled && plugin.cannot_run.is_none() {
+                    format!(
+                        "Drag {} from Actions onto a key to configure it here.",
+                        offered.name
+                    )
+                } else {
+                    format!("No key is assigned to {}.", offered.name)
+                };
+                hints.push(
+                    div()
+                        .debug_selector(|| format!("assign {}", offered.uuid))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(text(13., TEXT).child(how))
+                        .children(offered.tooltip.as_ref().map(|description| {
+                            text(12., MUTED)
+                                .line_height(relative(1.4))
+                                .child(description.clone())
+                        })),
+                );
+                continue;
+            }
+            for index in keys {
+                let target = Target::Key {
+                    index,
+                    action: offered.uuid.clone(),
+                };
+                let Some(values) = deck.session.settings(&target) else {
+                    continue;
+                };
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .children(options.iter().map(|field| {
+                        self.render_field(&target, field, values.get(&field.name), availability, cx)
+                    }));
+                cards.push(section(
+                    &format!("Key {} · {}", index + 1, offered.name),
+                    body,
+                ));
+            }
+        }
+        cards.extend(hints);
+        cards
+    }
+
     /// The selected plugin key's own settings: the fields its plugin's
     /// `baredeck.json` describes for this key, with any other settings
     /// read-only beneath them; or, without that file, every setting read-only.
@@ -377,7 +444,11 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let enabled = availability == Availability::Enabled;
-        let id = format!("{}.{}", scope_name(target), field.name);
+        // Several keys can offer the same field in one Settings section.
+        let id = match target {
+            Target::Key { index, .. } => format!("key {}.{}", index + 1, field.name),
+            Target::Plugin(_) => format!("plugin.{}", field.name),
+        };
         let input = self
             .field_inputs
             .iter()

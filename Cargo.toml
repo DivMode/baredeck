@@ -55,8 +55,8 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 libc = ">=0.2.189, <0.2.190"
 # BareDeck.app checks its own signature before it reads a file (src/signature.rs).
 security-framework = "3"
-# Hides the Dock icon while no window is open, and sends the Accessibility
-# press on the menu bar icon to the app.
+# Run the host's AppKit loop and dispatch tray changes to its main thread.
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "objc2"] }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",

@@ -58,13 +58,6 @@ impl AppView {
                 ));
         }
 
-        let selected_action =
-            deck.selected
-                .and_then(|index| match &deck.session.edits().keys[index] {
-                    Key::Plugin { action, .. } => Some(action.as_str()),
-                    Key::Empty => None,
-                });
-
         let mut position: usize = 0;
         for (group_index, plugin) in installed.iter().enumerate() {
             let runs = plugin.cannot_run.is_none();
@@ -109,12 +102,27 @@ impl AppView {
             let mut any_action = false;
             for offered in plugin.actions.iter().filter(|offered| offered.for_keys) {
                 any_action = true;
-                let chosen = selected_action == Some(offered.uuid.as_str());
+                let indices: Vec<_> = deck.assigned_keys(&offered.uuid).collect();
+                let chosen = deck.selected.is_some_and(|index| indices.contains(&index));
+                let assignment = match indices.as_slice() {
+                    [] => "Unused".to_owned(),
+                    [index] => format!("Key {}", index + 1),
+                    many => format!(
+                        "Keys {}",
+                        many.iter()
+                            .map(|index| (index + 1).to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                };
                 let selector = offered.uuid.clone();
                 let mut row = div()
                     .id(("action", position))
                     .debug_selector(|| selector)
                     .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(7.))
@@ -130,8 +138,21 @@ impl AppView {
                             .border_color(rgb(EDGE))
                             .text_color(rgb(if enabled { TEXT } else { MUTED }))
                     })
-                    .when(!enabled, |this| this.opacity(0.6))
-                    .child(offered.name.clone());
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(offered.name.clone()),
+                    )
+                    .child(
+                        text(12., if indices.is_empty() { MUTED } else { ACCENT })
+                            .debug_selector(|| format!("{} {assignment}", offered.uuid))
+                            .flex_none()
+                            .max_w(px(122.))
+                            .text_right()
+                            .child(assignment),
+                    );
                 position += 1;
 
                 if enabled {

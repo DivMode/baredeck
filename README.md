@@ -43,15 +43,20 @@ same keys against the same server. A blinking key
 costs the plugin nothing: it asks once, and BareDeck alternates the two frames
 itself.
 
-The background host and editor now run separately. In a December 2026
-test on Apple silicon with USB access blocked, macOS `footprint` reported
-the following for the release build. The host was retrying the device
-connection. Each row excludes the plugin's own memory.
+The background host and editor run separately. In December 2026 we measured
+the release build on Apple silicon with macOS `footprint`. We changed the
+layout on the same host, running each plugin alone for a minute. USB access
+was blocked, so the host retried the device connection. System Monitor read
+local counters. The other plugins had no accounts configured.
 
-| BareDeck with one System Monitor key | Host | Editor |
-|---|---:|---:|
-| Started hidden | 20.4 MiB | No process |
-| Window open | 21.2 MiB | 372.1 MiB |
+| Layout | Host | Plugin | Editor |
+|---|---:|---:|---:|
+| Empty | 17.1 MiB | — | Closed |
+| System Monitor Overview | 18.9 MiB | 2.4 MiB | Closed |
+| UniFi clients | 21.5 MiB | 2.7 MiB | Closed |
+| Grafana firing alerts | 20.2 MiB | 2.6 MiB | Closed |
+| T3 Code Overview | 18.7 MiB | 2.6 MiB | Closed |
+| System Monitor Overview with the window open | 20.9 MiB | 2.2 MiB | 399.6 MiB |
 
 The editor owns the window's graphics allocations. Closing it ends that
 process. Settings includes the editor in the total while it is open.
@@ -217,8 +222,9 @@ VoiceOver or the keyboard on macOS; right-clicking it opens its menu, which
 says what the deck is doing (such as "Deck running" or "Stream Deck unplugged")
 and has Show BareDeck and Quit BareDeck.
 
-Closing the window ends the editor and releases its graphics memory. The
-deck, plugins and icon keep running. Show BareDeck, or opening BareDeck
+On macOS, only the editor appears in the Dock. The background host uses
+the menu bar. Closing the window ends the editor and releases its graphics
+memory. The deck, plugins and icon keep running. Show BareDeck, or opening BareDeck
 again, brings the editor forward or starts it if closed. There is only one
 host and at most one editor, both from the same installation. Quit BareDeck
 clears the keys, turns off the backlight and exits both processes. Choose
@@ -245,14 +251,17 @@ why on the deck itself (see [T3 Code plugin](#t3-code-plugin)), and its log in
 `deck.toml` is the deck. The window shows the 15 keys in the middle exactly as
 the Stream Deck draws them, live from their plugins, the selected key's name,
 description, settings and Clear key underneath, and every installed plugin's
-actions on the right. Select a key and click an action, drag an action onto any
+actions on the right. Each action lists the keys that use it or says **Unused**.
+The highlight follows the selected key. The dot beside a plugin shows its
+status. Select a key and click an action, drag an action onto any
 key, or drag one key onto another to swap them, settings and all. It has no
 settings of its own: everything it shows comes from the file, and everything it
 changes is a line you could also edit by hand.
 
 The Settings button at the top of the window (or Cmd-, on macOS, Ctrl-, on
 Linux and Windows) opens Settings in the same window, with a section list on
-the left; Done returns to the keys:
+the left. **Done** and the mouse Back button both return to the keys.
+On macOS you can also press **⌘[**.
 
 - **General.** Resource usage shows the total memory and CPU used by BareDeck
   and its plugins, with separate figures for the background host, the editor,
@@ -266,8 +275,9 @@ the left; Done returns to the keys:
   the deck runs it, its memory and CPU use and Restart (or that no key uses
   it), the settings all its keys share (such as UniFi Network's console and API
   key file or T3 Code's address and token file), and Update when it came from
-  GitHub. Each plugin's heading in the action list has a Settings link straight
-  to its section.
+  GitHub. You can also change each key's choices and switches here. Select
+  the key in the deck grid to edit its text, numbers and file paths. Each
+  plugin's heading in the action list links straight to its Settings section.
 - **Install a plugin.** Installing plugins from GitHub.
 
 There is no Save button: every finished edit writes `deck.toml` at once,
@@ -666,6 +676,10 @@ share in use. Its colour shows the pressure macOS reports. Green means
 normal, amber with **!** means warning and red with **!!** means critical.
 A grey bar means pressure is unavailable. The same cues appear on **Memory**.
 The CPU bar turns amber at 75% and red at 90%.
+
+Open **Settings → System Monitor** to change the options for each assigned
+key. You can also select the key in the deck grid. Both places edit the
+same settings.
 
 Set **RAM display** on either key to **Used / total GB** (the default) or
 **Percent**. To keep storage visible on a second key, choose **Overview**

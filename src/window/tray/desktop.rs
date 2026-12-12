@@ -1,6 +1,8 @@
 //! Keep the native tray event loop alive without creating a graphics surface.
 
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+#[cfg(not(target_os = "macos"))]
+use anyhow::anyhow;
 use tokio::sync::mpsc;
 
 use super::{Request, Tray};
@@ -49,44 +51,10 @@ fn run_loop(host: Host, mut icon: Icon) -> Result<()> {
         .map_err(|_| anyhow!("BareDeck host stopped unexpectedly"))
 }
 
-// GPUI's AppKit loop installs the reopen delegate. It creates a Metal
-// renderer only when opening a window, which this process never does.
 #[cfg(target_os = "macos")]
-fn run_loop(host: Host, mut icon: Icon) -> Result<()> {
-    use gpui::Application;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    let main =
-        objc2::MainThreadMarker::new().ok_or_else(|| anyhow!("tray needs the main thread"))?;
-    let application = Application::new();
-    let reopen = host.requests.clone();
-    application.on_reopen(move |_| drop(reopen.send(Request::Show)));
-    let quit = host.requests.clone();
-    let (send, mut updates) = mpsc::unbounded_channel();
-    let worker = host.start(move |line| drop(send.send(line)))?;
-    application.run(move |cx| {
-        NSApplication::sharedApplication(main)
-            .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
-        let mut worker = Some(worker);
-        cx.on_app_quit(move |_| {
-            drop(quit.send(Request::Quit));
-            if let Some(worker) = worker.take()
-                && worker.join().is_err()
-            {
-                eprintln!("BareDeck host stopped unexpectedly");
-            }
-            async {}
-        })
-        .detach();
-        cx.spawn(async move |cx| {
-            while let Some(line) = updates.recv().await {
-                icon.set(line);
-            }
-            drop(cx.update(|cx| cx.quit()));
-        })
-        .detach();
-    });
-    Ok(())
-}
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::run_loop;
 
 // tray-icon owns a Win32 window on this thread. Dispatch its messages
 // directly instead of running GPUI's DirectX devices and vsync thread.
