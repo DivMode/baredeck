@@ -4,7 +4,7 @@
   "Name": "System Monitor",
   "Version": "0.1.0.0",
   "Author": "DivMode",
-  "Description": "CPU and memory use of the Mac BareDeck runs on.",
+  "Description": "CPU, RAM, memory pressure, swap and free disk space on this Mac.",
   "URL": "https://github.com/DivMode/baredeck",
   "Category": "System Monitor",
   "Icon": "imgs/plugin",
@@ -24,7 +24,7 @@
     {
       "UUID": "com.divmode.system-monitor.memory",
       "Name": "Memory",
-      "Tooltip": "RAM in use out of this Mac's total physical memory, excluding cached files and purgeable memory",
+      "Tooltip": "RAM in use and macOS memory pressure",
       "Icon": "imgs/plugin",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plugin" }]
@@ -32,7 +32,7 @@
     {
       "UUID": "com.divmode.system-monitor.overview",
       "Name": "Overview",
-      "Tooltip": "This Mac's CPU and memory use, as percentages",
+      "Tooltip": "CPU, RAM and memory pressure. Press to switch to swap used and free disk space.",
       "Icon": "imgs/plugin",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plugin" }]

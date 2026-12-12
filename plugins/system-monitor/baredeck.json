@@ -1,4 +1,41 @@
 {
   "plugin": [],
-  "actions": {}
+  "actions": {
+    "com.divmode.system-monitor.overview": [
+      {
+        "name": "view",
+        "label": "Initial view",
+        "type": "choice",
+        "default": "system",
+        "options": [
+          { "value": "system", "label": "CPU + RAM" },
+          { "value": "storage", "label": "Swap + Disk" }
+        ],
+        "help": "Press the key to switch views. The RAM meter colour shows macOS memory pressure."
+      },
+      {
+        "name": "ram",
+        "label": "RAM display",
+        "type": "choice",
+        "default": "gb",
+        "options": [
+          { "value": "gb", "label": "Used / total GB" },
+          { "value": "percent", "label": "Percent" }
+        ]
+      }
+    ],
+    "com.divmode.system-monitor.memory": [
+      {
+        "name": "ram",
+        "label": "RAM display",
+        "type": "choice",
+        "default": "gb",
+        "options": [
+          { "value": "gb", "label": "Used / total GB" },
+          { "value": "percent", "label": "Percent" }
+        ],
+        "help": "The meter colour shows macOS memory pressure."
+      }
+    ]
+  }
 }

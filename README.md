@@ -644,22 +644,33 @@ without a window or menu bar. No setup or account is needed.
 | Action | ID | What the key shows |
 |---|---|---|
 | CPU | `com.divmode.system-monitor.cpu` | CPU in use across all cores, from 0% to 100% |
-| Memory | `com.divmode.system-monitor.memory` | RAM in use out of the Mac's physical memory, in GB |
-| Overview | `com.divmode.system-monitor.overview` | CPU and RAM in use, both as percentages |
+| Memory | `com.divmode.system-monitor.memory` | RAM used and macOS memory pressure |
+| Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. Press to see swap used and free startup disk space, then press again to return |
 
-The keys share one reading per second. CPU needs two readings, so the
-first percentage arrives after a second. Removing the last System Monitor
-key stops the plugin.
+For a single key, choose **Overview**. The RAM bar's length shows the
+share in use. Its colour shows the pressure macOS reports. Green means
+normal, amber with **!** means warning and red with **!!** means critical.
+A grey bar means pressure is unavailable. The same cues appear on **Memory**.
+The CPU bar turns amber at 75% and red at 90%.
 
-Memory includes app, wired and compressed memory. It excludes cached files
-and purgeable pages. The meters turn amber at 75% and red at 90% of
-capacity. The RAM meter shows the share in use, separate from macOS
-memory pressure.
+Set **RAM display** on either key to **Used / total GB** (the default) or
+**Percent**. To keep storage visible on a second key, choose **Overview**
+again and set its **Initial view** to **Swap + Disk**. Presses affect only
+that key and leave the saved view unchanged. In `deck.toml`, the equivalent
+key settings are `ram = "gb"` or `"percent"` and, for Overview, `view = "system"`
+(the default) or `"storage"`.
 
-With all three keys running on an Apple silicon Mac, the release build
-of the plugin used 2.6 MiB of memory and 9.9 ms of CPU time in 63 seconds.
-This measures the plugin alone, with BareDeck's headless plugin host and
-no USB device.
+RAM includes app, wired and compressed memory and excludes cached files
+and purgeable pages. RAM and swap use 2³⁰ bytes per GB. Disk space is
+available space on the startup data volume, in decimal units.
+The keys share one reading per second for each visible figure. CPU needs
+two readings, so the first percentage takes up to a second. Removing the
+last System Monitor key stops the plugin.
+
+Before pressure and storage were added, the release build used 2.6 MiB
+of memory and 9.9 ms of CPU time in 63 seconds with all three actions on
+an Apple silicon Mac. This measured the plugin alone, with BareDeck's
+headless plugin host and no USB device.
 
 #### UniFi plugin
 

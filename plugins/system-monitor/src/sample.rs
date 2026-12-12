@@ -1,9 +1,6 @@
-//! This Mac's CPU and memory use, read from macOS: the CPU ticks of all its
-//! cores together (`host_statistics`, `HOST_CPU_LOAD_INFO`), its page counts
-//! (`host_statistics64`, `HOST_VM_INFO64`) and its physical memory
-//! (`hw.memsize`). Each is one call into the kernel, with no file read.
+//! This Mac's CPU, memory and storage, read from macOS.
 
-use std::mem::MaybeUninit;
+use std::{ffi::CStr, mem::MaybeUninit};
 
 /// The CPU time all the cores have spent in each state since the Mac
 /// started, in the kernel's ticks. Each count wraps at `u32::MAX`.
@@ -83,6 +80,26 @@ impl Memory {
         )]
         let share = self.used as f64 * 100.0 / self.total as f64;
         share.min(100.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressure {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl Pressure {
+    // XNU bsd/kern/kern_memorystatus_notify.c converts the internal level
+    // to NOTE_MEMORYSTATUS_PRESSURE_* (bsd/sys/event_private.h) for sysctl.
+    fn from_dispatch(level: u32) -> Result<Self, String> {
+        match level {
+            1 => Ok(Self::Normal),
+            2 => Ok(Self::Warning),
+            4 => Ok(Self::Critical),
+            _ => Err(format!("Unknown memory pressure level {level}")),
+        }
     }
 }
 
@@ -167,6 +184,12 @@ impl System {
         if got != libc::KERN_SUCCESS {
             return Err(format!("host_statistics64 for the memory returned {got}"));
         }
+        // Revision 0 ends before the compressor and anonymous page counts.
+        let required = std::mem::offset_of!(libc::vm_statistics64, internal_page_count)
+            + size_of::<libc::natural_t>();
+        if (count as usize) < required / size_of::<libc::integer_t>() {
+            return Err("host_statistics64 omitted the anonymous page count".to_owned());
+        }
         // SAFETY: it started zeroed, which is a valid vm_statistics64 of
         // plain integers, and host_statistics64 filled it.
         let info = unsafe { info.assume_init() };
@@ -180,6 +203,37 @@ impl System {
             used: pages.used().saturating_mul(page),
             total,
         })
+    }
+
+    #[expect(unsafe_code, reason = "the pressure level comes only from sysctl")]
+    pub fn pressure() -> Result<Pressure, String> {
+        // SAFETY: sysctl_memorystatus_vm_pressure_level returns a uint32_t.
+        let level = unsafe { sysctl(c"kern.memorystatus_vm_pressure_level") }?;
+        Pressure::from_dispatch(level)
+    }
+
+    #[expect(unsafe_code, reason = "swap use comes only from sysctl")]
+    pub fn swap_used() -> Result<u64, String> {
+        // SAFETY: vm.swapusage returns struct xsw_usage (<sys/sysctl.h>).
+        let swap: libc::xsw_usage = unsafe { sysctl(c"vm.swapusage") }?;
+        Ok(swap.xsu_used)
+    }
+
+    #[expect(unsafe_code, reason = "disk space comes from statfs")]
+    pub fn disk_free() -> Result<u64, String> {
+        let mut info = MaybeUninit::<libc::statfs>::zeroed();
+        // SAFETY: a NUL-terminated path and writable storage for one statfs.
+        if unsafe { libc::statfs(c"/System/Volumes/Data".as_ptr(), info.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "statfs for the data volume: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: statfs succeeded and filled this integer and byte array struct.
+        let info = unsafe { info.assume_init() };
+        info.f_bavail
+            .checked_mul(u64::from(info.f_bsize))
+            .ok_or_else(|| "Data volume free space overflowed".to_owned())
     }
 }
 
@@ -198,26 +252,41 @@ fn page_size() -> Result<u64, String> {
 /// The physical memory, in bytes: `hw.memsize`.
 #[expect(unsafe_code, reason = "the physical memory comes only from sysctl")]
 fn physical_memory() -> Result<u64, String> {
-    let mut bytes: u64 = 0;
-    let mut length = size_of::<u64>();
-    // SAFETY: a NUL-terminated name; `bytes` is a writable u64, the type
-    // hw.memsize holds, `length` is its size, and both outlive the call.
+    // SAFETY: hw.memsize holds a uint64_t.
+    let bytes = unsafe { sysctl(c"hw.memsize") }?;
+    if bytes == 0 {
+        return Err("hw.memsize returned zero".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// Read a fixed-size sysctl. The caller must supply its exact C output
+/// type, consisting only of integers.
+#[expect(
+    unsafe_code,
+    reason = "sysctlbyname writes into caller-provided storage"
+)]
+unsafe fn sysctl<T: Copy>(name: &CStr) -> Result<T, String> {
+    let mut value = MaybeUninit::<T>::zeroed();
+    let mut length = size_of::<T>();
+    // SAFETY: name is NUL-terminated and the buffer holds length bytes.
     let got = unsafe {
         libc::sysctlbyname(
-            c"hw.memsize".as_ptr(),
-            (&raw mut bytes).cast::<libc::c_void>(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
             &raw mut length,
             std::ptr::null_mut(),
             0,
         )
     };
-    if got != 0 || length != size_of::<u64>() || bytes == 0 {
-        return Err(format!(
-            "hw.memsize could not be read: {}",
-            std::io::Error::last_os_error()
-        ));
+    if got != 0 {
+        return Err(format!("{name:?}: {}", std::io::Error::last_os_error()));
     }
-    Ok(bytes)
+    if length != size_of::<T>() {
+        return Err(format!("{name:?} returned an unexpected {length} bytes"));
+    }
+    // SAFETY: the full output was written and the caller guarantees its type.
+    Ok(unsafe { value.assume_init() })
 }
 
 #[cfg(test)]
@@ -276,14 +345,25 @@ mod tests {
         assert!((memory.percent() - 25.0).abs() < 1e-9);
     }
 
-    /// The calls work on this Mac: each flavor's struct and count are the
-    /// kernel's, and the figures are within what a Mac can have.
+    #[test]
+    fn pressure_is_the_dispatch_level() {
+        assert_eq!(Pressure::from_dispatch(1), Ok(Pressure::Normal));
+        assert_eq!(Pressure::from_dispatch(2), Ok(Pressure::Warning));
+        assert_eq!(Pressure::from_dispatch(4), Ok(Pressure::Critical));
+        assert!(Pressure::from_dispatch(3).is_err());
+    }
+
+    /// Exercise the native APIs on this Mac, including their output sizes.
     #[test]
     fn this_mac_reads() {
         let system = System::new();
         let memory = system.memory().unwrap();
         assert!(memory.total >= 1 << 30, "{memory:?}");
         assert!(memory.used > 0 && memory.used <= memory.total, "{memory:?}");
+        let pressure = System::pressure().unwrap();
+        let swap = System::swap_used().unwrap();
+        let disk = System::disk_free().unwrap();
+        println!("{memory:?}, pressure {pressure:?}, swap used {swap}, disk free {disk}");
         let first = system.ticks().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let busy = system.ticks().unwrap().busy_since(first).unwrap();
