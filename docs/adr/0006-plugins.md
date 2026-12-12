@@ -11,6 +11,7 @@
   (ADR 0007): decision 6.
 - Amended: 2026-12-11, package plugins for the platforms they declare and
   sample local CPU and memory in System Monitor (decisions 7, 9 and 11).
+  First-party plugin packages follow the signed release version (decision 7).
 - Supersedes: ADR 0001 decision 4 (integrations are Rust modules in this
   repository) and its consequence "Every new kind of key is Rust code in this
   repository"; ADR 0002 decision 2's "no workspace" (decision 7 below).
@@ -334,9 +335,11 @@ There were four ways to add integrations without growing the core:
      a copy about to be replaced and nothing stays running afterwards. An
      installed copy that is a symbolic link is left alone too: it is one
      kept by hand, such as a plugin's developer pointing at their own
-     build. Since only a newer `Version` replaces an installed copy, a
-     release that changes a first-party plugin bumps its manifest's
-     `Version`. The packaging step reads only `CodePathMac`, `CodePathLin`
+     build. Since only a newer `Version` replaces an installed copy, the
+     release workflow sets every first-party plugin's packaged `Version` to
+     the BareDeck tag's `X.Y.Z.0`, both in the bundle and in the standalone
+     file. A code change needs no separate manifest bump. The packaging
+     step reads only `CodePathMac`, `CodePathLin`
      and `CodePath`, and fails on a first-party plugin that uses `CodePaths`
      or a `manifest.<os>.json` overlay.
 

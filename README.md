@@ -898,6 +898,28 @@ BareDeck's own share (press to plugin, `setImage` to face, and face to
 device write, against a fake plugin and device) is measured by
 `cargo test --release -p baredeck --locked -- --ignored --nocapture latency`.
 
+### Releases
+
+Before merging a change to the host or a first-party plugin, measure it
+on the deck and update the [resource figures](#why) as required by
+[ADR 0006, decision 11](docs/adr/0006-plugins.md).
+
+Every push to `main` runs CI and builds the release archives. Once both
+pass, the development Mac signs and pushes
+a stable `vX.Y.Z` tag on the tested commit. It takes the higher of the version
+in the root `Cargo.toml` and the next patch after the latest stable tag.
+To start a new minor or major release line, raise the root version and
+update `Cargo.lock`. Routine patches need no version commit.
+
+The [release workflow](.github/workflows/release.yml) accepts the root
+version or a higher patch on the same line. It builds the host and plugins
+at the tag version, keeping the locked dependencies. Both bundled and
+standalone plugin manifests use `X.Y.Z.0` so even a code-only change updates
+an older install. The app still leaves newer copies and developer symlinks
+alone. The workflow publishes the crate from a clean export of the tag
+through crates.io trusted publishing. Pull requests that run this workflow
+exercise the next patch above the root version without publishing.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
