@@ -171,9 +171,6 @@ impl Host {
                     Ok(Some(Event::Login(on))) => {
                         last_switch = Some(std::time::Instant::now());
                         login.send_replace(on);
-                        if let Some(config) = &mut saved {
-                            config.start_at_login = on;
-                        }
                         if let Some(reading) = &reading {
                             reading.refresh();
                         }
@@ -248,11 +245,9 @@ impl Host {
                         if saved.as_ref().is_none_or(|old| old.show_menu_bar_icon != loaded.config.show_menu_bar_icon) {
                             view.tray_error = None;
                         }
-                        if saved.as_ref().is_none_or(|old| old.start_at_login != loaded.config.start_at_login)
-                            || matches!(view.login, Some(Err(_)))
-                        {
-                            login.send_replace(loaded.config.start_at_login);
-                        }
+                        // A login item managed outside BareDeck can change
+                        // even when the saved preference stays the same.
+                        login.send_replace(loaded.config.start_at_login);
                         saved = Some(loaded.config);
                         configure = true;
                     }
@@ -418,8 +413,22 @@ mod tests {
                     break;
                 }
             }
+            // An externally managed login item can disappear between loads
+            // even when this edit changes only the icon. Quit must drain
+            // that reconciliation too.
+            let icon_only =
+                changed.replace("show_menu_bar_icon = false", "show_menu_bar_icon = true");
+            super::super::deck::write_atomically(&path, &icon_only)?;
+            assert_eq!(
+                tray.recv().await,
+                Some(Some("Stream Deck unplugged".into()))
+            );
+            assert!(
+                matches!(commands.recv().await, Some(Command::Use(config)) if config.show_menu_bar_icon && !config.start_at_login)
+            );
             requests.send(Request::Quit)?;
             assert!(matches!(commands.recv().await, Some(Command::Quit)));
+            assert_eq!(logins.recv().await, Some(StartAtLogin::Off));
             assert!(starts.recv().await.is_none());
             Ok::<_, anyhow::Error>(())
         };
