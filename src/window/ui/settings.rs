@@ -54,6 +54,8 @@ pub(super) enum SettingsSection {
     #[default]
     General,
     StreamDeck,
+    /// Resolve this action against the scan started on entry to Settings.
+    ForAction(String),
     Plugin(String),
     Install,
 }
@@ -130,6 +132,7 @@ impl AppView {
                             div()
                                 .id("settings")
                                 .debug_selector(|| "settings screen".into())
+                                .track_scroll(&self.settings_scroll)
                                 .flex_1()
                                 .min_h(px(0.))
                                 .overflow_y_scroll()
@@ -277,6 +280,9 @@ impl AppView {
         match &self.settings_section {
             SettingsSection::General => self.render_general_section(deck, availability, cx),
             SettingsSection::StreamDeck => self.render_stream_deck_section(deck, cx),
+            SettingsSection::ForAction(_) => {
+                text(14., MUTED).child("Reading the installed plugins…")
+            }
             SettingsSection::Plugin(uuid) => {
                 self.render_plugin_section(uuid, deck, listed, availability, cx)
             }
@@ -573,6 +579,72 @@ impl AppView {
                     .child(slider)
                     .child(text(14., MUTED).w(px(40.)).child(format!("{brightness}%"))),
             ))
+    }
+
+    /// Keep the link separate from the controls so an edit never navigates.
+    pub(super) fn settings_key_card(
+        &self,
+        deck: &DeckScreen,
+        index: usize,
+        action: &str,
+        controls: Option<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let selected = deck.selected == Some(index);
+        let link = div()
+            .id(("settings-key", index))
+            .debug_selector(move || format!("settings key {}", index + 1))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(9.))
+            .rounded(px(8.))
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(ACCENT))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FRAME)).text_color(rgb(TEXT)))
+            .child(
+                div()
+                    .flex_1()
+                    .child(format!("Key {} · {}", index + 1, action)),
+            )
+            .child(div().text_size(px(12.)).child("Show on deck →"))
+            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                app.done_settings(cx);
+                app.select(Some(index), cx);
+            }));
+        let card = div()
+            .flex()
+            .flex_col()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(if selected { ACCENT } else { EDGE }))
+            .bg(rgb(PANEL))
+            .when(selected, |this| {
+                this.debug_selector(move || format!("selected settings key {}", index + 1))
+                    .bg(rgba(0x82b2ff1a))
+            })
+            .child(link)
+            .children(controls);
+        card.when(self.reveal_selection && selected, |card| {
+            // The status, shared fields and preceding keys all vary
+            // in height. Use the actual card bounds after layout.
+            let scroll = self.settings_scroll.clone();
+            let view = cx.entity_id();
+            div()
+                .child(card)
+                .on_children_prepainted(move |bounds, _, cx| {
+                    let viewport = scroll.bounds();
+                    let key = bounds[0];
+                    if key.bottom() > viewport.bottom() {
+                        scroll
+                            .set_offset(gpui::point(px(0.), viewport.top() - key.top() + px(12.)));
+                        cx.defer(move |cx| cx.notify(view));
+                    }
+                })
+        })
     }
 
     fn render_plugin_section(

@@ -4,6 +4,7 @@
 - Date: 2026-12-08
 - Amended 2026-12-11 for action assignments, per-key options in Settings
   and Back navigation (#106).
+- Amended 2026-12-12 for navigation between numbered keys and Settings.
 - Amends: ADR 0002 decision 5 (Save) and decision 6 (when the window
   checks for changes made elsewhere), ADR 0005 decision 3 (the Settings
   screen's layout, and an address that waits for Save), ADR 0006
@@ -55,7 +56,9 @@ not show them that way.
 1. **The deck screen has three parts: the deck, the selected key, and the
    action list.**
    - The deck stays where it is, in the middle column, and its position
-     never depends on what the other parts show.
+     never depends on what the other parts show. The editor numbers the
+     keys 1–15 in reading order outside their faces and highlights the
+     selected number and border. The Stream Deck images stay unchanged.
    - **Under the deck, the selected key.** In this order: "Key <n>"; the
      action's name and its plugin's name; one line of what it shows (the
      manifest's tooltip); the key's own settings (ADR 0006 decision 6, as
@@ -74,8 +77,9 @@ not show them that way.
      no plugins installed, the list says where the folder is and links to
      Settings' installer.
    - Each action lists the numbers of all keys that use it in the layout
-     shown, or “Unused”. The highlight still follows the selected key and
-     the dot still describes the plugin's health.
+     shown, or “Unused”. Clicking a number selects that key without assigning
+     an action, even on a read-only deck. The highlight follows the selected
+     key and the dot still describes the plugin's health.
    - **Putting an action on a key**: with a key selected, click an action;
      or drag an action onto any key. The key starts with no settings, as
      choosing an action does today. Dragging one key onto another swaps
@@ -116,7 +120,9 @@ not show them that way.
 
 3. **Settings is one screen with a section list.** The ⌘, shortcut and the
    title bar's Settings button open it in the same window (ADR 0004 keeps
-   one window). Done, the mouse Back button and ⌘[ on Mac all finish edits
+   one window). They open the selected key's installed plugin and bring the
+   highlighted key into view, or open General if there is no match.
+   Done, the mouse Back button and ⌘[ on Mac all finish edits
    and return to the deck. A list on the left names the
    sections; one section shows at a time:
    - **General** shows the host and editor's separate memory and CPU use
@@ -129,11 +135,12 @@ not show them that way.
      whether the deck runs it and what it costs (with Restart), or that no
      key uses it; its plugin-wide settings (`baredeck.json`'s `plugin`
      fields, or read-only, as now); and Update when it has a source. The
-     action list's Settings link opens this section. It also lists choices
-     and switches by key number and action name. For example, two System
-     Monitor Overview keys can start on different views. These controls edit
-     the same key settings as the inspector. Text, number and file drafts for
-     a key stay in the inspector.
+     action list's Settings link opens this section. Each assigned key's
+     number and action name link back to that key on the deck, including
+     actions without settings. Choices and switches appear under the link.
+     For example, two System Monitor Overview keys can start on different
+     views. These controls edit the same key settings as the inspector.
+     Text, number and file drafts for a key stay in the inspector.
    - **Install a plugin**: the GitHub installer, as it is.
    The title bar keeps only Settings or Done. On macOS, Quit leaves it
    (⌘Q, the app menu and the icon's menu stay); elsewhere there is no
