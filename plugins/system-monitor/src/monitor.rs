@@ -193,7 +193,7 @@ impl<H: Host, S: Source> Monitor<H, S> {
                 Kind::Cpu => cpu = true,
                 Kind::Memory(_) => memory = true,
                 Kind::Overview(_, View::System) => (cpu, memory) = (true, true),
-                Kind::Overview(_, View::Storage) => storage = true,
+                Kind::Storage | Kind::Overview(_, View::Storage) => storage = true,
             }
         }
         if cpu {
@@ -505,11 +505,13 @@ mod tests {
             script.swap = Some(Ok(GB / 2));
             script.disk = Some(Err("disk unavailable".to_owned()));
         }
+        plugin.appear("fixed", Kind::Storage);
         plugin.appear("one", storage);
         plugin.appear("two", storage);
         assert_eq!(
             plugin.sent().await,
             [
+                face("fixed", "SWAP USED 512 MB DISK FREE --"),
                 face("one", "SWAP USED 512 MB DISK FREE --"),
                 face("two", "SWAP USED 512 MB DISK FREE --"),
             ]
@@ -517,6 +519,12 @@ mod tests {
         assert_eq!(plugin.source.reads(), 2);
         plugin.source.set_ticks(0, 0);
         plugin.source.set_memory(72 * GB, 96 * GB);
+        plugin
+            .events
+            .send(Event::Press {
+                context: "fixed".to_owned(),
+            })
+            .unwrap();
         plugin.events.send(press()).unwrap();
         assert_eq!(plugin.sent().await, [face("one", "CPU -- RAM 72/96 GB")]);
         plugin.source.set_ticks(20, 80);
@@ -530,6 +538,7 @@ mod tests {
         assert_eq!(
             plugin.sent().await,
             [
+                face("fixed", "SWAP USED -- DISK FREE 95.0 GB"),
                 face("one", "CPU 20% RAM ! 72/96 GB"),
                 face("two", "SWAP USED -- DISK FREE 95.0 GB"),
             ]

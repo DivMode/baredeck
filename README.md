@@ -669,22 +669,26 @@ without a window or menu bar. No setup or account is needed.
 |---|---|---|
 | CPU | `com.divmode.system-monitor.cpu` | CPU in use across all cores, from 0% to 100% |
 | Memory | `com.divmode.system-monitor.memory` | RAM used and macOS memory pressure |
+| Swap + Disk | `com.divmode.system-monitor.storage` | Swap used and free space on the startup disk |
 | Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. Press to see swap used and free startup disk space, then press again to return |
 
-For a single key, choose **Overview**. The RAM bar's length shows the
-share in use. Its colour shows the pressure macOS reports. Green means
-normal, amber with **!** means warning and red with **!!** means critical.
-A grey bar means pressure is unavailable. The same cues appear on **Memory**.
+To keep storage visible, drag **Swap + Disk** onto a key. Pressing it leaves
+the display on storage. Only **Overview** switches views.
+
+On **Overview** and **Memory**, the RAM bar's length shows the share in use.
+Its colour shows the pressure macOS reports. Green means normal, amber with
+**!** means warning and red with **!!** means critical. A grey bar means
+pressure is unavailable.
 The CPU bar turns amber at 75% and red at 90%.
 
 Open **Settings → System Monitor** to change the options for each assigned
 key. You can also select the key in the deck grid. Both places edit the
 same settings.
 
-Set **RAM display** on either key to **Used / total GB** (the default) or
-**Percent**. To keep storage visible on a second key, choose **Overview**
-again and set its **Initial view** to **Swap + Disk**. Presses affect only
-that key and leave the saved view unchanged. In `deck.toml`, the equivalent
+On **Memory** and **Overview**, set **RAM display** to **Used / total GB**
+(the default) or **Percent**. On **Overview**, set **Initial view** to
+**CPU + RAM** or **Swap + Disk**. Presses affect only that Overview key and
+leave its saved view unchanged. In `deck.toml`, the equivalent
 key settings are `ram = "gb"` or `"percent"` and, for Overview, `view = "system"`
 (the default) or `"storage"`.
 

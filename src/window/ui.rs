@@ -2191,8 +2191,12 @@ mod tests {
         click("done", cx);
         drag("com.divmode.system-monitor.overview", "key 1", cx);
         drag("com.divmode.system-monitor.overview", "key 15", cx);
+        drag("com.divmode.system-monitor.cpu", "key 9", cx);
+        drag("com.divmode.system-monitor.storage", "key 9", cx);
         drag("com.divmode.system-monitor.memory", "key 10", cx);
         let mut wanted = Config::load(&path).expect("load the assigned keys");
+        assert!(matches!(&wanted.keys[8], Key::Plugin { action, .. }
+            if action == "com.divmode.system-monitor.storage"));
         click("settings of com.divmode.system-monitor", cx);
         click("field key 1.view=Swap + Disk", cx);
         click("field key 15.ram=Percent", cx);
