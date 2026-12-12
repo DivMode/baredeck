@@ -410,6 +410,11 @@ mod tests {
                 include_str!("../../plugins/t3code/baredeck.json"),
                 include_str!("../../plugins/t3code/manifest.json"),
             ),
+            (
+                "system-monitor",
+                include_str!("../../plugins/system-monitor/baredeck.json"),
+                include_str!("../../plugins/system-monitor/manifest.json"),
+            ),
         ];
         for (plugin, fields, manifest) in plugins {
             let fields = parse(fields)?;
@@ -424,8 +429,11 @@ mod tests {
                         .collect()
                 })
                 .unwrap_or_default();
-            assert!(
-                !fields.actions.is_empty() && !fields.plugin.is_empty(),
+            assert!(!fields.actions.is_empty(), "{plugin}");
+            // System Monitor is configured entirely per key.
+            assert_eq!(
+                fields.plugin.is_empty(),
+                plugin == "system-monitor",
                 "{plugin}"
             );
             for action in fields.actions.keys() {

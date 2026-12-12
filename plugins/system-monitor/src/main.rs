@@ -1,7 +1,7 @@
-//! `com.divmode.system-monitor`: the CPU and memory use of the Mac BareDeck
+//! `com.divmode.system-monitor`: CPU, memory and storage on the Mac BareDeck
 //! runs on, on Stream Deck keys, as an OpenAction plugin. It reads them from
 //! macOS once a second, and only while one of its keys is on the deck. It
-//! has no settings, and reaches nothing beyond this Mac.
+//! reaches nothing beyond this Mac.
 
 #[cfg(target_os = "macos")]
 mod face;
@@ -43,7 +43,7 @@ mod actions {
     use tokio::sync::mpsc::UnboundedSender;
 
     use crate::{
-        face::Kind,
+        face::{Kind, Ram, View},
         monitor::{self, Event},
         sample::System,
     };
@@ -88,7 +88,7 @@ mod actions {
     /// The actions, by what they show.
     trait Shown: Send + Sync + 'static {
         const UUID: &'static str;
-        const KIND: Kind;
+        fn kind(settings: &Value) -> Kind;
     }
 
     struct Cpu;
@@ -97,17 +97,57 @@ mod actions {
 
     impl Shown for Cpu {
         const UUID: &'static str = "com.divmode.system-monitor.cpu";
-        const KIND: Kind = Kind::Cpu;
+        fn kind(_: &Value) -> Kind {
+            Kind::Cpu
+        }
     }
 
     impl Shown for Memory {
         const UUID: &'static str = "com.divmode.system-monitor.memory";
-        const KIND: Kind = Kind::Memory;
+        fn kind(settings: &Value) -> Kind {
+            Kind::Memory(ram(settings))
+        }
     }
 
     impl Shown for Overview {
         const UUID: &'static str = "com.divmode.system-monitor.overview";
-        const KIND: Kind = Kind::Overview;
+        fn kind(settings: &Value) -> Kind {
+            let view = if settings["view"] == "storage" {
+                View::Storage
+            } else {
+                View::System
+            };
+            Kind::Overview(ram(settings), view)
+        }
+    }
+
+    fn ram(settings: &Value) -> Ram {
+        if settings["ram"] == "percent" {
+            Ram::Percent
+        } else {
+            Ram::Gb
+        }
+    }
+
+    #[test]
+    fn keys_without_settings_show_gb_and_each_setting_is_independent() {
+        let defaults = serde_json::json!({});
+        assert_eq!(
+            Overview::kind(&defaults),
+            Kind::Overview(Ram::Gb, View::System)
+        );
+        assert_eq!(Memory::kind(&defaults), Kind::Memory(Ram::Gb));
+        let percent = serde_json::json!({"ram":"percent"});
+        assert_eq!(Memory::kind(&percent), Kind::Memory(Ram::Percent));
+        assert_eq!(
+            Overview::kind(&percent),
+            Kind::Overview(Ram::Percent, View::System)
+        );
+        let storage = serde_json::json!({"view":"storage","ram":"percent"});
+        assert_eq!(
+            Overview::kind(&storage),
+            Kind::Overview(Ram::Percent, View::Storage)
+        );
     }
 
     struct Shows<S>(UnboundedSender<Event>, PhantomData<S>);
@@ -123,15 +163,37 @@ mod actions {
         const UUID: &'static str = S::UUID;
         type Settings = Value;
 
-        async fn will_appear(&self, instance: &Instance, _: &Value) -> OpenActionResult<()> {
+        async fn will_appear(&self, instance: &Instance, settings: &Value) -> OpenActionResult<()> {
             let context = instance.instance_id.clone();
             tell(
                 &self.0,
                 Event::Appear {
                     context,
-                    kind: S::KIND,
+                    kind: S::kind(settings),
                 },
             );
+            Ok(())
+        }
+
+        async fn did_receive_settings(
+            &self,
+            instance: &Instance,
+            settings: &Value,
+        ) -> OpenActionResult<()> {
+            let context = instance.instance_id.clone();
+            tell(
+                &self.0,
+                Event::Settings {
+                    context,
+                    kind: S::kind(settings),
+                },
+            );
+            Ok(())
+        }
+
+        async fn key_down(&self, instance: &Instance, _: &Value) -> OpenActionResult<()> {
+            let context = instance.instance_id.clone();
+            tell(&self.0, Event::Press { context });
             Ok(())
         }
 
