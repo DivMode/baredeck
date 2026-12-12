@@ -1252,10 +1252,11 @@ impl Render for AppView {
                             // Quit (ADR 0004 decision 5). Closing the
                             // window leaves the deck running.
                             .when(cfg!(not(target_os = "macos")), |this| {
-                                this.child(
-                                    title_button("quit", "Quit BareDeck")
-                                        .on_click(|_: &ClickEvent, _, cx| cx.quit()),
-                                )
+                                this.child(title_button("quit", "Quit BareDeck").on_click(
+                                    |_: &ClickEvent, window, cx| {
+                                        window.dispatch_action(Box::new(super::Quit), cx);
+                                    },
+                                ))
                             }),
                     ),
             )
@@ -1850,13 +1851,30 @@ mod tests {
     fn login_switch_sends_the_saved_value_before_quit(cx: &mut TestAppContext) {
         let path = scratch_deck("login-switch");
         let (app, cx, host) = open(cx, &path);
+        cx.update(|_, cx| super::super::editor_shutdown(&app, cx));
         click("login", cx);
-        app.update(cx, |app, cx| app.quit(Exit::Quit, cx));
+        #[cfg(target_os = "macos")]
+        cx.dispatch_action(super::super::Quit);
+        #[cfg(not(target_os = "macos"))]
+        click("quit", cx);
+        cx.quit();
         assert!(Config::load(&path).unwrap().start_at_login);
         assert_eq!(
             host.borrow().login_and_quit,
             [Event::Login(true), Event::Quit]
         );
+    }
+
+    #[gpui::test]
+    fn native_shutdown_without_an_action_only_quits_the_host_on_macos(cx: &mut TestAppContext) {
+        let (app, cx, host) = open(cx, &scratch_deck("native-shutdown"));
+        cx.update(|_, cx| super::super::editor_shutdown(&app, cx));
+        cx.quit();
+        if cfg!(target_os = "macos") {
+            assert_eq!(host.borrow().login_and_quit, [Event::Quit]);
+        } else {
+            assert!(host.borrow().login_and_quit.is_empty());
+        }
     }
 
     #[gpui::test]
@@ -3056,7 +3074,7 @@ mod tests {
         click("field plugin.console", cx);
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("https://10.0.0.3");
-        app.update(cx, |app, cx| app.quit(Exit::Disconnected, cx));
+        app.update(cx, |app, cx| app.quit(Exit::EditorOnly, cx));
         assert_eq!(console(), Some(serde_json::json!("https://10.0.0.2")));
         app.update(cx, |app, cx| app.quit(Exit::Quit, cx));
         assert_eq!(console(), Some(serde_json::json!("https://10.0.0.3")));

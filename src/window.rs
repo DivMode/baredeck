@@ -13,7 +13,7 @@ mod status;
 mod tray;
 mod ui;
 
-use std::{env, path::PathBuf};
+use std::{cell::Cell, env, path::PathBuf, rc::Rc};
 
 use anyhow::{Context as _, Result};
 use gpui::{
@@ -106,8 +106,43 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Exit {
     Quit,
-    Closed,
-    Disconnected,
+    EditorOnly,
+}
+
+/// GPUI calls the quit hook whenever its event loop returns, including
+/// after a display connection fails. Only AppKit delivers a Dock Quit
+/// through this hook without first dispatching an action.
+fn editor_shutdown(view: &Entity<ui::AppView>, cx: &mut App) -> Rc<Cell<Option<Exit>>> {
+    let closing = Rc::new(Cell::new(None));
+    let requested = closing.clone();
+    cx.on_action(move |_: &Quit, cx| {
+        requested.set(Some(Exit::Quit));
+        cx.quit();
+    });
+    let closed = closing.clone();
+    cx.on_window_closed(move |cx| {
+        if cx.windows().is_empty() {
+            closed.set(Some(Exit::EditorOnly));
+            // GPUI stops on last close on Linux and Windows. On X11,
+            // calling quit here would reborrow the client during dispatch.
+            #[cfg(target_os = "macos")]
+            cx.quit();
+        }
+    })
+    .detach();
+    let quitting = view.clone();
+    let reason = closing.clone();
+    cx.on_app_quit(move |cx| {
+        let native = if cfg!(target_os = "macos") {
+            Exit::Quit
+        } else {
+            Exit::EditorOnly
+        };
+        quitting.update(cx, |app, cx| app.quit(reason.get().unwrap_or(native), cx));
+        async {}
+    })
+    .detach();
+    closing
 }
 
 /// The internal child never takes the lock, starts a deck, installs bundled
@@ -135,38 +170,16 @@ pub fn editor(path: PathBuf) -> Result<()> {
         cx.on_action(move |_: &Settings, cx| {
             settings.update(cx, |app, cx| app.open_settings(cx));
         });
-        cx.on_action(|_: &Quit, cx| cx.quit());
-
-        // A native Quit from the Dock also reaches on_app_quit. Closing the
-        // window, losing the host and failing to open are editor-only exits.
-        let closing = std::rc::Rc::new(std::cell::Cell::new(Exit::Quit));
-        let closed = closing.clone();
-        cx.on_window_closed(move |cx| {
-            if cx.windows().is_empty() {
-                closed.set(Exit::Closed);
-                // GPUI already stops on last close on Linux and Windows.
-                // On X11, calling quit here would reborrow the client
-                // while it is dispatching WM_DELETE_WINDOW.
-                #[cfg(target_os = "macos")]
-                cx.quit();
-            }
-        })
-        .detach();
-        let quitting = view.clone();
-        let local = closing.clone();
-        cx.on_app_quit(move |cx| {
-            quitting.update(cx, |app, cx| app.quit(local.get(), cx));
-            async {}
-        })
-        .detach();
+        let closing = editor_shutdown(&view, cx);
         cx.spawn(async move |cx| {
             let mut shown = None;
             while views.changed().await.is_ok() {
                 let next = views.borrow_and_update().clone();
-                if closing.get() != Exit::Quit {
+                if closing.get().is_some() {
                     return;
                 }
                 if next.quit {
+                    closing.set(Some(Exit::Quit));
                     drop(cx.update(|cx| cx.quit()));
                     return;
                 }
@@ -179,7 +192,7 @@ pub fn editor(path: PathBuf) -> Result<()> {
                                 ipc::Event::Shown(serial).send();
                                 shown = Some(serial);
                             } else {
-                                closing.set(Exit::Closed);
+                                closing.set(Some(Exit::EditorOnly));
                                 cx.quit();
                             }
                         }
@@ -189,8 +202,10 @@ pub fn editor(path: PathBuf) -> Result<()> {
                     return;
                 }
             }
-            closing.set(Exit::Disconnected);
-            drop(cx.update(|cx| cx.quit()));
+            if closing.get().is_none() {
+                closing.set(Some(Exit::EditorOnly));
+                drop(cx.update(|cx| cx.quit()));
+            }
         })
         .detach();
     });
