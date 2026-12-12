@@ -16,7 +16,7 @@ use tokio::{
     process::{Child, ChildStdout, Command},
     sync::watch,
     task::JoinHandle,
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 use crate::{deck, service::LoginItem};
@@ -58,6 +58,7 @@ pub(super) enum Event {
 // GPUI also writes diagnostics to stdout (for example, unrecognized
 // AppKit appearances). Only JSON records with a record separator are ours.
 const RECORD: char = '\x1e';
+const QUIT_LIMIT: Duration = Duration::from_secs(3);
 
 impl Event {
     pub fn send(self) {
@@ -164,7 +165,7 @@ impl Editor {
 
     pub fn request_quit(&mut self) {
         self.views.send_modify(|view| view.quit = true);
-        self.deadline = Some(Instant::now() + Duration::from_secs(3));
+        self.deadline = Some(Instant::now() + QUIT_LIMIT);
     }
 
     pub fn reopen(&self) -> bool {
@@ -191,7 +192,10 @@ impl Editor {
     pub async fn stop(mut self) -> Result<()> {
         // EOF also closes the editor when the host dies unexpectedly.
         self.writer.abort();
-        let status = match timeout(Duration::from_secs(3), self.child.wait()).await {
+        // A tray Quit already started the clock while draining commands.
+        let limit = Instant::now() + QUIT_LIMIT;
+        let deadline = self.deadline.map_or(limit, |prior| prior.min(limit));
+        let status = match timeout_at(deadline, self.child.wait()).await {
             Ok(status) => status?,
             Err(_) => {
                 self.child.kill().await?;

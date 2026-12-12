@@ -1617,7 +1617,7 @@ mod tests {
     /// Observe what the editor asks the host to reload from the scratch file.
     #[derive(Default)]
     struct FakeDeck {
-        login: Option<bool>,
+        login_and_quit: Vec<Event>,
         preview: Option<u8>,
         /// How many configs the deck was started with or told to use so far.
         uses: usize,
@@ -1648,8 +1648,8 @@ mod tests {
                 }
                 Event::Restart(uuid) => self.restarts.push(uuid),
                 Event::Brightness(value) => self.preview = Some(value),
-                Event::Login(on) => self.login = Some(on),
-                Event::Shown(_) | Event::Quit => {}
+                Event::Login(_) | Event::Quit => self.login_and_quit.push(event),
+                Event::Shown(_) => {}
             }
         }
 
@@ -1853,7 +1853,10 @@ mod tests {
         click("login", cx);
         app.update(cx, |app, cx| app.quit(Exit::Quit, cx));
         assert!(Config::load(&path).unwrap().start_at_login);
-        assert_eq!(host.borrow().login, Some(true));
+        assert_eq!(
+            host.borrow().login_and_quit,
+            [Event::Login(true), Event::Quit]
+        );
     }
 
     #[gpui::test]
