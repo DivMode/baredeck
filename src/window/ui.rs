@@ -2212,17 +2212,24 @@ mod tests {
         assert_eq!(saved.keys, wanted.keys);
         assert_eq!(host.borrow_mut().keys(), wanted.keys);
 
-        // The same controls are visible, but inert, on a managed deck.
-        app.update(cx, |app, cx| {
-            app.use_state(
-                FileState::Loaded {
-                    file: DeckFile::load(&path).expect("read the managed deck"),
-                    writable: false,
-                },
-                cx,
-            )
+        // Let the watcher report the actual permission change. A pending
+        // writable snapshot from the edits above must already be drained.
+        let original = fs::metadata(&path).expect("read permissions").permissions();
+        let mut managed = original.clone();
+        managed.set_readonly(true);
+        fs::set_permissions(&path, managed).expect("make the deck read-only");
+        app.read_with(cx, |app, _| {
+            app.reading.as_ref().expect("deck watcher").refresh();
         });
-        cx.run_until_parked();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !app.read_with(
+            cx,
+            |app, _| matches!(&app.screen, Screen::Deck(deck) if !deck.session.writable()),
+        ) {
+            assert!(Instant::now() < deadline, "deck stayed writable");
+            thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
         click("field key 1.view=CPU + RAM", cx);
         assert_eq!(
             Config::load(&path).expect("read the deck").keys,
@@ -2234,6 +2241,7 @@ mod tests {
                 .is_some()
         );
         assert!(cx.debug_bounds("field key 10.ram=Percent").is_some());
+        fs::set_permissions(&path, original).expect("restore scratch file permissions");
     }
 
     /// Dragging one key onto another swaps the two keys, settings and all, and

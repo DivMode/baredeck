@@ -19,6 +19,7 @@ use host::{Host, Slot};
 use store::Store;
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     env, fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -249,6 +250,17 @@ pub fn actions<'a>(keys: impl IntoIterator<Item = &'a Key>) -> BTreeSet<String> 
         .collect()
 }
 
+/// Prefer the longest matching folder UUID. For non-matching UUIDs both
+/// callers retain the lexical folder order from `folders` as the tie-breaker.
+fn action_priority(action: &str, uuid: &str) -> Reverse<Option<usize>> {
+    Reverse(
+        action
+            .strip_prefix(uuid)
+            .filter(|rest| rest.starts_with('.'))
+            .map(|_| uuid.len()),
+    )
+}
+
 /// Finds the plugin behind each of `actions` in `directory`. By Elgato's
 /// naming rule an action's UUID starts with its plugin's UUID, so only the
 /// folders named that way are read; the others are read only for an action
@@ -287,23 +299,13 @@ pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lo
     actions
         .iter()
         .map(|action| {
-            let mut named: Vec<&String> = folders
+            let mut candidates: Vec<_> = folders
                 .keys()
-                .filter(|uuid| {
-                    action
-                        .strip_prefix(uuid.as_str())
-                        .is_some_and(|rest| rest.starts_with('.'))
-                })
+                .map(|uuid| (action_priority(action, uuid), uuid))
                 .collect();
-            // The most specific plugin first.
-            named.sort_by_key(|uuid| std::cmp::Reverse(uuid.len()));
-            let others = folders.keys().filter(|uuid| !named.contains(uuid));
+            candidates.sort_unstable();
             let mut broken = None;
-            for (uuid, by_name) in named
-                .iter()
-                .map(|uuid| (*uuid, true))
-                .chain(others.map(|uuid| (uuid, false)))
-            {
+            for (Reverse(prefix), uuid) in candidates {
                 match manifest(uuid) {
                     Ok(plugin) => {
                         if let Some(declared) = plugin.actions.get(action) {
@@ -315,7 +317,7 @@ pub fn find(directory: &Path, actions: &BTreeSet<String>) -> BTreeMap<String, Lo
                             return (action.clone(), lookup);
                         }
                     }
-                    Err(reason) if by_name && broken.is_none() => {
+                    Err(reason) if prefix.is_some() && broken.is_none() => {
                         broken = Some(Lookup::Broken {
                             plugin: uuid.clone(),
                             reason,
@@ -409,6 +411,21 @@ pub fn installed(directory: &Path) -> Result<Vec<Installed>> {
             }
         })
         .collect();
+    // A manually installed manifest can declare another plugin's action.
+    // Only the owner chosen by find may offer it or edit its key settings.
+    let mut owners = BTreeMap::new();
+    for (index, plugin) in installed.iter().enumerate() {
+        for action in &plugin.actions {
+            let rank = (action_priority(&action.uuid, &plugin.uuid), index);
+            let owner = owners.entry(action.uuid.clone()).or_insert(rank);
+            *owner = rank.min(*owner);
+        }
+    }
+    for (index, plugin) in installed.iter_mut().enumerate() {
+        plugin
+            .actions
+            .retain(|action| owners[&action.uuid].1 == index);
+    }
     installed.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(installed)
 }
@@ -1105,6 +1122,39 @@ mod tests {
             plugin.program.as_deref().ok(),
             Some(&*folder.join("bin/net"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn editor_offers_a_conflicting_action_only_under_its_deck_owner() -> Result<()> {
+        let plugins = Folder::new("conflicting-actions")?;
+        let named = "com.example.net.clients";
+        let unrelated = "legacy.clients";
+        for uuid in ["com.example", "com.example.net", "another.vendor"] {
+            plugins.plugin(
+                uuid,
+                &manifest(
+                    &[(named, "Clients"), (unrelated, "Legacy")],
+                    &ALL,
+                    "bin/net",
+                ),
+                &["bin/net"],
+            )?;
+        }
+        let found = find(&plugins.0, &wanted(&[named, unrelated]));
+        let listed = installed(&plugins.0)?;
+        for (action, owner) in [(named, "com.example.net"), (unrelated, "another.vendor")] {
+            let Some(Lookup::Found { plugin, .. }) = found.get(action) else {
+                bail!("missing {action}");
+            };
+            assert_eq!(plugin.uuid, owner);
+            let offers: Vec<_> = listed
+                .iter()
+                .filter(|p| p.actions.iter().any(|a| a.uuid == action))
+                .map(|p| p.uuid.as_str())
+                .collect();
+            assert_eq!(offers, [owner]);
+        }
         Ok(())
     }
 
