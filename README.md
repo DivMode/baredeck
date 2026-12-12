@@ -239,8 +239,13 @@ The Settings button at the top of the window (or Cmd-, on macOS, Ctrl-, on
 Linux and Windows) opens Settings in the same window, with a section list on
 the left; Done returns to the keys:
 
-- **General.** "Start when I log in", the icon's switch, and the deck file's
-  path.
+- **General.** Resource usage shows the total memory and CPU used by BareDeck
+  and its plugins, with separate figures for the app, the plugins together
+  and each plugin the keys use. Click a plugin to open its settings. Readings
+  refresh every two seconds. CPU is measured per core, so the total can
+  exceed 100%. A dash means a reading is missing, including CPU until the
+  second reading. General also has "Start when I log in", the icon's switch
+  and the deck file's path.
 - **Stream Deck.** Brightness.
 - **One section per installed plugin**, whether or not a key uses it: whether
   the deck runs it, its memory and CPU use and Restart (or that no key uses
