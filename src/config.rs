@@ -139,6 +139,7 @@ pub enum FileState<T> {
 pub struct Reading {
     started: Arc<Mutex<Option<Instant>>>,
     refresh: Arc<AtomicBool>,
+    reader: Arc<std::sync::OnceLock<thread::Thread>>,
 }
 
 impl Reading {
@@ -156,6 +157,9 @@ impl Reading {
     /// state even if another writer restores the discarded bytes meanwhile.
     pub fn refresh(&self) {
         self.refresh.store(true, Ordering::Relaxed);
+        if let Some(reader) = self.reader.get() {
+            reader.unpark();
+        }
     }
 }
 
@@ -192,9 +196,10 @@ impl ConfigFile {
         thread::Builder::new()
             .name("deck.toml".into())
             .spawn(move || {
+                clock.reader.get_or_init(thread::current);
                 let mut file = Self { path, last: None };
                 let mut shown = None;
-                loop {
+                while !send.is_closed() {
                     clock.set(Some(Instant::now()));
                     if clock.refresh.swap(false, Ordering::Relaxed) {
                         file.last = None;
@@ -206,7 +211,7 @@ impl ConfigFile {
                     {
                         return;
                     }
-                    thread::sleep(RELOAD_INTERVAL);
+                    thread::park_timeout(RELOAD_INTERVAL);
                 }
             })
             .context("start the deck.toml thread")?;

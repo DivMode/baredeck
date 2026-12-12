@@ -4,7 +4,9 @@
 //! the deck off.
 
 mod deck;
+mod host;
 mod input;
+mod ipc;
 mod keys;
 mod session;
 mod status;
@@ -20,7 +22,9 @@ use gpui::{
 };
 use tokio::sync::mpsc;
 
-use crate::{instance, plugin, service};
+use crate::{instance, service};
+
+const WAIT_NOTICE: std::time::Duration = std::time::Duration::from_secs(3);
 
 actions!(baredeck, [Quit, Settings]);
 
@@ -28,6 +32,7 @@ actions!(baredeck, [Quit, Settings]);
 pub enum Request {
     Show,
     Quit,
+    TrayError(String),
 }
 
 /// `~/.config/baredeck/deck.toml`, the deck the app opens without `--config`.
@@ -48,6 +53,9 @@ pub enum Start {
 /// deck and the icon when `Start::Hidden`. When BareDeck is already running,
 /// asks that copy to show its window instead, unless hidden, and returns.
 pub fn open(path: PathBuf, start: Start) -> Result<()> {
+    // Both processes use the same path even if a native dialog changes the
+    // working directory. Preserve symlinks and their relative paths.
+    let path = std::path::absolute(path).context("find the BareDeck configuration")?;
     // Found now: once the binary is replaced, a running process may no
     // longer be able to name it.
     let program = env::current_exe().context("find the BareDeck executable")?;
@@ -73,10 +81,7 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
             instance::ask_to_show()
         };
     };
-    // Only the copy that holds the lock, so a second launch never replaces
-    // a plugin the running one uses.
-    plugin::bundled::start();
-    let (requests, mut received) = mpsc::unbounded_channel();
+    let (requests, received) = mpsc::unbounded_channel();
     let shows = requests.clone();
     if let Err(error) = lock.listen(move || {
         #[expect(
@@ -87,35 +92,30 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
     }) {
         eprintln!("Opening BareDeck again can't show this window: {error:#}");
     }
-    let reopen = requests.clone();
-    let application = Application::new();
-    // macOS: BareDeck opened again from Finder or the Dock.
-    application.on_reopen(move |_| {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the app reads requests until it quits; a Show after that has no window"
-        )]
-        let _ = reopen.send(Request::Show);
+    let result = tray::desktop::run(host::Host {
+        program,
+        path,
+        start,
+        requests,
+        received,
     });
-    application.run(move |cx: &mut App| {
-        #[cfg(target_os = "macos")]
-        if start == Start::Hidden {
-            show_in_dock(Dock::Hidden);
-        }
-        // GPUI on Windows ends its message loop when the last window closes,
-        // so one window that is never shown stays open for the app's life.
-        #[cfg(windows)]
-        if let Err(error) = cx.open_window(
-            WindowOptions {
-                show: false,
-                focus: false,
-                ..Default::default()
-            },
-            |_, cx| cx.new(|_| Unseen),
-        ) {
-            eprintln!("Could not keep BareDeck running without its window: {error:#}");
-        }
-        cx.on_action(|_: &Quit, cx| cx.quit());
+    drop(lock);
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    Quit,
+    Closed,
+    Disconnected,
+}
+
+/// The internal child never takes the lock, starts a deck, installs bundled
+/// plugins, or registers a login item. Closing the last window ends GPUI.
+pub fn editor(path: PathBuf) -> Result<()> {
+    let mut views = ipc::receive()?;
+    let application = Application::new();
+    application.run(move |cx| {
         cx.bind_keys(input::bindings());
         cx.bind_keys([gpui::KeyBinding::new("secondary-,", Settings, None)]);
         #[cfg(target_os = "macos")]
@@ -130,57 +130,72 @@ pub fn open(path: PathBuf, start: Start) -> Result<()> {
                 ],
             }]);
         }
-        tray::forward_events(requests);
-        let view = cx.new(|cx| ui::AppView::new(path, program, ui::Effects::real(), cx));
-        let open_settings = view.clone();
+        let view = cx.new(|cx| ui::AppView::new(path, ui::Effects::real(), cx));
+        let settings = view.clone();
         cx.on_action(move |_: &Settings, cx| {
-            open_settings.update(cx, |app, cx| app.open_settings(cx));
-            show(&open_settings, cx);
+            settings.update(cx, |app, cx| app.open_settings(cx));
         });
-        let closed = view.clone();
+        cx.on_action(|_: &Quit, cx| cx.quit());
+
+        // A native Quit from the Dock also reaches on_app_quit. Closing the
+        // window, losing the host and failing to open are editor-only exits.
+        let closing = std::rc::Rc::new(std::cell::Cell::new(Exit::Quit));
+        let closed = closing.clone();
         cx.on_window_closed(move |cx| {
-            let gone = closed.read(cx).window.is_some_and(|handle| {
-                !cx.windows()
-                    .iter()
-                    .any(|open| open.window_id() == handle.window_id())
-            });
-            if gone {
-                closed.update(cx, |app, cx| app.detach(cx));
-                #[cfg(target_os = "macos")]
-                show_in_dock(Dock::Hidden);
+            if cx.windows().is_empty() {
+                closed.set(Exit::Closed);
+                cx.quit();
             }
         })
         .detach();
         let quitting = view.clone();
+        let local = closing.clone();
         cx.on_app_quit(move |cx| {
-            quitting.update(cx, |app, cx| app.quit(cx));
+            quitting.update(cx, |app, cx| app.quit(local.get(), cx));
             async {}
         })
         .detach();
-        let shown = view.clone();
         cx.spawn(async move |cx| {
-            while let Some(request) = received.recv().await {
-                let handled = cx.update(|cx| match request {
-                    Request::Show => show(&shown, cx),
-                    Request::Quit => cx.quit(),
-                });
-                if handled.is_err() {
+            let mut shown = None;
+            while views.changed().await.is_ok() {
+                let next = views.borrow_and_update().clone();
+                if closing.get() != Exit::Quit {
+                    return;
+                }
+                if next.quit {
+                    drop(cx.update(|cx| cx.quit()));
+                    return;
+                }
+                if cx
+                    .update(|cx| {
+                        let serial = next.show;
+                        view.update(cx, |app, cx| app.update_host(next, cx));
+                        if shown != Some(serial) {
+                            if show(&view, cx) {
+                                ipc::Event::Shown(serial).send();
+                                shown = Some(serial);
+                            } else {
+                                closing.set(Exit::Closed);
+                                cx.quit();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
+            closing.set(Exit::Disconnected);
+            drop(cx.update(|cx| cx.quit()));
         })
         .detach();
-        if start == Start::WithWindow {
-            show(&view, cx);
-        }
     });
-    drop(lock);
     Ok(())
 }
 
 /// Brings the window to the front, opening it when it is closed.
-fn show(view: &Entity<ui::AppView>, cx: &mut App) {
-    // On Linux closing the window minimizes it, and Wayland compositors
+fn show(view: &Entity<ui::AppView>, cx: &mut App) -> bool {
+    // Wayland compositors
     // refuse to raise a window for an app that asks without an activation
     // token, so unless the window is already in front a fresh one replaces
     // it: opened first, so GPUI never sees its last window close.
@@ -193,7 +208,7 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
                 .update(cx, |_, window, _| window.is_window_active())
                 .is_ok_and(|active| active) =>
         {
-            return;
+            return true;
         }
         other => other,
     };
@@ -204,10 +219,8 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
             .is_ok()
     {
         cx.activate(true);
-        return;
+        return true;
     }
-    #[cfg(target_os = "macos")]
-    show_in_dock(Dock::Shown);
     let bounds = Bounds::centered(None, size(px(1120.), px(840.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -220,27 +233,12 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
         ..Default::default()
     };
     let root = view.clone();
-    #[cfg(target_os = "linux")]
-    let closing = view.clone();
     if let Err(error) = cx.open_window(options, |window, cx| {
-        // GPUI on Linux ends its event loop when the last window closes, so
-        // closing the window minimizes it instead. That is still leaving the
-        // window, which finishes any field being typed (ADR 0007).
-        #[cfg(target_os = "linux")]
-        window.on_window_should_close(cx, move |window, cx| {
-            closing.update(cx, |app, cx| app.leave_window(cx));
-            window.minimize_window();
-            false
-        });
         root.update(cx, |app, cx| app.attach(window, cx));
         root
     }) {
         eprintln!("Could not open the BareDeck window: {error:#}");
-        #[cfg(target_os = "macos")]
-        if cx.windows().is_empty() {
-            show_in_dock(Dock::Hidden);
-        }
-        return;
+        return view.read(cx).window.is_some();
     }
     #[cfg(target_os = "linux")]
     if let Some(old) = replaced {
@@ -251,41 +249,5 @@ fn show(view: &Entity<ui::AppView>, cx: &mut App) {
         let _ = old.update(cx, |_, window, _| window.remove_window());
     }
     cx.activate(true);
-}
-
-/// macOS: a Dock icon and app menu only while the window is open; the menu bar
-/// icon stays.
-#[cfg(target_os = "macos")]
-fn show_in_dock(dock: Dock) {
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    let Some(main_thread) = objc2::MainThreadMarker::new() else {
-        return;
-    };
-    NSApplication::sharedApplication(main_thread).setActivationPolicy(match dock {
-        Dock::Shown => NSApplicationActivationPolicy::Regular,
-        Dock::Hidden => NSApplicationActivationPolicy::Accessory,
-    });
-}
-
-/// Whether the Dock icon and app menu are shown.
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Dock {
-    Shown,
-    Hidden,
-}
-
-/// The root of the window Windows keeps open and never shows.
-#[cfg(windows)]
-struct Unseen;
-
-#[cfg(windows)]
-impl gpui::Render for Unseen {
-    fn render(
-        &mut self,
-        _: &mut gpui::Window,
-        _: &mut gpui::Context<Self>,
-    ) -> impl gpui::IntoElement {
-        gpui::Empty
-    }
+    true
 }

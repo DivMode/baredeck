@@ -16,7 +16,7 @@ pub enum Face {
 }
 
 /// What a plugin key shows (ADR 0006).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PluginFace {
     /// The action the key names, so a face is never shown on another
     /// action's key.
@@ -32,7 +32,7 @@ pub struct PluginFace {
 /// What a running plugin's key shows: the image and title of its state, as
 /// the manifest gives them or the plugin set them, an alert while one is
 /// shown, and whether the plugin asked the key to blink (`setAttention`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Shown {
     pub image: Option<crate::plugin::Image>,
     pub title: Option<String>,
@@ -45,14 +45,14 @@ pub struct Shown {
 }
 
 /// `showOk` and `showAlert`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Alert {
     Ok,
     Warning,
 }
 
 /// Why a plugin key shows only its name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PluginNote {
     /// Its plugin is being looked for.
     Finding,

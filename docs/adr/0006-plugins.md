@@ -533,8 +533,8 @@ There were four ways to add integrations without growing the core:
       per-process call: `proc_pid_rusage` on macOS, `/proc/<pid>` on Linux,
       and `GetProcessMemoryInfo` with `GetProcessTimes` on Windows. They are
       read only for plugins BareDeck itself started and, in Settings, for
-      BareDeck's own process so General can show the combined cost. Nothing
-      is measured while the window is closed.
+      both BareDeck processes (host and editor, ADR 0004, #104) so General
+      can show the combined cost. Nothing is measured while the window is closed.
     - **Every release is measured.** Before a release that changes the host
       or a first-party plugin, the deck alone and the deck with each
       first-party plugin are measured, and the README's table is updated. A

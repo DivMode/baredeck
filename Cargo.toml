@@ -35,7 +35,7 @@ serde_json = "1"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 # Plugins (ADR 0006): their loopback WebSocket and their processes.
-tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 toml = "1"
 # The window edits deck.toml in place, keeping its comments and layout.

@@ -5,6 +5,7 @@
 //! the main thread; clicks and menu choices arrive on tray-icon's handlers and
 //! go to the app through its request channel (ADR 0004 decision 4).
 
+pub(super) mod desktop;
 #[cfg(target_os = "macos")]
 mod press;
 

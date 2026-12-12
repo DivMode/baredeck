@@ -512,17 +512,10 @@ impl EditSession {
             return Next::default();
         }
         self.dragging = false;
-        let moved = self.preview(at);
-        let written = self.write();
-        let device = if moved == Device::Changed
-            || written == Device::Changed
-            || !self.edits.same(&self.file.saved)
-        {
-            Device::Changed
-        } else {
-            Device::Same
-        };
-        self.next(device)
+        self.preview(at);
+        self.write();
+        // End the host's preview even if we dragged back to the saved value.
+        self.next(Device::Changed)
     }
 
     fn preview(&mut self, at: Option<u8>) -> Device {
@@ -1282,6 +1275,11 @@ mod tests {
         let after = session.drag(Some(50));
         assert_eq!(after.device, Device::Same);
         assert_eq!(session.device_config().brightness, 35);
+
+        // Even returning to the saved value must release the host override.
+        assert_eq!(session.begin_drag(Some(30)).device, Device::Changed);
+        assert_eq!(session.drag(Some(35)).device, Device::Changed);
+        assert_eq!(session.end_drag(Some(35)).device, Device::Changed);
 
         // The window closing mid-drag writes what it previews.
         let begun = session.begin_drag(Some(40));

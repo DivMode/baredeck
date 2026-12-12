@@ -6,21 +6,21 @@
 use std::{
     cell::Cell,
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use crate::{
-    config::{Config, ConfigFile, FileState, KEYS, Key, Reading},
-    deck::{self, Command},
+    config::{ConfigFile, FileState, KEYS, Key, Reading},
+    deck,
     plugin::{
         self, Condition,
         cost::{self, Usage},
     },
     render::{PREVIEW_SCALE, Phase, Renderer},
-    service::{self, LoginItem, StartAtLogin},
+    service::LoginItem,
     state::{Face, PluginNote},
 };
 use anyhow::Result;
@@ -32,12 +32,13 @@ use gpui::{
 };
 
 use super::{
-    deck::{self as deck_file, DeckFile, Edits, Switch, Turn, writable},
+    Exit, WAIT_NOTICE,
+    deck::{DeckFile, Edits, Switch, Turn, writable},
     input::{self, TextInput},
+    ipc::{Event, View},
     keys,
     session::{Access, Change, Device, EditSession, Flip, Next, Notice, Scope},
     status::{self, Facts, File, Status},
-    tray,
 };
 
 // A plugin key's settings as its plugin's `baredeck.json` describes them.
@@ -66,13 +67,6 @@ const GREEN: u32 = 0x7ee4ca;
 const AMBER: u32 = 0xffc260;
 const RED: u32 = 0xff8189;
 
-/// How long Quit waits for the deck to turn the Stream Deck off.
-const QUIT_LIMIT: Duration = Duration::from_secs(3);
-
-/// How long a read of deck.toml may take before the window and the log say
-/// BareDeck is waiting for it.
-const WAIT_NOTICE: Duration = Duration::from_secs(3);
-
 /// How often the window reads process costs.
 const COST_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -85,8 +79,10 @@ const SHOW_ICON: &str = "Show the icon in the tray";
 
 pub struct AppView {
     path: PathBuf,
-    /// This program, as the login item starts it.
-    program: PathBuf,
+    host: u32,
+    bundled: bool,
+    /// Closing must not interrupt an already confirmed plugin replacement.
+    installing: Option<std::thread::JoinHandle<()>>,
     screen: Screen,
     /// Which of the deck's screens the window shows.
     page: Page,
@@ -102,11 +98,7 @@ pub struct AppView {
     images: [Option<(Face, Arc<RenderImage>)>; KEYS],
     /// The window while it is open.
     pub window: Option<WindowHandle<AppView>>,
-    /// The deck, on its own thread, once a deck file has loaded.
-    deck: Option<deck::Running>,
-    /// What the deck reports, followed by `_following`.
     state: deck::State,
-    _following: Option<Task<()>>,
     /// What BareDeck and its plugins cost, by process ID, as last read.
     costs: HashMap<u32, Cost>,
     /// Reads `costs` every `COST_INTERVAL`, only while the window is open
@@ -128,41 +120,26 @@ pub struct AppView {
     reading: Option<Reading>,
     /// Whether that read has taken longer than `WAIT_NOTICE`.
     waiting: bool,
-    /// Whether the default deck is being written, because there was none.
-    writing: bool,
-    /// The switches of the deck file last loaded.
-    settings: Option<Settings>,
-    login: Login,
-    tray: Option<tray::Tray>,
-    /// Why the icon could not be shown. It is tried again when its switch is
-    /// flipped.
+    create_error: Option<String>,
+    login: Option<Result<LoginItem, String>>,
     tray_error: Option<String>,
     slider: Rc<Cell<Bounds<Pixels>>>,
     effects: Effects,
 }
 
-/// What the app does outside itself: start the deck, which opens the Stream
-/// Deck and runs plugins, make the login item match `start_at_login`, list
-/// the plugins installed in `plugins`, and fetch plugin releases from GitHub.
-/// Tests give their own, as none of these can run there.
+/// The editor's connection to the host and plugin installer.
 pub struct Effects {
-    start_deck: Box<dyn Fn(Config) -> Result<deck::Running>>,
-    /// Runs in the background, so it is shared with that task.
-    apply_login: Arc<ApplyLogin>,
+    send: Box<dyn Fn(Event)>,
     /// The plugins folder, the one the deck uses, or why it is unknown.
     plugins: Result<PathBuf, String>,
     /// Used only on an install's own thread, so it is shared with it.
     fetch: Arc<dyn plugin::install::Fetch>,
 }
 
-/// `service::apply`: the program, the deck file and `start_at_login`.
-type ApplyLogin = dyn Fn(&Path, &Path, StartAtLogin) -> Result<LoginItem> + Send + Sync;
-
 impl Effects {
     pub fn real() -> Self {
         Self {
-            start_deck: Box::new(deck::Running::start),
-            apply_login: Arc::new(service::apply),
+            send: Box::new(Event::send),
             plugins: plugin::directory().map_err(|error| format!("{error:#}")),
             fetch: Arc::new(plugin::install::GitHub::for_app()),
         }
@@ -177,31 +154,6 @@ struct Cost {
     /// Its CPU use since the reading before, as a percentage of one core;
     /// `None` after the first.
     cpu: Option<f64>,
-}
-
-#[derive(Clone, Copy)]
-struct Settings {
-    start_at_login: bool,
-    show_menu_bar_icon: bool,
-}
-
-impl Settings {
-    fn of(config: &Config) -> Self {
-        Self {
-            start_at_login: config.start_at_login,
-            show_menu_bar_icon: config.show_menu_bar_icon,
-        }
-    }
-}
-
-/// The login item, made to match `start_at_login` in the background.
-#[derive(Default)]
-struct Login {
-    item: Option<LoginItem>,
-    busy: bool,
-    /// Asked for again while busy: the file changed meanwhile.
-    again: bool,
-    error: Option<String>,
 }
 
 /// The two screens of a deck that loaded.
@@ -225,7 +177,7 @@ struct DeckScreen {
 }
 
 impl AppView {
-    pub fn new(path: PathBuf, program: PathBuf, effects: Effects, cx: &mut Context<Self>) -> Self {
+    pub fn new(path: PathBuf, effects: Effects, cx: &mut Context<Self>) -> Self {
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
         #[expect(clippy::expect_used, reason = "the key font is embedded in the binary")]
@@ -239,27 +191,25 @@ impl AppView {
             install_target: InstallTarget::Install,
             reading: None,
             waiting: false,
-            writing: false,
+            host: 0,
+            bundled: false,
+            installing: None,
+            create_error: None,
             screen: Screen::Reading,
             renderer,
             images: Default::default(),
             window: None,
-            deck: None,
             state: deck::State::default(),
-            _following: None,
             costs: HashMap::new(),
             measuring: None,
             installed: None,
             listing: None,
             field_inputs: Vec::new(),
             deck_error: None,
-            settings: None,
-            login: Login::default(),
-            tray: None,
+            login: None,
             tray_error: None,
             slider: Rc::new(Cell::new(Bounds::default())),
             effects,
-            program,
             path,
         };
         // Every read of deck.toml happens on the `deck.toml` thread: a read
@@ -282,12 +232,8 @@ impl AppView {
             }
             Err(error) => {
                 app.screen = Screen::Broken(format!("{error:#}"));
-                app.show_icon();
             }
         }
-        // Otherwise the icon comes with the first read, as the file says, or
-        // once that read has been waited on (`tick`): one turned off in the
-        // file isn't flashed at every launch.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(deck::RELOAD_INTERVAL).await;
@@ -303,19 +249,26 @@ impl AppView {
     /// The window opened on this state.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window = window.window_handle().downcast::<Self>();
+        let closing = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            closing.update(cx, |app, cx| app.detach(cx)).unwrap_or(true)
+        });
         self.refresh_images(Some(window), cx);
         self.measure(cx);
         self.list_plugins(cx);
     }
 
-    /// The window closed; finish any field being typed and a drag of the
-    /// slider, then release window resources while the deck and icon stay.
-    pub fn detach(&mut self, cx: &mut Context<Self>) {
+    /// Finish fields and the slider before accepting a native close.
+    /// A failed save needs the window to show the notice and Reload action.
+    fn detach(&mut self, cx: &mut Context<Self>) -> bool {
         self.leave_window(cx);
         if let Some(deck) = self.deck() {
             // As a release would: the previewed brightness is written.
             let next = deck.session.end_drag(None);
             self.settle(next, None, cx);
+        }
+        if self.deck().is_some_and(|deck| deck.session.offers_reload()) {
+            return false;
         }
         self.window = None;
         self.refresh_images(None, cx);
@@ -324,11 +277,12 @@ impl AppView {
         self.listing = None;
         self.forget_install();
         self.show_fields(cx);
+        true
     }
 
     /// Leaving the window, by closing it or quitting: every field being
     /// typed is finished.
-    pub(in crate::window) fn leave_window(&mut self, cx: &mut Context<Self>) {
+    fn leave_window(&mut self, cx: &mut Context<Self>) {
         self.leave(Scope::All, None, cx);
     }
 
@@ -348,7 +302,7 @@ impl AppView {
     fn settle(&mut self, next: Next, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.show_fields(cx);
         if next.device == Device::Changed {
-            self.use_edits(cx);
+            self.use_edits();
         }
         match next.show {
             Some(state) => self.use_state(state, cx),
@@ -371,14 +325,13 @@ impl AppView {
     /// plugins up again too, so a plugin copied in by hand works on its keys
     /// once it is listed here.
     fn list_plugins(&mut self, cx: &mut Context<Self>) {
-        if !self.lists_plugins() {
+        if !self.bundled || !self.lists_plugins() {
             return;
         }
         let directory = self.effects.plugins.clone();
         self.listing = Some(cx.spawn(async move |this, cx| {
             let read = cx
                 .background_spawn(async move {
-                    plugin::bundled::ready();
                     plugin::installed(&directory?)
                         .map_err(|error| format!("{:#}", error.context("read the plugins folder")))
                 })
@@ -399,13 +352,7 @@ impl AppView {
     /// Has the deck look its keys' plugins up again, as it does when given
     /// a config.
     fn find_plugins_again(&self) {
-        if let (Some(running), Some(config)) = (&self.deck, self.device_config()) {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a deck that stopped already says so in the status line"
-            )]
-            let _ = running.commands.send(Command::Use(Box::new(config)));
-        }
+        (self.effects.send)(Event::Rescan);
     }
 
     /// A plugin was installed or updated here: the lists shown read the
@@ -525,7 +472,7 @@ impl AppView {
     fn measured_pids(&self) -> Vec<u32> {
         let mut pids: Vec<_> = self.plugin_pids().collect();
         if self.page == Page::Settings {
-            pids.push(std::process::id());
+            pids.extend([self.host, std::process::id()]);
         }
         pids
     }
@@ -589,14 +536,21 @@ impl AppView {
         }
     }
 
-    /// Quit: finishes any field being typed, as closing the window does,
-    /// then turns the Stream Deck off and takes the icon away.
-    pub fn quit(&mut self, cx: &mut Context<Self>) {
-        self.leave_window(cx);
-        if let Some(running) = self.deck.take() {
-            running.stop(QUIT_LIMIT);
+    /// Native close already finished the fields. A lost host is never
+    /// permission to save an unfinished address. Join only confirmed writes.
+    pub(super) fn quit(&mut self, exit: Exit, cx: &mut Context<Self>) {
+        if exit == Exit::Quit {
+            self.detach(cx);
         }
-        self.tray = None;
+        if let Some(write) = self.installing.take() {
+            if write.join().is_err() {
+                eprintln!("The plugin install stopped unexpectedly");
+            }
+            self.find_plugins_again();
+        }
+        if exit == Exit::Quit {
+            (self.effects.send)(Event::Quit);
+        }
     }
 
     /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
@@ -610,24 +564,18 @@ impl AppView {
             }
             return;
         }
-        let switches = match &state {
-            FileState::Loaded { file, .. } => Some(Settings::of(&file.config)),
-            FileState::Missing | FileState::Unreadable(_) => None,
-        };
         let state = match &mut self.screen {
-            Screen::Deck(deck) => match deck.session.outside_change(state) {
-                Some(state) => state,
-                None => {
-                    // The switches still follow the file.
-                    if let Some(switches) = switches {
-                        self.settings = Some(switches);
-                        self.show_icon();
-                        self.apply_login(cx);
-                    }
+            Screen::Deck(deck) => {
+                let dragging = deck.session.dragging();
+                let Some(state) = deck.session.outside_change(state) else {
                     cx.notify();
                     return;
+                };
+                if dragging {
+                    (self.effects.send)(Event::Reload);
                 }
-            },
+                state
+            }
             Screen::Reading | Screen::Broken(_) => state,
         };
         self.use_state(state, cx);
@@ -651,18 +599,16 @@ impl AppView {
         }
     }
 
-    /// Shows deck.toml as read. When there is none, writes the default deck,
-    /// which is shown once the `deck.toml` thread reads it.
+    /// Only the host writes the first deck. Wait for its file or its error.
     fn use_state(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
         let shown = std::mem::replace(&mut self.screen, Screen::Reading);
         self.screen = match state {
-            FileState::Missing => {
-                self.write_default_deck(cx);
-                Screen::Reading
-            }
+            FileState::Missing => self
+                .create_error
+                .clone()
+                .map_or(Screen::Reading, Screen::Broken),
             FileState::Unreadable(reason) => Screen::Broken(reason),
             FileState::Loaded { file, writable } => {
-                self.settings = Some(Settings::of(&file.config));
                 let access = if writable {
                     Access::Writable
                 } else {
@@ -681,82 +627,47 @@ impl AppView {
             }
         };
         self.show_fields(cx);
-        self.use_edits(cx);
         if self.installed.is_none() && self.listing.is_none() {
             self.list_plugins(cx);
-        }
-        self.show_icon();
-        if matches!(self.screen, Screen::Deck(_)) {
-            self.apply_login(cx);
         }
         self.refresh_images(None, cx);
         cx.notify();
     }
 
-    /// Shows what deck.toml holds on the Stream Deck, with the brightness
-    /// while it is dragged, starting the deck the first time. A deck file
-    /// that can't be read leaves the deck showing the last one that could.
-    fn use_edits(&mut self, cx: &mut Context<Self>) {
-        let Some(config) = self.device_config() else {
-            self.show_status();
-            return;
-        };
-        if let Some(running) = &self.deck
-            && running
-                .commands
-                .send(Command::Use(Box::new(config.clone())))
-                .is_ok()
+    fn use_edits(&self) {
+        if let Screen::Deck(deck) = &self.screen {
+            let event = if deck.session.dragging() {
+                Event::Brightness(deck.session.device_config().brightness)
+            } else {
+                Event::Reload
+            };
+            (self.effects.send)(event);
+        }
+    }
+
+    pub(super) fn update_host(&mut self, view: View, cx: &mut Context<Self>) {
+        let changed = self.login != view.login
+            || self.tray_error != view.tray_error
+            || self.deck_error != view.deck_error
+            || self.create_error != view.create_error;
+        self.host = view.host;
+        self.login = view.login;
+        self.tray_error = view.tray_error;
+        self.deck_error = view.deck_error;
+        self.create_error = view.create_error;
+        if let Some(error) = &self.create_error
+            && matches!(self.screen, Screen::Reading)
         {
-            return;
+            self.screen = Screen::Broken(error.clone());
         }
-        match (self.effects.start_deck)(config) {
-            Ok(running) => {
-                self.follow(&running, cx);
-                self.deck = Some(running);
-                self.deck_error = None;
-            }
-            Err(error) => self.deck_error = Some(format!("{error:#}")),
+        if !self.bundled && view.bundled {
+            self.bundled = true;
+            self.list_plugins(cx);
         }
-        self.show_status();
-    }
-
-    /// What the Stream Deck may show (`EditSession::device_config`). A
-    /// plugin's settings for all its keys take effect once written, as they
-    /// name its server and its key: https://192.168.1 on the way to
-    /// https://192.168.1.1 is another server, which the plugin would send its
-    /// key to.
-    fn device_config(&self) -> Option<Config> {
-        match &self.screen {
-            Screen::Deck(deck) => Some(deck.session.device_config()),
-            Screen::Reading | Screen::Broken(_) => None,
+        self.show(view.deck, cx);
+        if changed {
+            cx.notify();
         }
-    }
-
-    /// Follows the deck's state until its thread ends.
-    fn follow(&mut self, running: &deck::Running, cx: &mut Context<Self>) {
-        let mut state = running.state.clone();
-        self._following = Some(cx.spawn(async move |this, cx| {
-            while state.changed().await.is_ok() {
-                let now = state.borrow_and_update().clone();
-                if this.update(cx, |app, cx| app.show(now, cx)).is_err() {
-                    return;
-                }
-            }
-            // Ended without Quit; the log says why.
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "this fails only once the view is gone, leaving nothing to update"
-            )]
-            let _ = this.update(cx, |app, cx| {
-                app.deck = None;
-                app.state = deck::State::default();
-                app.deck_error = Some("the deck stopped; BareDeck's log says why".into());
-                app.measure(cx);
-                app.refresh_images(None, cx);
-                app.show_status();
-                cx.notify();
-            });
-        }));
     }
 
     fn show(&mut self, state: deck::State, cx: &mut Context<Self>) {
@@ -771,14 +682,6 @@ impl AppView {
         if plugins_changed {
             self.measure(cx);
         }
-        self.show_status();
-    }
-
-    /// The icon's menu says what the deck is doing.
-    fn show_status(&self) {
-        if let Some(tray) = &self.tray {
-            tray.set_status(&self.status().short);
-        }
     }
 
     /// Everything BareDeck says about itself, from the facts as they are now.
@@ -791,7 +694,7 @@ impl AppView {
                 Screen::Deck(_) => File::Loaded,
             },
             waiting: self.waiting,
-            deck_running: self.deck.is_some(),
+            deck_running: self.deck_error.is_none(),
             deck_error: self.deck_error.as_deref(),
             device: self.state.device,
         })
@@ -807,80 +710,9 @@ impl AppView {
             .is_some_and(|outstanding| outstanding >= WAIT_NOTICE);
         if waiting != self.waiting {
             self.waiting = waiting;
-            if waiting {
-                eprintln!("{}", self.status().waiting);
-                // Quit stays at hand while the read is stuck.
-                self.show_icon();
-            }
-            self.show_status();
             cx.notify();
         }
         self.show_held(cx);
-    }
-
-    /// Shows or hides the icon as the deck file says; shown until a deck file
-    /// says otherwise, so a new BareDeck can be found.
-    fn show_icon(&mut self) {
-        if !self
-            .settings
-            .is_none_or(|settings| settings.show_menu_bar_icon)
-        {
-            self.tray = None;
-        } else if self.tray.is_none() && self.tray_error.is_none() {
-            match tray::Tray::new(&self.status().short) {
-                Ok(tray) => self.tray = Some(tray),
-                Err(error) => {
-                    eprintln!("Could not show the BareDeck icon: {error:#}");
-                    self.tray_error = Some(format!("{error:#}"));
-                }
-            }
-        }
-    }
-
-    /// Makes the login item match the deck file's `start_at_login`, in the
-    /// background.
-    fn apply_login(&mut self, cx: &mut Context<Self>) {
-        let Some(settings) = self.settings else {
-            return;
-        };
-        if self.login.busy {
-            self.login.again = true;
-            return;
-        }
-        self.login.busy = true;
-        self.login.again = false;
-        let wanted = if settings.start_at_login {
-            StartAtLogin::On
-        } else {
-            StartAtLogin::Off
-        };
-        let program = self.program.clone();
-        let path = self.path.clone();
-        let apply = Arc::clone(&self.effects.apply_login);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { apply(&program, &path, wanted) })
-                .await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "this fails only once the view is gone, leaving nothing to update"
-            )]
-            let _ = this.update(cx, |app, cx| {
-                app.login.busy = false;
-                match result {
-                    Ok(item) => {
-                        app.login.item = Some(item);
-                        app.login.error = None;
-                    }
-                    Err(error) => app.login.error = Some(format!("{error:#}")),
-                }
-                if app.login.again {
-                    app.apply_login(cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn keys(&self) -> Option<[Key; KEYS]> {
@@ -997,7 +829,7 @@ impl AppView {
 
     /// A switch, written to deck.toml and applied as soon as it is flipped.
     fn flip(&mut self, switch: Switch, cx: &mut Context<Self>) {
-        let other = matches!(self.login.item, Some(LoginItem::Other(_)));
+        let other = matches!(self.login, Some(Ok(LoginItem::Other(_))));
         if other && matches!(switch, Switch::StartAtLogin) {
             return;
         }
@@ -1005,15 +837,11 @@ impl AppView {
             return;
         };
         if deck.session.flip(switch) == Flip::Written {
-            let settings = Settings::of(&deck.session.file().config);
-            self.settings = Some(settings);
-            match switch {
-                Switch::StartAtLogin => self.apply_login(cx),
-                Switch::ShowMenuBarIcon => {
-                    self.tray_error = None;
-                    self.show_icon();
-                }
-            }
+            let event = match switch {
+                Switch::StartAtLogin => Event::Login(deck.session.file().config.start_at_login),
+                Switch::ShowMenuBarIcon => Event::Reload,
+            };
+            (self.effects.send)(event);
         }
         cx.notify();
     }
@@ -1094,46 +922,7 @@ impl AppView {
     /// Restart: the deck stops plugin `uuid` and starts it again now, rather
     /// than after its pause. The plugin list says how that goes.
     fn restart(&mut self, uuid: String) {
-        if let Some(running) = &self.deck {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "a deck that stopped already says so in the status line"
-            )]
-            let _ = running.commands.send(Command::Restart(uuid));
-        }
-    }
-
-    /// Writes the default deck, starting at login, off the main thread: a
-    /// write can block as long as a read (ADR 0004).
-    fn write_default_deck(&mut self, cx: &mut Context<Self>) {
-        if self.writing {
-            return;
-        }
-        self.writing = true;
-        let path = self.path.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    deck_file::write_default_config(&path, StartAtLogin::On)
-                })
-                .await;
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "this fails only once the view is gone, leaving nothing to update"
-            )]
-            let _ = this.update(cx, |app, cx| {
-                app.writing = false;
-                if let Err(error) = result
-                    && matches!(app.screen, Screen::Reading)
-                {
-                    app.screen =
-                        Screen::Broken(format!("Could not write a new deck.toml: {error:#}"));
-                    app.show_status();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        (self.effects.send)(Event::Restart(uuid));
     }
 }
 
@@ -1816,16 +1605,20 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use super::super::deck as deck_file;
+    use crate::{config::Config, service::StartAtLogin};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
-    use tokio::sync::{mpsc, watch};
+    use std::path::Path;
 
-    use super::{deck_file::same_key, *};
+    use super::*;
     use crate::plugin::install::tests::{Entry, archive, good, release_of};
+    use deck_file::same_key;
 
-    /// The deck the app starts in a test, which has no thread: what it was
-    /// told, and its state sender, kept so the app keeps following it.
+    /// Observe what the editor asks the host to reload from the scratch file.
     #[derive(Default)]
     struct FakeDeck {
+        login: Option<bool>,
+        preview: Option<u8>,
         /// How many configs the deck was started with or told to use so far.
         uses: usize,
         /// The plugins' settings for all their keys, in the config the deck
@@ -1836,53 +1629,47 @@ mod tests {
         keys: Vec<Key>,
         /// The plugins the deck was told to restart, oldest first.
         restarts: Vec<String>,
-        received: Option<mpsc::UnboundedReceiver<Command>>,
-        _state: Option<watch::Sender<deck::State>>,
     }
 
     type PluginSettings =
         std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>;
 
     impl FakeDeck {
-        /// Takes in the commands sent since last time.
-        fn receive(&mut self) {
-            let Some(received) = &mut self.received else {
-                return;
-            };
-            while let Ok(command) = received.try_recv() {
-                match command {
-                    Command::Use(config) => {
-                        self.uses += 1;
-                        self.plugins = config.plugins;
-                        self.keys = config.keys.to_vec();
-                    }
-                    Command::Restart(uuid) => self.restarts.push(uuid),
-                    Command::Quit => {}
+        fn receive(&mut self, path: &Path, event: Event) {
+            if event == Event::Reload {
+                self.preview = None;
+            }
+            match event {
+                Event::Reload | Event::Rescan => {
+                    let config = Config::load(path).expect("read the editor's saved deck");
+                    self.uses += 1;
+                    self.plugins = config.plugins;
+                    self.keys = config.keys.to_vec();
                 }
+                Event::Restart(uuid) => self.restarts.push(uuid),
+                Event::Brightness(value) => self.preview = Some(value),
+                Event::Login(on) => self.login = Some(on),
+                Event::Shown(_) | Event::Quit => {}
             }
         }
 
         /// The plugins' settings for all their keys that the deck uses now.
         fn plugins(&mut self) -> PluginSettings {
-            self.receive();
             self.plugins.clone()
         }
 
         /// The keys the deck uses now.
         fn keys(&mut self) -> Vec<Key> {
-            self.receive();
             self.keys.clone()
         }
 
         /// How many configs the deck was started with or told to use so far.
         fn uses(&mut self) -> usize {
-            self.receive();
             self.uses
         }
 
         /// The plugins the deck was told to restart so far, oldest first.
         fn restarts(&mut self) -> Vec<String> {
-            self.receive();
             self.restarts.clone()
         }
     }
@@ -1932,34 +1719,10 @@ mod tests {
         cx.update(|cx| cx.bind_keys(input::bindings()));
         let fake = Rc::new(RefCell::new(FakeDeck::default()));
         let started = Rc::clone(&fake);
-        let logins = Arc::new(Mutex::new(0));
-        let asked = Arc::clone(&logins);
         let deck_path = path.to_owned();
+        fake.borrow_mut().receive(path, Event::Reload);
         let effects = Effects {
-            start_deck: Box::new(move |config| {
-                let (running, received, state) = deck::Running::for_test();
-                let mut fake = started.borrow_mut();
-                fake.uses += 1;
-                fake.plugins = config.plugins;
-                fake.keys = config.keys.to_vec();
-                fake.received = Some(received);
-                fake._state = Some(state);
-                Ok(running)
-            }),
-            // The login item is only ever asked to match this deck's
-            // start_at_login, for this program.
-            apply_login: Arc::new(move |program: &Path, path: &Path, wanted: StartAtLogin| {
-                assert_eq!(
-                    (program, path, wanted),
-                    (
-                        Path::new("baredeck"),
-                        deck_path.as_path(),
-                        StartAtLogin::Off
-                    )
-                );
-                *asked.lock().expect("count the login item") += 1;
-                Ok(LoginItem::Off)
-            }),
+            send: Box::new(move |event| started.borrow_mut().receive(&deck_path, event)),
             // Beside the scratch deck, as the real one is beside the default
             // deck.toml.
             plugins: Ok(path.with_file_name("plugins")),
@@ -1967,7 +1730,17 @@ mod tests {
         };
         let deck_path = path.to_owned();
         let (app, cx) = cx.add_window_view(|_, cx| {
-            AppView::new(deck_path, PathBuf::from("baredeck"), effects, cx)
+            let mut app = AppView::new(deck_path, effects, cx);
+            app.update_host(
+                View {
+                    host: std::process::id() + 3,
+                    bundled: true,
+                    login: Some(Ok(LoginItem::Off)),
+                    ..View::default()
+                },
+                cx,
+            );
+            app
         });
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
@@ -1983,9 +1756,6 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             cx.run_until_parked();
         }
-        assert!(*logins.lock().expect("count the login item") > 0);
-        // The deck turns the icon off, so the test puts none in the menu bar.
-        assert!(app.read_with(cx, |app, _| app.tray.is_none() && app.tray_error.is_none()));
         click("settings", cx);
         assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
         (app, cx, fake)
@@ -2022,7 +1792,7 @@ mod tests {
     #[gpui::test]
     fn restart_tells_the_deck_which_plugin_to_start_again(cx: &mut TestAppContext) {
         let path = scratch_deck("restart");
-        let (_, cx, fake) = open(cx, &path);
+        let (app, cx, fake) = open(cx, &path);
         let plugin = |uuid: &str, condition| crate::plugin::InUse {
             uuid: uuid.into(),
             name: uuid.into(),
@@ -2036,11 +1806,15 @@ mod tests {
             plugin("com.example.net", Condition::Running { pid: None }),
             plugin("com.example.paused", Condition::NotRunning),
         ];
-        fake.borrow()
-            ._state
-            .as_ref()
-            .expect("the deck was started")
-            .send_modify(|state| state.in_use = in_use);
+        app.update(cx, |app, cx| {
+            app.show(
+                deck::State {
+                    in_use,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
         cx.run_until_parked();
 
         click("nav com.example.broken", cx);
@@ -2073,6 +1847,16 @@ mod tests {
     }
 
     #[gpui::test]
+    fn login_switch_sends_the_saved_value_before_quit(cx: &mut TestAppContext) {
+        let path = scratch_deck("login-switch");
+        let (app, cx, host) = open(cx, &path);
+        click("login", cx);
+        app.update(cx, |app, cx| app.quit(Exit::Quit, cx));
+        assert!(Config::load(&path).unwrap().start_at_login);
+        assert_eq!(host.borrow().login, Some(true));
+    }
+
+    #[gpui::test]
     fn settings_measures_baredeck_even_without_plugins(cx: &mut TestAppContext) {
         let (app, cx, _) = open(cx, &scratch_deck("host-usage"));
         let pid = std::process::id();
@@ -2097,28 +1881,32 @@ mod tests {
 
     #[gpui::test]
     fn general_totals_the_app_and_live_plugins_only_when_read(cx: &mut TestAppContext) {
-        let (app, cx, fake) = open(cx, &scratch_deck("usage"));
+        let (app, cx, _) = open(cx, &scratch_deck("usage"));
         cx.simulate_resize(gpui::size(px(1060.), px(760.)));
         let plugin = |name: &str, condition| plugin::InUse {
             uuid: format!("com.example.{name}"),
             name: name.into(),
             condition,
         };
-        let host = std::process::id();
-        let (a, b) = (host + 1, host + 2);
-        fake.borrow()
-            ._state
-            .as_ref()
-            .expect("deck started")
-            .send_modify(|state| {
-                state.in_use = vec![
-                    plugin("net", Condition::Running { pid: Some(a) }),
-                    plugin("monitor", Condition::Starting { pid: Some(b) }),
-                    plugin("waiting", Condition::Starting { pid: None }),
-                    plugin("paused", Condition::NotRunning),
-                    plugin("broken", Condition::CannotRun("missing program".into())),
-                ];
-            });
+        let editor = std::process::id();
+        let host = editor + 3;
+        let (a, b) = (editor + 1, editor + 2);
+        let in_use = vec![
+            plugin("net", Condition::Running { pid: Some(a) }),
+            plugin("monitor", Condition::Starting { pid: Some(b) }),
+            plugin("waiting", Condition::Starting { pid: None }),
+            plugin("paused", Condition::NotRunning),
+            plugin("broken", Condition::CannotRun("missing program".into())),
+        ];
+        app.update(cx, |app, cx| {
+            app.show(
+                deck::State {
+                    in_use,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
         cx.run_until_parked();
         // Feed the sampler's results directly. The test window stays
         // unattached so no system call is made for these stand-in PIDs.
@@ -2137,6 +1925,7 @@ mod tests {
             app.measured(
                 vec![
                     reading(host, 20, 0, 0),
+                    reading(editor, 50, 0, 0),
                     reading(a, 3, 0, 0),
                     reading(b, 5, 0, 0),
                 ],
@@ -2144,11 +1933,12 @@ mod tests {
             )
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("Total 28.0 MB —").is_some());
+        assert!(cx.debug_bounds("Total 78.0 MB —").is_some());
         app.update(cx, |app, cx| {
             app.measured(
                 vec![
                     reading(host, 21, 1000, 2),
+                    reading(editor, 52, 500, 2),
                     reading(a, 3, 1500, 2),
                     reading(b, 5, 20, 2),
                 ],
@@ -2157,7 +1947,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("Plugins (5) 8.0 MB 76.0%").is_some());
-        assert!(cx.debug_bounds("Total 29.0 MB 126.0%").is_some());
+        assert!(cx.debug_bounds("Total 81.0 MB 151.0%").is_some());
         app.update(cx, |app, cx| {
             app.measured(vec![(a, None, start + Duration::from_secs(4))], cx)
         });
@@ -2170,7 +1960,7 @@ mod tests {
     #[gpui::test]
     fn a_running_plugins_cost_is_read_only_while_the_window_is_open(cx: &mut TestAppContext) {
         let path = scratch_deck("plugins");
-        let (app, cx, fake) = open(cx, &path);
+        let (app, cx, _) = open(cx, &path);
         assert!(cx.debug_bounds("nav com.example.net").is_none());
         // On the deck screen only plugin processes are measured.
         click("done", cx);
@@ -2181,11 +1971,15 @@ mod tests {
             name: "Example".into(),
             condition: Condition::Running { pid: Some(pid) },
         }];
-        fake.borrow()
-            ._state
-            .as_ref()
-            .expect("the deck was started")
-            .send_modify(|state| state.in_use = in_use);
+        app.update(cx, |app, cx| {
+            app.show(
+                deck::State {
+                    in_use,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
         cx.run_until_parked();
         // The test's window was never attached, so to the app it is closed.
         assert_eq!(measuring(&app, pid, cx), (false, None));
@@ -2689,7 +2483,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let path = scratch_deck("read-only-mid-edit");
-        let (app, cx, _) = open(cx, &path);
+        let (app, cx, host) = open(cx, &path);
         click("nav stream-deck", cx);
         let slider = cx
             .debug_bounds("brightness")
@@ -2703,6 +2497,7 @@ mod tests {
         // Mid-drag: the mouse is down and never released.
         cx.simulate_mouse_down(at(0.1), MouseButton::Left, Modifiers::none());
         cx.simulate_mouse_move(at(0.2), MouseButton::Left, Modifiers::none());
+        assert!(host.borrow().preview.is_some());
 
         let external = fs::read_to_string(&path)
             .expect("read the deck")
@@ -2725,6 +2520,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
             cx.run_until_parked();
         }
+        assert_eq!(host.borrow().preview, None);
         assert_eq!(fs::read_to_string(&path).expect("read the deck"), external);
     }
 
@@ -2767,6 +2563,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(fs::read_to_string(&path).expect("read the deck"), external);
         assert!(cx.debug_bounds("reload").is_some());
+        assert!(!cx.simulate_close());
         assert!(app.read_with(cx, |app, _| matches!(
             &app.screen,
             Screen::Deck(deck) if deck.session.conflict()
@@ -3247,7 +3044,7 @@ mod tests {
         click("field plugin.console", cx);
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("https://10.0.0.2");
-        app.update(cx, |app, cx| app.detach(cx));
+        assert!(cx.simulate_close());
         assert_eq!(console(), Some(serde_json::json!("https://10.0.0.2")));
 
         cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
@@ -3256,7 +3053,9 @@ mod tests {
         click("field plugin.console", cx);
         cx.simulate_keystrokes("secondary-a");
         cx.simulate_input("https://10.0.0.3");
-        app.update(cx, |app, cx| app.quit(cx));
+        app.update(cx, |app, cx| app.quit(Exit::Disconnected, cx));
+        assert_eq!(console(), Some(serde_json::json!("https://10.0.0.2")));
+        app.update(cx, |app, cx| app.quit(Exit::Quit, cx));
         assert_eq!(console(), Some(serde_json::json!("https://10.0.0.3")));
     }
 

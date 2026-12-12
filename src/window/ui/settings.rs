@@ -300,13 +300,13 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let enabled = deck.session.writable();
-        let other = match &self.login.item {
-            Some(LoginItem::Other(other)) => Some(other.clone()),
+        let other = match &self.login {
+            Some(Ok(LoginItem::Other(other))) => Some(other.clone()),
             _ => None,
         };
         let login_enabled = enabled && other.is_none();
-        let startup_note = match (&self.login.error, &other, &self.tray_error) {
-            (Some(error), ..) => {
+        let startup_note = match (&self.login, &other, &self.tray_error) {
+            (Some(Err(error)), ..) => {
                 Some(text(13., RED).child(format!("Could not change the login item: {error}")))
             }
             (_, Some(other), _) => Some(text(13., MUTED).child(format!(
@@ -356,6 +356,7 @@ impl AppView {
                             start_at_login,
                             login_availability,
                         )
+                        .debug_selector(|| "login".into())
                         .when(login_enabled, |this| {
                             this.on_click(cx.listener(|app, _: &ClickEvent, _, cx| {
                                 app.flip(Switch::StartAtLogin, cx)
@@ -399,8 +400,9 @@ impl AppView {
             active += 1;
             subtotal = subtotal.plus(self.resources(Some(pid)));
         }
-        let app = self.resources(Some(std::process::id()));
-        let total = app.plus(subtotal);
+        let host = self.resources(Some(self.host));
+        let editor = self.resources(Some(std::process::id()));
+        let total = host.plus(editor).plus(subtotal);
         let mut body = div()
             .flex()
             .flex_col()
@@ -420,10 +422,16 @@ impl AppView {
                     .border_color(rgb(EDGE)),
             )
             .child(usage_row(
-                concat!("BareDeck ", env!("CARGO_PKG_VERSION")),
+                concat!("BareDeck host ", env!("CARGO_PKG_VERSION")),
                 div().child("Running"),
-                app.memory_text(),
-                app.cpu_text(),
+                host.memory_text(),
+                host.cpu_text(),
+            ))
+            .child(usage_row(
+                "BareDeck editor",
+                div().child("Running"),
+                editor.memory_text(),
+                editor.cpu_text(),
             ));
 
         if plugins.is_empty() {

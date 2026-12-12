@@ -2,7 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-04
-- Issue: #24
+- Issues: #24, #104
+- Amended: 2026-12-11, keep one installation and run its editor on demand
+  (decisions 1, 3–6).
 - Supersedes: ADR 0002 decisions 4, 7, 8 and 11, the runtime half of
   decision 2, and the 500 ms reload as the window's way to reach the deck
   (decision 6); ADR 0003 decision 4's restart rule.
@@ -29,50 +31,65 @@ separate setting that starts the app hidden, and opening the app again shows
 the running copy's window. BareDeck adopts that model on macOS, Linux and
 Windows.
 
+In 0.7.11, closing the last window left graphics allocations in the
+process. On a Mac with a live MK.2, graphics accounted for 437.4 MiB of
+496.2 MiB while open, and the closed app still used 165.7 MiB after two
+openings (#104). Releasing individual images cannot guarantee that the
+window system or graphics driver releases all of its pools. Process exit
+provides that boundary. Keep the one installation from #11 and #16 and
+the one owner of the deck from #24.
+
 ## Decision
 
-1. **One process.** Opening BareDeck starts the deck and shows the window.
-   The deck runs on its own thread, `deck`, inside a single-threaded Tokio
-   runtime, the same loop `baredeck run` runs on the main thread. GPUI keeps
-   the main thread, which AppKit requires and which runs the platform event
-   loop the tray icon needs on macOS and Windows. The two talk through Tokio's
-   runtime-agnostic channels, which GPUI awaits on its main-thread executor as
-   the window already did with T3 Code's views:
-   - deck to app: a `watch` channel with the deck's state: the view it shows,
-     whether T3 Code is connected, and whether a Stream Deck is open;
-   - app to deck: an `mpsc` channel of commands: use this config, and quit.
-   The window reads the deck's own state. There is at most one T3 Code
-   connection, the deck's, and only while a key uses T3 Code, so the window
-   no longer watches as a viewer and `Role::Viewer` goes. Edits reach the
-   running deck as they are made; Save writes `deck.toml`, which stays the
-   record that is kept. The deck still rereads
-   the file every 500 ms (ADR 0002 decision 6) for edits made elsewhere.
+1. **One executable, one host, at most one editor.** The background host owns
+   the per-user lock, tray, login item, bundled plugin installation, USB
+   and the only plugin host. Its `deck` thread runs the same single-threaded
+   Tokio loop as `baredeck run`. The host receives state on a watch channel
+   and sends commands over mpsc. The main thread serves the tray. A hidden
+   launch starts no editor.
 
-   The app loads `deck.toml`, checks whether it can write it and reads its
-   token file on a third thread, `deck.toml`, which rereads the file every
-   500 ms and sends each change to the main thread through a Tokio channel
-   (#26). Opening a file can block indefinitely: a held-back privacy check,
-   stalled sandbox or TCC daemons, a network or external volume, a FIFO. On
-   2026-12-05 a login item sat for ten hours in `open(deck.toml)` on the main
-   thread, with no icon, no window and no log line, and a restart had to
-   force-quit it. The main thread never waits on the `deck.toml` thread, so
-   the icon, the window and Quit work while a read is outstanding; a read
-   outstanding for more than 3 seconds is shown and logged as "Waiting to
-   read deck.toml (<path>)", and Quit exits without joining the thread. Save
-   and the two switches still check and write the file on the main thread
-   when clicked.
+   Show starts the same executable in a private editor mode with the host's
+   version and config path. Both modes run the bundle signature check.
+   Linux uses `/proc/self/exe` to run the same image even after replacement.
+   Elsewhere the host uses its own absolute executable path, captured at
+   startup. A different release refuses the request. If launch fails the
+   deck stays available and the tray offers Quit so a fresh launch can
+   pick up the installation.
+
+   Two inherited pipes carry newline-delimited JSON. The host sends a
+   snapshot at startup and on changes, including plugin faces, process IDs,
+   login and icon errors and the current Show or Quit request. A slow reader gets
+   the latest snapshot after the one in flight. The editor replies with
+   Show acknowledgements, brightness previews, saved login changes, requests to reload, rescan
+   plugins or restart one, and Quit. There is no listening editor endpoint,
+   second plugin connection or configuration replica to synchronize.
+
+   The host creates the default file once when needed. Each process reads
+   deck.toml on its own watcher thread every 500 ms. File opens can block
+   indefinitely (#26). After three seconds the app reports the outstanding
+   read and keeps Quit available. Quit never joins a reader. The editor
+   keeps ADR 0007's conflict checks and atomic saves. After a save it wakes
+   the host's reader immediately. Only a brightness preview can precede
+   a write. Losing the editor ends the preview and refreshes the file.
+   Losing the host ends the editor without committing unfinished fields.
+   On Quit the host gives pending login changes up to three seconds to finish.
 2. **The deck waits for its Stream Deck.** A missing or unplugged Stream Deck
    is a state the app shows, not an exit: the deck retries until one appears.
    `baredeck run` shares the loop and behaves the same.
 3. **Quit turns the deck off.** Quit, from the icon's menu or the window,
-   clears every key, sets the brightness to 0, stops the deck thread and exits
-   with status 0.
+   ends the editor, clears every key, sets the brightness to 0, stops
+   the deck thread and exits with status 0. Closing the host's pipe also
+   tells the editor to exit if the host dies. On Quit the host waits up
+   to three seconds before stopping an unresponsive child by its own handle.
 4. **The icon comes from the `tray-icon` crate.** GPUI 0.2.2 has no tray or
    status item API: its source carries `src/platform/mac/status_item.rs`, but
    no module declares it, so it is not compiled and nothing public reaches it.
    `tray-icon` (0.28, from the Tauri project) gives one API on all three
    systems: `NSStatusItem` on macOS and `Shell_NotifyIcon` on Windows, both
-   served by GPUI's main-thread event loop, and on Linux its `ksni` backend,
+   served on the main thread. The macOS host uses GPUI's AppKit loop
+   with accessory activation and no window, so no Metal renderer is created.
+   Windows dispatches messages directly without a DirectX device or a
+   hidden GPUI window. On Linux the host uses tray-icon's `ksni` backend,
    a StatusNotifierItem over D-Bus that runs on its own thread. BareDeck
    turns off the default `libappindicator` backend, so building and running
    on Linux needs no GTK or AppIndicator libraries, and a desktop without a
@@ -80,34 +97,25 @@ Windows.
    click opens the menu, on all three systems (`with_menu_on_left_click(false)`
    since 0.5.2; tray-icon opens the menu on a left click by default on macOS
    and Windows). Clicks and menu choices arrive on tray-icon's event handlers
-   and are passed to GPUI through a channel. On macOS tray-icon sends nothing
+   and are passed to the host through a channel. On macOS tray-icon sends nothing
    for the Accessibility press (VoiceOver, Full Keyboard Access) while the menu
    is off the left button, so BareDeck sets the status item button's own
    target and action, which only that press reaches, to show the window
-   (issue #32). The menu has a status
-   line (deck connected, T3 Code offline, Stream Deck unplugged), Show
-   BareDeck, and Quit. `show_menu_bar_icon = true|false` in `deck.toml`,
+   (issue #32). The menu has the deck's status, Show BareDeck, and Quit.
+   `show_menu_bar_icon = true|false` in `deck.toml`,
    optional and true when absent, hides it; the window has a switch that
    applies at once.
-5. **Closing the window hides it; the deck keeps running.** GPUI 0.2.2
-   decides what happens when the last window closes per system, so each gets
-   the means it allows:
-   - macOS: the window really closes, which frees it, and the app no longer
-     quits when it does. The app switches to the accessory activation policy
-     while no window is open, so its Dock icon goes away, and back to regular
-     when the window opens.
-   - Windows: GPUI ends its message loop when the last window closes, so the
-     app keeps one window that is never shown (`show: false`) for its whole
-     life, and the real window closes and frees as on macOS.
-   - Linux: GPUI ends its event loop when the last window closes and maps
-     every window it opens, so there is no window to hide behind. Starting
-     hidden opens no window; once opened, closing the window minimizes it.
-     Showing it, unless it is already the active window, opens a fresh
-     window and then removes the old one, because Wayland compositors refuse
-     to raise a window for an app that asks without an activation token.
-   Unsaved edits live in the app, not the window, so reopening shows them.
-   The window has a Quit button, so the app works fully without the icon.
-6. **One copy per user.** At start the app takes an exclusive lock on a file
+5. **Closing the last window ends the editor on every platform.** The
+   editor finishes pending fields and slider edits before accepting close,
+   keeps the window open if a save failed or conflicted, and waits for a
+   confirmed plugin write. The host keeps running. Show focuses an open
+   window. On Linux an inactive window is replaced in the same editor
+   because Wayland can refuse activation without a token. A Show arriving
+   during shutdown is retried after the child is reaped if the editor
+   never acknowledged it. A failed startup alone is never retried in a loop.
+   The editor has the Dock icon and app menu on macOS. Elsewhere it keeps
+   a Quit button even on desktops without a tray.
+6. **One host per user.** At start the app takes an exclusive lock on a file
    in a private per-user directory (`File::try_lock`), held until it exits; the
    system releases it if the process dies. When the lock is taken, the launch
    asks the running copy to show its window and exits: through a Unix socket
@@ -142,13 +150,11 @@ Windows.
 
 ## Consequences
 
-- One process holds the deck, the icon and, while it is open, the window.
-  Memory with the window closed is measured on #24 against the 0.3.1 deck
-  (about 19 MB resident) and the 0.3.1 window plus deck (about 100 MB).
+- Opening a window temporarily adds one process. Settings counts the host,
+  editor and running plugins separately. Installation, login commands and
+  release artifacts are unchanged.
 - BareDeck gains `tray-icon` and, through it, `muda`; on macOS they use the
   `objc2` crates GPUI's dependencies already pull in, and on Linux `ksni`
   uses the `zbus` GPUI already pulls in.
-- On Linux the window minimizes rather than hides once it has been opened,
-  until GPUI can keep its event loop running with no window.
 - `baredeck service install|uninstall|apply` is gone. Its replacement is the
   switch, or `start_at_login` in the file, applied by the running app.

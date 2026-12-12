@@ -51,7 +51,7 @@ impl AppView {
         let argument = self.install_field.read(cx).text().trim().to_owned();
         let directory = self.effects.plugins.clone();
         let fetch = Arc::clone(&self.effects.fetch);
-        self.work(
+        drop(self.work(
             format!("Looking up {argument}…"),
             move || {
                 let (repository, tag) = install::parse(&argument)?;
@@ -60,7 +60,7 @@ impl AppView {
             },
             Self::show_offer,
             cx,
-        );
+        ));
     }
 
     /// Shows what a lookup found, to confirm; a lookup that ends once the
@@ -92,7 +92,7 @@ impl AppView {
         self.install_target = InstallTarget::Plugin(uuid.clone());
         let directory = self.effects.plugins.clone();
         let fetch = Arc::clone(&self.effects.fetch);
-        self.work(
+        drop(self.work(
             format!("Looking up the latest release of {uuid}…"),
             move || {
                 let directory = directory.map_err(anyhow::Error::msg)?;
@@ -101,7 +101,7 @@ impl AppView {
             },
             Self::show_offer,
             cx,
-        );
+        ));
     }
 
     /// Install, or Update, under what a lookup found: writes it, then has
@@ -118,7 +118,7 @@ impl AppView {
             Kind::Install => "Installing…",
             Kind::Update => "Updating…",
         };
-        self.work(
+        self.installing = self.work(
             doing.to_owned(),
             move || {
                 let folder = offer.write(kind)?;
@@ -150,9 +150,9 @@ impl AppView {
         step: impl FnOnce() -> Result<T> + Send + 'static,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<thread::JoinHandle<()>> {
         if matches!(self.install, Install::Working(_)) {
-            return;
+            return None;
         }
         let (send, result) = oneshot::channel();
         let started = thread::Builder::new()
@@ -164,12 +164,15 @@ impl AppView {
                 )]
                 let _ = send.send(step().map_err(|error| format!("{error:#}")));
             });
-        if let Err(error) = started {
-            self.install =
-                Install::Failed(format!("Could not start a thread to install: {error}."));
-            cx.notify();
-            return;
-        }
+        let started = match started {
+            Ok(started) => started,
+            Err(error) => {
+                self.install =
+                    Install::Failed(format!("Could not start a thread to install: {error}."));
+                cx.notify();
+                return None;
+            }
+        };
         self.install = Install::Working(doing);
         cx.spawn(async move |this, cx| {
             let result = result
@@ -189,6 +192,7 @@ impl AppView {
         })
         .detach();
         cx.notify();
+        Some(started)
     }
 
     /// The "Install a plugin" section's body: repository input, Look up, and

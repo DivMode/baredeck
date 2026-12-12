@@ -113,9 +113,10 @@ not show them that way.
    title bar's Settings button open it in the same window (ADR 0004 keeps
    one window), and Done returns to the deck. A list on the left names the
    sections; one section shows at a time:
-   - **General** shows BareDeck's memory and CPU use together with the
-     plugins the deck uses (ADR 0006 decision 11). Each plugin's row opens
-     its section. The login and icon switches and the deck file's path
+   - **General** shows the host and editor's separate memory and CPU use
+     together with the plugins the deck uses (ADR 0006 decision 11, #104).
+     Each plugin's row opens its section. The login and icon switches and
+     the deck file's path
      follow the readings.
    - **Stream Deck**: brightness.
    - **One section per installed plugin**, like a Companion connection:
