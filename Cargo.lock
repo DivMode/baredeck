@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "baredeck"
-version = "0.7.10"
+version = "0.7.11"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -648,6 +648,17 @@ dependencies = [
  "serde_json",
  "tokio",
  "wiremock",
+]
+
+[[package]]
+name = "baredeck-system-monitor"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "openaction",
+ "serde_json",
+ "tokio",
+ "usvg",
 ]
 
 [[package]]

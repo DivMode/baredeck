@@ -9,6 +9,8 @@
 - Amended: 2026-12-08, plugin-wide settings take effect when a field is
   finished rather than on Save, and each plugin has its own Settings section
   (ADR 0007): decision 6.
+- Amended: 2026-12-11, package plugins for the platforms they declare and
+  sample local CPU and memory in System Monitor (decisions 7, 9 and 11).
 - Supersedes: ADR 0001 decision 4 (integrations are Rust modules in this
   repository) and its consequence "Every new kind of key is Rust code in this
   repository"; ADR 0002 decision 2's "no workspace" (decision 7 below).
@@ -302,10 +304,11 @@ There were four ways to add integrations without growing the core:
    - `cargo install baredeck` installs the host alone. Its users take the
      plugin folders from the releases page.
    - Amended: built. The release workflow builds the whole workspace for
-     each target and lays out every `plugins/*` with a `manifest.json` as
-     `<uuid>.sdPlugin`: the manifest, `baredeck.json` and `imgs/` when there
-     are any, and the program cargo built, at the manifest's code path for
-     the system, whose file name is the plugin's binary name. Linux archives
+     each target and packages each plugin whose `manifest.json` lists the
+     target's platform in `OS`. A `<uuid>.sdPlugin` folder holds the
+     manifest, optional `baredeck.json` and `imgs/`, and the program
+     Cargo built. The manifest's code path for the system names that
+     binary. Linux archives
      carry them in `plugins/` beside the binary; on macOS they are only in
      `BareDeck.app/Contents/Resources/plugins` (`macos/bundle.sh`'s optional
      third argument), with each program signed with the app's identity
@@ -468,7 +471,7 @@ There were four ways to add integrations without growing the core:
      records still read), and `update` takes the same one. BareDeck's own
      release workflow zips each first-party plugin's folder, as laid out for
      the archives (decision 7's amendment), into
-     `<UUID>-<target>.streamDeckPlugin` for each target, with one top-level
+     `<UUID>-<target>.streamDeckPlugin` for each supported target, with one top-level
      entry, `<UUID>.sdPlugin/`, and the program's executable bit kept,
      checks each one unzipped as the archives are checked, and puts them on
      the release and in its checksums, so `cargo install` users and OpenDeck
@@ -505,7 +508,9 @@ There were four ways to add integrations without growing the core:
         too, by default once every 30 s and never more often than every
         10 s, except at once on a press or for a new rule key: one request
         for each set of label matchers its firing-count keys use, and one
-        for all its rule keys, with the same backoff.
+        for all its rule keys, with the same backoff. System Monitor reads
+        the local Mac's counters once a second while its keys are on the
+        deck. All its keys share the same sampling loop.
     - **BareDeck protects the deck from any plugin.**
       - A face identical to the one shown is dropped before it is drawn.
       - A key is redrawn at most 10 times a second, and the whole deck at

@@ -1,0 +1,30 @@
+[package]
+name = "baredeck-system-monitor"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "This Mac's CPU and memory use on Stream Deck keys: an OpenAction plugin for BareDeck"
+repository = "https://github.com/DivMode/baredeck"
+publish = false
+
+# macOS only: elsewhere the program only says so and exits, and its manifest
+# offers it on macOS alone.
+[target.'cfg(target_os = "macos")'.dependencies]
+# The machine's CPU ticks and memory counts (`host_statistics`,
+# `host_statistics64`) and its physical memory (`sysctlbyname`), pinned as
+# BareDeck pins it.
+libc = ">=0.2.189, <0.2.190"
+# The OpenAction plugin protocol, as BareDeck and OpenDeck speak it.
+openaction = "2.8"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The paused clock, for the one-second sampling.
+tokio = { version = "1", features = ["test-util"] }
+# BareDeck's SVG parser and text layout (src/render.rs), to check in the
+# tests that each face parses and its text fits the key.
+usvg = { version = "0.45", default-features = false, features = ["text"] }
+
+[lints]
+workspace = true

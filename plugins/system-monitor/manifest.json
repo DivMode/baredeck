@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.divmode.system-monitor",
+  "Name": "System Monitor",
+  "Version": "0.1.0.0",
+  "Author": "DivMode",
+  "Description": "CPU and memory use of the Mac BareDeck runs on.",
+  "URL": "https://github.com/DivMode/baredeck",
+  "Category": "System Monitor",
+  "Icon": "imgs/plugin",
+  "SDKVersion": 2,
+  "Software": { "MinimumVersion": "6.5" },
+  "OS": [{ "Platform": "mac", "MinimumVersion": "10.15" }],
+  "CodePathMac": "bin/baredeck-system-monitor",
+  "Actions": [
+    {
+      "UUID": "com.divmode.system-monitor.cpu",
+      "Name": "CPU",
+      "Tooltip": "How busy this Mac's processor is, all cores together",
+      "Icon": "imgs/plugin",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/plugin" }]
+    },
+    {
+      "UUID": "com.divmode.system-monitor.memory",
+      "Name": "Memory",
+      "Tooltip": "RAM in use out of this Mac's total physical memory, excluding cached files and purgeable memory",
+      "Icon": "imgs/plugin",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/plugin" }]
+    },
+    {
+      "UUID": "com.divmode.system-monitor.overview",
+      "Name": "Overview",
+      "Tooltip": "This Mac's CPU and memory use, as percentages",
+      "Icon": "imgs/plugin",
+      "Controllers": ["Keypad"],
+      "States": [{ "Image": "imgs/plugin" }]
+    }
+  ]
+}
