@@ -1,6 +1,6 @@
 name: release
 
-# A `v*` tag releases baredeck: BareDeck.app for macOS and binaries for
+# A stable vX.Y.Z tag releases baredeck: BareDeck.app for macOS and binaries for
 # Linux on a GitHub release (the DivMode Homebrew tap installs those), with
 # each plugin for the targets it supports as <UUID>-<target>.streamDeckPlugin,
 # then the crate on crates.io through trusted publishing, so no registry token is
@@ -9,7 +9,7 @@ name: release
 #
 # A pull request that changes this file, the macOS app, its signature check
 # or dependencies, or a plugin's manifest builds the binaries without releasing.
-# So does such a change landing on main: a tag's run can restore only the
+# Every push to main builds them too. A tag's run can restore only the
 # caches its own tag or main saved, so main's run keeps the compiled
 # dependencies warm for the next release. (GitHub does not evaluate path
 # filters for tag pushes, so every `v*` tag still runs.)
@@ -17,17 +17,18 @@ on:
   push:
     tags: ["v*"]
     branches: [main]
-    paths: &release-paths
+  pull_request:
+    paths:
       [
         ".github/workflows/release.yml",
         "macos/**",
         "src/signature.rs",
+        "Cargo.toml",
         "Cargo.lock",
         "assets/icon.svg",
+        "plugins/*/Cargo.toml",
         "plugins/*/manifest.json",
       ]
-  pull_request:
-    paths: *release-paths
 
 permissions:
   contents: read
@@ -52,10 +53,31 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: The tag matches the crate version
+      # The checked-in version is the floor. Exercise a higher patch on
+      # PRs and main, through exactly the same checks and packaging as a tag.
+      - &version
+        name: Set the release version
+        shell: bash
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "baredeck") | .version')
-          test "v$version" = "$TAG" || { echo "tag $TAG does not match version $version"; exit 1; }
+          cd "${SOURCE:-.}"
+          floor=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "baredeck") | .version')
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then TAG="v${floor%.*}.$((${floor##*.} + 1))"; fi
+          version=${TAG#v}
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.(0|[1-9][0-9]*)$ || "${version%.*}" != "${floor%.*}" ]] ||
+             ! printf '%s\n' "$floor" "$version" | sort -V -c; then
+            echo "Expected a stable tag on ${floor%.*} at or above v$floor, got $TAG"
+            exit 1
+          fi
+          # Only the local package records change. Never resolve new dependencies.
+          for file in Cargo.toml plugins/*/Cargo.toml Cargo.lock; do
+            sed -E "/^name = \"baredeck(-[a-z0-9-]+)?\"$/ {
+              n
+              s/^version = \".*\"$/version = \"$version\"/
+            }" "$file" > "$file.new"
+            mv "$file.new" "$file"
+          done
+          cargo metadata --locked --no-deps --format-version 1 | jq -e --arg v "$version" 'all(.packages[]; .version == $v)'
+          echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Draft the release
         run: gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes
 
@@ -116,6 +138,7 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install librsvg
       # BareDeck and the first-party plugins in plugins/ (ADR 0006 decision 7).
+      - *version
       - name: Build
         run: |
           targets=()
@@ -148,7 +171,7 @@ jobs:
               code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$manifest")
               folder="$plugins/$uuid.sdPlugin"
               mkdir -p "$folder/$(dirname "$code")"
-              cp "$manifest" "$folder/"
+              jq --arg version "$VERSION.0" '.Version = $version' "$manifest" > "$folder/manifest.json"
               if [[ -f "$source/baredeck.json" ]]; then cp "$source/baredeck.json" "$folder/"; fi
               if [[ -d "$source/imgs" ]]; then cp -R "$source/imgs" "$folder/"; fi
               cp LICENSE-MIT LICENSE-APACHE "$folder/"
@@ -193,8 +216,7 @@ jobs:
           MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
           MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
         run: |
-          prefix="baredeck-${TAG#v}"
-          [[ "$TAG" == v* ]] || prefix="baredeck-pr"
+          prefix="baredeck-$VERSION"
           echo "PREFIX=$prefix" >> "$GITHUB_ENV"
           if [[ "$RUNNER_OS" == macOS ]]; then
             keychain="$RUNNER_TEMP/signing.keychain-db"
@@ -221,11 +243,6 @@ jobs:
               codesign --force --keychain "$keychain" --sign A61BE629062B9E8792895297391D234A3D21E95C "$name/BareDeck.app"
               codesign --verify --strict "$name/BareDeck.app"
               codesign -d -r- "$name/BareDeck.app" 2>&1 | grep -F 'designated => identifier "io.github.divmode.baredeck" and certificate root = H"a61be629062b9e8792895297391d234a3d21e95c"'
-              # The app refuses to run without that signature (src/signature.rs),
-              # so the signed app must run. Only the runner's own architecture runs here.
-              if [[ "$target" == aarch64-* ]]; then
-                "$name/BareDeck.app/Contents/MacOS/baredeck" --version
-              fi
             else
               cp "$binary" "$name/"
               cp -R "$plugins" "$name/plugins"
@@ -253,12 +270,24 @@ jobs:
               app="$check/$name/BareDeck.app"
               installed="$app/Contents/Resources/plugins"
               codesign --verify --strict "$app"
+              for key in CFBundleVersion CFBundleShortVersionString; do
+                test "$(plutil -extract "$key" raw "$app/Contents/Info.plist")" = "$VERSION"
+              done
+              binary="$app/Contents/MacOS/baredeck"
             else
               installed="$check/$name/plugins"
+              binary="$check/$name/baredeck"
+            fi
+            # The app refuses to run without the release signature. The
+            # Intel Mac build is the only one not native to its runner.
+            if [[ "$target" != x86_64-apple-darwin ]]; then
+              actual=$("$binary" --version)
+              test "$actual" = "BareDeck $VERSION"
             fi
             while IFS= read -r manifest; do
               uuid=$(jq -er .UUID "$manifest")
               folder="$installed/$uuid.sdPlugin"
+              test "$(jq -er .Version "$folder/manifest.json")" = "$VERSION.0"
               code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
               program="$folder/$code"
               test -x "$program" || { echo "$program is missing or not executable"; exit 1; }
@@ -288,6 +317,7 @@ jobs:
               top=$(ls -A "$unzipped")
               test "$top" = "$uuid.sdPlugin" || { echo "$file holds $top, where it should hold only $uuid.sdPlugin"; exit 1; }
               folder="$unzipped/$uuid.sdPlugin"
+              test "$(jq -er .Version "$folder/manifest.json")" = "$VERSION.0"
               declared=$(jq -er .UUID "$folder/manifest.json")
               test "$declared" = "$uuid" || { echo "$file's manifest has the UUID $declared, not $uuid"; exit 1; }
               code=$(jq -er '.${{ matrix.code_path }} // .CodePath' "$folder/manifest.json")
@@ -319,8 +349,27 @@ jobs:
           sudo apt-get update && sudo apt-get install --yes --no-install-recommends
           pkg-config libudev-dev libxkbcommon-dev libxkbcommon-x11-dev
           libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libvulkan-dev
+      # Publish from just the tagged files, outside the checkout. Exercise
+      # Cargo's actual packaging rules on the same export on pull requests.
+      - &export
+        name: Export clean sources
+        shell: bash
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/source"
+          echo "SOURCE=$RUNNER_TEMP/source" >> "$GITHUB_ENV"
+      - *version
+      - name: Verify the crate without publishing
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ env.SOURCE }}
+        run: |
+          cargo package --locked
+          test -f "target/package/baredeck-$VERSION.crate"
       - name: Install without the lock file
-        run: cargo install --path . --root "$RUNNER_TEMP/unlocked"
+        run: |
+          cargo install --path "$SOURCE" --root "$RUNNER_TEMP/unlocked"
+          actual=$("$RUNNER_TEMP/unlocked/bin/baredeck" --version)
+          test "$actual" = "BareDeck $VERSION"
 
   publish-release:
     needs: binaries
@@ -338,6 +387,7 @@ jobs:
 
   crates-io:
     needs: [publish-release, unlocked]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-latest
     environment: release
     permissions:
@@ -348,9 +398,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
+      - *export
+      - *version
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
         id: auth
       - name: Publish
-        run: cargo publish --locked
+        run: cargo publish --locked --manifest-path "$SOURCE/Cargo.toml"
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
