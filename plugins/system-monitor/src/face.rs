@@ -22,6 +22,7 @@ pub enum View {
 pub enum Kind {
     Cpu,
     Memory(Ram),
+    Storage,
     Overview(Ram, View),
 }
 
@@ -98,7 +99,7 @@ pub fn face(kind: Kind, readings: &Readings) -> String {
             below(&mut svg, readings.memory.map(Memory::percent), colour);
         }
         Kind::Overview(ram, View::System) => overview(&mut svg, ram, readings),
-        Kind::Overview(_, View::Storage) => storage(&mut svg, readings),
+        Kind::Storage | Kind::Overview(_, View::Storage) => storage(&mut svg, readings),
     }
     svg.push_str("</g></svg>");
     svg

@@ -53,6 +53,7 @@ mod actions {
         tokio::spawn(monitor::run(received, OpenAction, System::new()));
         openaction::register_action(Shows::<Cpu>::new(events.clone())).await;
         openaction::register_action(Shows::<Memory>::new(events.clone())).await;
+        openaction::register_action(Shows::<Storage>::new(events.clone())).await;
         openaction::register_action(Shows::<Overview>::new(events)).await;
         match openaction::run(std::env::args().collect()).await {
             Ok(()) => ExitCode::SUCCESS,
@@ -93,6 +94,7 @@ mod actions {
 
     struct Cpu;
     struct Memory;
+    struct Storage;
     struct Overview;
 
     impl Shown for Cpu {
@@ -106,6 +108,13 @@ mod actions {
         const UUID: &'static str = "com.divmode.system-monitor.memory";
         fn kind(settings: &Value) -> Kind {
             Kind::Memory(ram(settings))
+        }
+    }
+
+    impl Shown for Storage {
+        const UUID: &'static str = "com.divmode.system-monitor.storage";
+        fn kind(_: &Value) -> Kind {
+            Kind::Storage
         }
     }
 
@@ -137,6 +146,7 @@ mod actions {
             Kind::Overview(Ram::Gb, View::System)
         );
         assert_eq!(Memory::kind(&defaults), Kind::Memory(Ram::Gb));
+        assert_eq!(Storage::kind(&defaults), Kind::Storage);
         let percent = serde_json::json!({"ram":"percent"});
         assert_eq!(Memory::kind(&percent), Kind::Memory(Ram::Percent));
         assert_eq!(
