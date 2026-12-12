@@ -6,6 +6,48 @@ use gpui::MouseUpEvent;
 
 use super::*;
 
+/// Memory is available one reading before CPU. Keep each total unknown
+/// until every contributing process has a reading for that column.
+#[derive(Clone, Copy)]
+struct Resources {
+    memory: Option<u64>,
+    cpu: Option<f64>,
+}
+
+fn plugin_status(condition: &Condition) -> (&'static str, u32) {
+    match condition {
+        Condition::Starting { .. } => ("Starting", MUTED),
+        Condition::Running { .. } => ("Running", TEXT),
+        Condition::NotRunning => ("Not running", AMBER),
+        Condition::CannotRun(_) => ("Can't run", RED),
+    }
+}
+
+impl Resources {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            memory: self
+                .memory
+                .zip(other.memory)
+                .and_then(|(a, b)| a.checked_add(b)),
+            cpu: self.cpu.zip(other.cpu).map(|(a, b)| a + b),
+        }
+    }
+
+    fn memory_text(self) -> String {
+        // The same MB as macOS's footprint tool.
+        self.memory.map_or_else(
+            || "—".to_owned(),
+            |bytes| format!("{:.1} MB", bytes as f64 / (1024. * 1024.)),
+        )
+    }
+
+    fn cpu_text(self) -> String {
+        self.cpu
+            .map_or_else(|| "—".to_owned(), |cpu| format!("{cpu:.1}%"))
+    }
+}
+
 /// Which section of Settings is shown.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) enum SettingsSection {
@@ -300,6 +342,7 @@ impl AppView {
                     .font_weight(FontWeight::BOLD)
                     .child("General"),
             )
+            .child(section("Resource usage", self.render_usage(cx)))
             .child(section(
                 "Startup",
                 div()
@@ -333,6 +376,100 @@ impl AppView {
                 "Deck file",
                 text(13., MUTED).child(format!("{}", self.path.display())),
             ))
+    }
+
+    fn resources(&self, pid: Option<u32>) -> Resources {
+        let cost = pid.and_then(|pid| self.costs.get(&pid));
+        Resources {
+            memory: cost.map(|cost| cost.usage.memory),
+            cpu: cost.and_then(|cost| cost.cpu),
+        }
+    }
+
+    /// The deck reports one entry per plugin, however many keys use it.
+    /// Show all of them, but count only processes the sampler tracks.
+    fn render_usage(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let plugins = &self.state.in_use;
+        let mut active = 0;
+        let mut subtotal = Resources {
+            memory: Some(0),
+            cpu: Some(0.),
+        };
+        for pid in self.plugin_pids() {
+            active += 1;
+            subtotal = subtotal.plus(self.resources(Some(pid)));
+        }
+        let app = self.resources(Some(std::process::id()));
+        let total = app.plus(subtotal);
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                usage_row("Process", div().child("Status"), "Memory", "CPU")
+                    .text_size(px(12.))
+                    .text_color(rgb(MUTED)),
+            )
+            .child(
+                usage_row("Total", div(), total.memory_text(), total.cpu_text())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(18.))
+                    .pb(px(10.))
+                    .mb(px(4.))
+                    .border_b_1()
+                    .border_color(rgb(EDGE)),
+            )
+            .child(usage_row(
+                concat!("BareDeck ", env!("CARGO_PKG_VERSION")),
+                div().child("Running"),
+                app.memory_text(),
+                app.cpu_text(),
+            ));
+
+        if plugins.is_empty() {
+            body = body.child(text(13., MUTED).py(px(5.)).child("No keys use plugins."));
+        } else {
+            body = body.child(
+                usage_row(
+                    format!("Plugins ({})", plugins.len()),
+                    div().child(format!("{active} active")),
+                    subtotal.memory_text(),
+                    subtotal.cpu_text(),
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            );
+        }
+        for plugin in plugins {
+            let (status, color) = plugin_status(&plugin.condition);
+            let usage = self.resources(plugin.condition.pid());
+            let uuid = plugin.uuid.clone();
+            let id: SharedString = format!("usage {uuid}").into();
+            let row = usage_row(
+                plugin.name.clone(),
+                text(13., color)
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(condition_dot(&plugin.condition))
+                    .child(status),
+                usage.memory_text(),
+                usage.cpu_text(),
+            )
+            .pl(px(16.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(FRAME)))
+            .id(id.clone())
+            .debug_selector(move || id.into())
+            .on_click(cx.listener(move |app, _: &ClickEvent, _, cx| {
+                app.select_settings_section(SettingsSection::Plugin(uuid.clone()), cx)
+            }));
+            body = body.child(row);
+        }
+        body.child(text(12., MUTED).mt(px(8.)).child(format!(
+            "Updates every {} s · 100% CPU is one core · A dash means no reading",
+            COST_INTERVAL.as_secs()
+        )))
     }
 
     fn render_stream_deck_section(&self, deck: &DeckScreen, cx: &mut Context<Self>) -> gpui::Div {
@@ -455,17 +592,18 @@ impl AppView {
         };
 
         let status_body = if let Some(used) = plugin.in_use {
-            let (doing, color) = match &used.condition {
-                Condition::Starting { pid } => {
-                    let cost = pid.and_then(|pid| self.costs.get(&pid));
-                    (format!("Starting · {}", cost_text(cost)), MUTED)
+            let (status, color) = plugin_status(&used.condition);
+            let doing = match &used.condition {
+                Condition::Starting { .. } | Condition::Running { .. } => {
+                    let usage = self.resources(used.condition.pid());
+                    format!(
+                        "{status} · Memory {} · CPU {}",
+                        usage.memory_text(),
+                        usage.cpu_text()
+                    )
                 }
-                Condition::Running { pid } => {
-                    let cost = pid.and_then(|pid| self.costs.get(&pid));
-                    (format!("Running · {}", cost_text(cost)), TEXT)
-                }
-                Condition::NotRunning => ("Not running".to_owned(), AMBER),
-                Condition::CannotRun(reason) => (format!("Can't run: {reason}"), RED),
+                Condition::NotRunning => status.to_owned(),
+                Condition::CannotRun(reason) => format!("{status}: {reason}"),
             };
             let restart = (!matches!(used.condition, Condition::CannotRun(_))).then(|| {
                 let uuid = used.uuid.clone();
@@ -518,4 +656,26 @@ impl AppView {
             .children(fields)
             .children(update)
     }
+}
+
+fn usage_row(
+    name: impl Into<SharedString>,
+    status: gpui::Div,
+    memory: impl Into<SharedString>,
+    cpu: impl Into<SharedString>,
+) -> gpui::Div {
+    let name = name.into();
+    let memory = memory.into();
+    let cpu = cpu.into();
+    div()
+        .debug_selector(|| format!("{name} {memory} {cpu}"))
+        .flex()
+        .items_center()
+        .py(px(4.))
+        .gap(px(12.))
+        .text_size(px(13.))
+        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
+        .child(status.w(px(114.)).flex_none())
+        .child(div().w(px(116.)).flex_none().text_right().child(memory))
+        .child(div().w(px(82.)).flex_none().text_right().child(cpu))
 }

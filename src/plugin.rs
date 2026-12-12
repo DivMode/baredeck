@@ -197,6 +197,16 @@ pub enum Condition {
     CannotRun(String),
 }
 
+impl Condition {
+    /// A plugin can already be using resources before it connects.
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Starting { pid } | Self::Running { pid } => *pid,
+            Self::NotRunning | Self::CannotRun(_) => None,
+        }
+    }
+}
+
 /// What a plugin key's action turned out to be.
 #[derive(Clone, Debug)]
 pub enum Lookup {

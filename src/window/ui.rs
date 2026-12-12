@@ -73,7 +73,7 @@ const QUIT_LIMIT: Duration = Duration::from_secs(3);
 /// BareDeck is waiting for it.
 const WAIT_NOTICE: Duration = Duration::from_secs(3);
 
-/// How often the window reads each running plugin's cost while it is open.
+/// How often the window reads process costs.
 const COST_INTERVAL: Duration = Duration::from_secs(2);
 
 const CHANGED_ON_DISK: &str = "deck.toml was changed outside BareDeck. Reload it to see those changes; your unsaved changes here are then discarded.";
@@ -107,10 +107,10 @@ pub struct AppView {
     /// What the deck reports, followed by `_following`.
     state: deck::State,
     _following: Option<Task<()>>,
-    /// What each running plugin costs, by process ID, as last read.
+    /// What BareDeck and its plugins cost, by process ID, as last read.
     costs: HashMap<u32, Cost>,
     /// Reads `costs` every `COST_INTERVAL`, only while the window is open
-    /// and a plugin runs (ADR 0006 decision 11).
+    /// (ADR 0006 decision 11).
     measuring: Option<Task<()>>,
     /// The installed plugins, or why they can't be listed, read for the action
     /// list and Settings' plugin sections; `None` until the window opens, and
@@ -169,7 +169,7 @@ impl Effects {
     }
 }
 
-/// A running plugin's process as last read.
+/// A process as last read.
 struct Cost {
     usage: Usage,
     /// When it was read.
@@ -438,6 +438,10 @@ impl AppView {
         self.leave(Scope::All, None, cx);
         self.page = Page::Settings;
         self.settings_section = section;
+        // Start the first app reading now, even if the plugin sampler was
+        // sleeping. Keep its last readings for the next CPU calculation.
+        self.measuring = None;
+        self.measure(cx);
         self.list_plugins(cx);
         cx.notify();
     }
@@ -465,6 +469,7 @@ impl AppView {
     fn done_settings(&mut self, cx: &mut Context<Self>) {
         self.leave(Scope::All, None, cx);
         self.page = Page::Deck;
+        self.measure(cx);
         self.list_plugins(cx);
         cx.notify();
     }
@@ -507,23 +512,27 @@ impl AppView {
         }
     }
 
-    /// The process IDs of the plugins whose programs run, connected or not.
-    fn running(&self) -> Vec<u32> {
+    /// A plugin that's still loading its files has no process to count yet.
+    fn plugin_pids(&self) -> impl Iterator<Item = u32> {
         self.state
             .in_use
             .iter()
-            .filter_map(|plugin| match plugin.condition {
-                Condition::Starting { pid } | Condition::Running { pid } => pid,
-                _ => None,
-            })
-            .collect()
+            .filter_map(|plugin| plugin.condition.pid())
     }
 
-    /// Reads each running plugin's cost every `COST_INTERVAL` while the
-    /// window is open and a plugin runs; otherwise there is no task or timer
-    /// and nothing is read.
+    /// Keep the plugin readings warm while editing. Settings also needs
+    /// BareDeck's own process, even when no key uses a plugin.
+    fn measured_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<_> = self.plugin_pids().collect();
+        if self.page == Page::Settings {
+            pids.push(std::process::id());
+        }
+        pids
+    }
+
+    /// No task or timer while the window is closed or there's nothing to read.
     fn measure(&mut self, cx: &mut Context<Self>) {
-        let running = self.running();
+        let running = self.measured_pids();
         if self.window.is_none() || running.is_empty() {
             self.measuring = None;
             self.costs.clear();
@@ -537,7 +546,7 @@ impl AppView {
         }
         self.measuring = Some(cx.spawn(async move |this, cx| {
             loop {
-                let Ok(running) = this.update(cx, |app, _| app.running()) else {
+                let Ok(running) = this.update(cx, |app, _| app.measured_pids()) else {
                     return;
                 };
                 // On Linux each read is a file in /proc, so the reads run off
@@ -561,7 +570,7 @@ impl AppView {
     /// Takes in what `measure` read: each process's figures, and its CPU use
     /// since the reading before. One that can't be read shows a dash.
     fn measured(&mut self, read: Vec<(u32, Option<Usage>, Instant)>, cx: &mut Context<Self>) {
-        let running = self.running();
+        let running = self.measured_pids();
         for (pid, usage, at) in read {
             let Some(usage) = usage.filter(|_| running.contains(&pid)) else {
                 self.costs.remove(&pid);
@@ -593,6 +602,14 @@ impl AppView {
     /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
     /// unless that would discard something unwritten here.
     fn file_changed(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
+        if let (Screen::Deck(deck), FileState::Loaded { file, .. }) = (&self.screen, &state)
+            && file.observed < deck.session.file().observed
+        {
+            if let Some(reading) = &self.reading {
+                reading.refresh();
+            }
+            return;
+        }
         let switches = match &state {
             FileState::Loaded { file, .. } => Some(Settings::of(&file.config)),
             FileState::Missing | FileState::Unreadable(_) => None,
@@ -1130,21 +1147,6 @@ fn label(content: impl Into<SharedString>) -> gpui::Div {
     text(11., MUTED)
         .font_weight(FontWeight::SEMIBOLD)
         .child(content.into().to_uppercase())
-}
-
-/// A running plugin's memory in MB, as `footprint` counts them (1,048,576
-/// bytes), and its CPU use as a percentage of one core, each a dash until it
-/// has been read.
-fn cost_text(cost: Option<&Cost>) -> String {
-    const MB: f64 = 1024. * 1024.;
-    let memory = cost.map_or_else(
-        || "—".to_owned(),
-        |cost| format!("{:.1} MB", cost.usage.memory as f64 / MB),
-    );
-    let cpu = cost
-        .and_then(|cost| cost.cpu)
-        .map_or_else(|| "—".to_owned(), |cpu| format!("{cpu:.1}%"));
-    format!("Memory {memory} · CPU {cpu}")
 }
 
 /// Whether a pill is the current choice.
@@ -2071,10 +2073,107 @@ mod tests {
     }
 
     #[gpui::test]
+    fn settings_measures_baredeck_even_without_plugins(cx: &mut TestAppContext) {
+        let (app, cx, _) = open(cx, &scratch_deck("host-usage"));
+        let pid = std::process::id();
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        let (_, first) = measuring(&app, pid, cx);
+        assert!(first.is_some_and(|(memory, cpu)| memory > 0 && cpu.is_none()));
+        cx.executor().advance_clock(COST_INTERVAL);
+        cx.run_until_parked();
+        assert!(
+            measuring(&app, pid, cx)
+                .1
+                .is_some_and(|(_, cpu)| cpu.is_some())
+        );
+        click("done", cx);
+        assert_eq!(measuring(&app, pid, cx), (false, None));
+        click("settings", cx);
+        assert!(measuring(&app, pid, cx).1.is_some());
+        app.update(cx, |app, cx| app.detach(cx));
+        assert_eq!(measuring(&app, pid, cx), (false, None));
+    }
+
+    #[gpui::test]
+    fn general_totals_the_app_and_live_plugins_only_when_read(cx: &mut TestAppContext) {
+        let (app, cx, fake) = open(cx, &scratch_deck("usage"));
+        cx.simulate_resize(gpui::size(px(1060.), px(760.)));
+        let plugin = |name: &str, condition| plugin::InUse {
+            uuid: format!("com.example.{name}"),
+            name: name.into(),
+            condition,
+        };
+        let host = std::process::id();
+        let (a, b) = (host + 1, host + 2);
+        fake.borrow()
+            ._state
+            .as_ref()
+            .expect("deck started")
+            .send_modify(|state| {
+                state.in_use = vec![
+                    plugin("net", Condition::Running { pid: Some(a) }),
+                    plugin("monitor", Condition::Starting { pid: Some(b) }),
+                    plugin("waiting", Condition::Starting { pid: None }),
+                    plugin("paused", Condition::NotRunning),
+                    plugin("broken", Condition::CannotRun("missing program".into())),
+                ];
+            });
+        cx.run_until_parked();
+        // Feed the sampler's results directly. The test window stays
+        // unattached so no system call is made for these stand-in PIDs.
+        let start = Instant::now();
+        let reading = |pid, mb, ms, after| {
+            (
+                pid,
+                Some(Usage {
+                    memory: mb * 1_048_576_u64,
+                    cpu: Duration::from_millis(ms),
+                }),
+                start + Duration::from_secs(after),
+            )
+        };
+        app.update(cx, |app, cx| {
+            app.measured(
+                vec![
+                    reading(host, 20, 0, 0),
+                    reading(a, 3, 0, 0),
+                    reading(b, 5, 0, 0),
+                ],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Total 28.0 MB —").is_some());
+        app.update(cx, |app, cx| {
+            app.measured(
+                vec![
+                    reading(host, 21, 1000, 2),
+                    reading(a, 3, 1500, 2),
+                    reading(b, 5, 20, 2),
+                ],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Plugins (5) 8.0 MB 76.0%").is_some());
+        assert!(cx.debug_bounds("Total 29.0 MB 126.0%").is_some());
+        app.update(cx, |app, cx| {
+            app.measured(vec![(a, None, start + Duration::from_secs(4))], cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("Total — —").is_some());
+        click("usage com.example.net", cx);
+        assert!(cx.debug_bounds("section com.example.net").is_some());
+    }
+
+    #[gpui::test]
     fn a_running_plugins_cost_is_read_only_while_the_window_is_open(cx: &mut TestAppContext) {
         let path = scratch_deck("plugins");
         let (app, cx, fake) = open(cx, &path);
         assert!(cx.debug_bounds("nav com.example.net").is_none());
+        // On the deck screen only plugin processes are measured.
+        click("done", cx);
         // This test's own process stands in for the plugin's.
         let pid = std::process::id();
         let in_use = vec![crate::plugin::InUse {
@@ -2103,6 +2202,7 @@ mod tests {
         cx.run_until_parked();
         let (_, second) = measuring(&app, pid, cx);
         assert!(second.is_some_and(|(_, cpu)| cpu.is_some()), "{second:?}");
+        click("settings", cx);
         click("nav com.example.net", cx);
         assert!(cx.debug_bounds("section com.example.net").is_some());
 
@@ -2361,9 +2461,20 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
 
-        // Return commits it to deck.toml and the deck.
+        // The watcher reads the last key edit just before Return, but its
+        // message reaches the window after the plugin setting was saved.
+        let queued = DeckFile::load(&path).expect("read before Return");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            app.file_changed(
+                FileState::Loaded {
+                    file: queued,
+                    writable: true,
+                },
+                cx,
+            )
+        });
         assert_eq!(
             DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
                 .get("console"),

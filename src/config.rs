@@ -2,7 +2,10 @@ use std::{
     collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -133,17 +136,26 @@ pub enum FileState<T> {
 
 /// When the watcher's read under way started, while one is.
 #[derive(Clone, Default)]
-pub struct Reading(Arc<Mutex<Option<Instant>>>);
+pub struct Reading {
+    started: Arc<Mutex<Option<Instant>>>,
+    refresh: Arc<AtomicBool>,
+}
 
 impl Reading {
     /// How long the read under way has taken so far.
     pub fn outstanding(&self) -> Option<Duration> {
-        let started = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let started = *self.started.lock().unwrap_or_else(PoisonError::into_inner);
         started.map(|started| started.elapsed())
     }
 
     fn set(&self, started: Option<Instant>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = started;
+        *self.started.lock().unwrap_or_else(PoisonError::into_inner) = started;
+    }
+
+    /// The window discarded a read that crossed a save. Report the next
+    /// state even if another writer restores the discarded bytes meanwhile.
+    pub fn refresh(&self) {
+        self.refresh.store(true, Ordering::Relaxed);
     }
 }
 
@@ -184,6 +196,9 @@ impl ConfigFile {
                 let mut shown = None;
                 loop {
                     clock.set(Some(Instant::now()));
+                    if clock.refresh.swap(false, Ordering::Relaxed) {
+                        file.last = None;
+                    }
                     let state = file.next(writable, &mut shown, &mut load);
                     clock.set(None);
                     if let Some(state) = state

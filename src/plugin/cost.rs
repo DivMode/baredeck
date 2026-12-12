@@ -1,9 +1,9 @@
-//! What a plugin's process costs, for the window's plugin list (ADR 0006
+//! What BareDeck and its plugins cost, for Settings (ADR 0006
 //! decision 11). Each figure comes from the system's call for one process:
 //! `proc_pid_rusage` on macOS, `/proc/<pid>` on Linux, and
 //! `GetProcessMemoryInfo` with `GetProcessTimes` on Windows. The window reads
-//! them only while it is open, and only for the process IDs of plugins
-//! BareDeck started; nothing here lists or looks for other processes.
+//! them only while it is open, and only for BareDeck itself and the plugins
+//! it started. Nothing here lists or looks for other processes.
 
 use std::time::Duration;
 

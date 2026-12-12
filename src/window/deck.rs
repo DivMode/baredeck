@@ -7,6 +7,7 @@ use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 use crate::{
@@ -82,6 +83,9 @@ pub fn same_key(a: &Key, b: &Key) -> bool {
 /// The config file as the window last read or wrote it.
 pub struct DeckFile {
     pub path: PathBuf,
+    /// When this read began or this write finished. A queued read must
+    /// never replace a later save, even if parsing the read took longer.
+    pub observed: Instant,
     /// The exact contents, to tell whether something else changed the file.
     text: String,
     document: DocumentMut,
@@ -106,15 +110,17 @@ impl From<anyhow::Error> for SaveError {
 
 impl DeckFile {
     pub fn load(path: &Path) -> Result<Self> {
+        let started = Instant::now();
         let text = fs::read_to_string(path).context("read deck config")?;
-        Self::parse(path, text)
+        Self::parse(path, text, started)
     }
 
-    fn parse(path: &Path, text: String) -> Result<Self> {
+    fn parse(path: &Path, text: String, observed: Instant) -> Result<Self> {
         let document: DocumentMut = text.parse().context("parse deck config")?;
         let config = Config::parse(path, text.as_bytes())?;
         Ok(Self {
             path: path.to_owned(),
+            observed,
             text,
             saved: Edits {
                 keys: config.keys.clone(),
@@ -190,8 +196,9 @@ impl DeckFile {
 
     fn write(&mut self, document: &DocumentMut) -> Result<(), SaveError> {
         let text = document.to_string();
-        let saved = Self::parse(&self.path, text.clone())?;
+        let mut saved = Self::parse(&self.path, text.clone(), self.observed)?;
         write_atomically(&self.path, &text)?;
+        saved.observed = Instant::now();
         *self = saved;
         Ok(())
     }
