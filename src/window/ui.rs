@@ -1850,13 +1850,14 @@ mod tests {
     #[gpui::test]
     fn login_switch_sends_the_saved_value_before_quit(cx: &mut TestAppContext) {
         let path = scratch_deck("login-switch");
-        let (app, cx, host) = open(cx, &path);
-        cx.update(|_, cx| super::super::editor_shutdown(&app, cx));
-        click("login", cx);
+        let (app, window, host) = open(cx, &path);
+        window.update(|_, cx| super::super::editor_shutdown(&app, cx));
+        click("login", window);
         #[cfg(target_os = "macos")]
-        cx.dispatch_action(super::super::Quit);
+        window.dispatch_action(super::super::Quit);
         #[cfg(not(target_os = "macos"))]
-        click("quit", cx);
+        click("quit", window);
+        // Quit frees the visual context, so call it on its owner.
         cx.quit();
         assert!(Config::load(&path).unwrap().start_at_login);
         assert_eq!(
@@ -1867,8 +1868,8 @@ mod tests {
 
     #[gpui::test]
     fn native_shutdown_without_an_action_only_quits_the_host_on_macos(cx: &mut TestAppContext) {
-        let (app, cx, host) = open(cx, &scratch_deck("native-shutdown"));
-        cx.update(|_, cx| super::super::editor_shutdown(&app, cx));
+        let (app, window, host) = open(cx, &scratch_deck("native-shutdown"));
+        window.update(|_, cx| super::super::editor_shutdown(&app, cx));
         cx.quit();
         if cfg!(target_os = "macos") {
             assert_eq!(host.borrow().login_and_quit, [Event::Quit]);
