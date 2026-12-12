@@ -662,6 +662,9 @@ impl AppView {
             )
             .child(section("Status", status_body))
             .children(fields)
+            .when_some(plugin.installed, |this, installed| {
+                this.children(self.render_key_options(installed, deck, availability, cx))
+            })
             .children(update)
     }
 }

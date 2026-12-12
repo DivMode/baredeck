@@ -273,6 +273,7 @@ jobs:
               for key in CFBundleVersion CFBundleShortVersionString; do
                 test "$(plutil -extract "$key" raw "$app/Contents/Info.plist")" = "$VERSION"
               done
+              test "$(plutil -extract LSUIElement raw -expect bool "$app/Contents/Info.plist")" = true
               binary="$app/Contents/MacOS/baredeck"
             else
               installed="$check/$name/plugins"

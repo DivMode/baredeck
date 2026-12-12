@@ -2,7 +2,9 @@
 
 - Status: accepted
 - Date: 2026-12-04
-- Issues: #24, #104
+- Issues: #24, #104, #106
+- Amended: 2026-12-11, reserve the Dock icon for the editor from launch
+  (decisions 4–6).
 - Amended: 2026-12-11, keep one installation and run its editor on demand
   (decisions 1, 3–6).
 - Supersedes: ADR 0002 decisions 4, 7, 8 and 11, the runtime half of
@@ -86,8 +88,14 @@ the one owner of the deck from #24.
    no module declares it, so it is not compiled and nothing public reaches it.
    `tray-icon` (0.28, from the Tauri project) gives one API on all three
    systems: `NSStatusItem` on macOS and `Shell_NotifyIcon` on Windows, both
-   served on the main thread. The macOS host uses GPUI's AppKit loop
-   with accessory activation and no window, so no Metal renderer is created.
+   served on the main thread. On macOS the bundle declares `LSUIElement`
+   so Launch Services starts it without a Dock icon. The host runs
+   AppKit directly with accessory activation, including when run as a
+   bare executable. It dispatches icon changes to the main queue and
+   waits for the deck to stop on native Quit. GPUI 0.2.2 sets regular
+   activation before the app's launch callback, too early for the host
+   to prevent a second Dock icon. Its headless loop lacks the AppKit
+   delegate that handles reopen.
    Windows dispatches messages directly without a DirectX device or a
    hidden GPUI window. On Linux the host uses tray-icon's `ksni` backend,
    a StatusNotifierItem over D-Bus that runs on its own thread. BareDeck
@@ -113,7 +121,8 @@ the one owner of the deck from #24.
    because Wayland can refuse activation without a token. A Show arriving
    during shutdown is retried after the child is reaped if the editor
    never acknowledged it. A failed startup alone is never retried in a loop.
-   The editor has the Dock icon and app menu on macOS. Elsewhere it keeps
+   Only the editor runs GPUI on macOS, promoting itself to a regular
+   app with the Dock icon and app menu. Elsewhere it keeps
    a Quit button even on desktops without a tray.
 6. **One host per user.** At start the app takes an exclusive lock on a file
    in a private per-user directory (`File::try_lock`), held until it exits; the
@@ -122,8 +131,8 @@ the one owner of the deck from #24.
    beside the lock on macOS and Linux, through a named event in the session's
    `Local\` namespace on Windows. `baredeck run` takes the same lock and,
    when it is held, says that BareDeck is already running and exits non-zero.
-   On macOS, opening `BareDeck.app` again also shows the window through
-   GPUI's reopen callback.
+   On macOS, the host's AppKit delegate translates a reopen of
+   `BareDeck.app` into the same Show request.
 7. **Start at login means only that.** `start_at_login` stays in `deck.toml`
    (the config denies unknown fields, so existing files must still load). It
    now says only whether BareDeck starts at login. The switch applies as soon

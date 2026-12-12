@@ -611,6 +611,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
+ "dispatch2",
  "elgato-streamdeck",
  "futures-util",
  "getrandom 0.4.3",

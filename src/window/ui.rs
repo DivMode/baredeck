@@ -176,8 +176,38 @@ struct DeckScreen {
     selected: Option<usize>,
 }
 
+impl DeckScreen {
+    /// Both screens follow the layout being edited, including a refused
+    /// write that stays visible until Reload.
+    fn assigned_keys(&self, uuid: &str) -> impl Iterator<Item = usize> {
+        self.session
+            .edits()
+            .keys
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, key)| {
+                matches!(key, Key::Plugin { action, .. } if action == uuid).then_some(index)
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
+gpui::actions!(baredeck, [Back]);
+
 impl AppView {
     pub fn new(path: PathBuf, effects: Effects, cx: &mut Context<Self>) -> Self {
+        // Mouse utilities can send Command-[ instead of a mouse button.
+        // Like Command-, this must work even when no text input has focus.
+        #[cfg(target_os = "macos")]
+        {
+            let view = cx.weak_entity();
+            cx.bind_keys([gpui::KeyBinding::new("cmd-[", Back, None)]);
+            gpui::App::on_action(cx, move |_: &Back, cx| {
+                if let Some(view) = view.upgrade() {
+                    view.update(cx, |app, cx| app.done_settings(cx));
+                }
+            });
+        }
         // The font is embedded in the binary; it fails to load only if the
         // build itself is broken.
         #[expect(clippy::expect_used, reason = "the key font is embedded in the binary")]
@@ -261,12 +291,7 @@ impl AppView {
     /// Finish fields and the slider before accepting a native close.
     /// A failed save needs the window to show the notice and Reload action.
     fn detach(&mut self, cx: &mut Context<Self>) -> bool {
-        self.leave_window(cx);
-        if let Some(deck) = self.deck() {
-            // As a release would: the previewed brightness is written.
-            let next = deck.session.end_drag(None);
-            self.settle(next, None, cx);
-        }
+        self.finish_edits(cx);
         if self.deck().is_some_and(|deck| deck.session.offers_reload()) {
             return false;
         }
@@ -280,10 +305,14 @@ impl AppView {
         true
     }
 
-    /// Leaving the window, by closing it or quitting: every field being
-    /// typed is finished.
-    fn leave_window(&mut self, cx: &mut Context<Self>) {
+    /// Back and native close can both remove the slider before mouse-up.
+    /// Finish the drag at its last previewed value while leaving.
+    fn finish_edits(&mut self, cx: &mut Context<Self>) {
         self.leave(Scope::All, None, cx);
+        if let Some(deck) = self.deck().filter(|deck| deck.session.dragging()) {
+            let next = deck.session.end_drag(None);
+            self.settle(next, None, cx);
+        }
     }
 
     /// Leaving `scope` finishes its fields (ADR 0007): each is written, or,
@@ -412,9 +441,12 @@ impl AppView {
         self.show_settings_section(SettingsSection::Plugin(uuid), cx);
     }
 
-    /// Done in the title bar: leaves Settings for the deck screen.
+    /// Done or Back leaves Settings for the deck screen.
     fn done_settings(&mut self, cx: &mut Context<Self>) {
-        self.leave(Scope::All, None, cx);
+        if self.page != Page::Settings || !matches!(self.screen, Screen::Deck(_)) {
+            return;
+        }
+        self.finish_edits(cx);
         self.page = Page::Deck;
         self.measure(cx);
         self.list_plugins(cx);
@@ -1211,6 +1243,12 @@ impl Render for AppView {
         let dragging = matches!(&self.screen, Screen::Deck(deck) if deck.session.dragging());
         div()
             .size_full()
+            .when(self.page == Page::Settings, |this| {
+                this.on_mouse_down(
+                    MouseButton::Navigate(gpui::NavigationDirection::Back),
+                    cx.listener(|app, _: &MouseDownEvent, _, cx| app.done_settings(cx)),
+                )
+            })
             .when(dragging, |this| {
                 this.on_mouse_move(cx.listener(|app, event: &MouseMoveEvent, _, cx| {
                     if event.dragging() {
@@ -2049,10 +2087,11 @@ mod tests {
         cx.run_until_parked();
 
         assert!(cx.debug_bounds("save").is_none());
-        assert!(cx.debug_bounds("com.example.net.clients").is_some());
+        assert!(cx.debug_bounds("com.example.net.clients Unused").is_some());
 
         click("key 15", cx);
         click("com.example.net.clients", cx);
+        assert!(cx.debug_bounds("com.example.net.clients Key 15").is_some());
         let wanted = Key::Plugin {
             action: "com.example.net.clients".into(),
             settings: serde_json::Map::new(),
@@ -2069,13 +2108,132 @@ mod tests {
             saved.saved.keys[14]
         );
 
+        drag("com.example.net.clients", "key 2", cx);
+        assert!(
+            cx.debug_bounds("com.example.net.clients Keys 2, 15")
+                .is_some()
+        );
+        drag("key 2", "key 1", cx);
+        assert!(
+            cx.debug_bounds("com.example.net.clients Keys 1, 15")
+                .is_some()
+        );
+        click("key 15", cx);
         click("clear key", cx);
-        let cleared = DeckFile::load(&path).expect("load the cleared deck");
+        let single = cx
+            .debug_bounds("com.example.net.clients Key 1")
+            .expect("only key 1");
+        let mut cleared = DeckFile::load(&path).expect("load the cleared deck");
         assert!(
             same_key(&cleared.saved.keys[14], &Key::Empty),
             "{:?}",
             cleared.saved.keys[14]
         );
+
+        // Even the longest assignment must wrap inside the action row.
+        let mut all = cleared.saved.clone();
+        all.keys.fill(wanted);
+        cleared.save(&all).expect("assign every key");
+        app.update(cx, |app, cx| {
+            app.use_state(
+                FileState::Loaded {
+                    file: cleared,
+                    writable: false,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("com.example.net.clients").expect("clients");
+        let keys = cx
+            .debug_bounds(
+                "com.example.net.clients Keys 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15",
+            )
+            .expect("every key");
+        assert!(
+            keys.size.height > single.size.height
+                && keys.right() <= row.right()
+                && keys.bottom() <= row.bottom(),
+            "{keys:?} in {row:?}"
+        );
+    }
+
+    /// The same Overview action can have different views on two keys. Changing
+    /// one in Settings must not reassign the selected key or set a global value.
+    #[gpui::test]
+    fn system_monitor_settings_edit_the_named_key(cx: &mut TestAppContext) {
+        let path = scratch_deck("monitor-settings");
+        let folder = path.with_file_name("plugins/com.divmode.system-monitor.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("make the plugin folder");
+        fs::write(folder.join("bin/baredeck-system-monitor"), "")
+            .expect("stand in for the program");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../plugins/system-monitor/manifest.json"))
+                .expect("parse the manifest");
+        // Offer the Mac plugin on GPUI's test platform on all systems.
+        manifest["OS"][0]["Platform"] = plugin::PLATFORM.into();
+        manifest["CodePath"] = manifest["CodePathMac"].clone();
+        fs::write(folder.join("manifest.json"), manifest.to_string()).expect("write the manifest");
+        fs::write(
+            folder.join("baredeck.json"),
+            include_str!("../../plugins/system-monitor/baredeck.json"),
+        )
+        .expect("write the plugin schema");
+        let (app, cx, host) = open(cx, &path);
+        cx.simulate_resize(gpui::size(px(1060.), px(1100.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        click("nav com.divmode.system-monitor", cx);
+        assert!(
+            cx.debug_bounds("assign com.divmode.system-monitor.overview")
+                .is_some()
+        );
+        click("done", cx);
+        drag("com.divmode.system-monitor.overview", "key 1", cx);
+        drag("com.divmode.system-monitor.overview", "key 15", cx);
+        drag("com.divmode.system-monitor.memory", "key 10", cx);
+        let mut wanted = Config::load(&path).expect("load the assigned keys");
+        click("settings of com.divmode.system-monitor", cx);
+        click("field key 1.view=Swap + Disk", cx);
+        click("field key 15.ram=Percent", cx);
+        click("field key 10.ram=Percent", cx);
+        for (index, name, value) in [
+            (0, "view", "storage"),
+            (14, "ram", "percent"),
+            (9, "ram", "percent"),
+        ] {
+            let Key::Plugin { settings, .. } = &mut wanted.keys[index] else {
+                panic!("missing monitor key");
+            };
+            settings.insert(name.into(), value.into());
+        }
+        let saved = Config::load(&path).expect("load the edited keys");
+        assert_eq!(saved.plugins, wanted.plugins);
+        assert_eq!(saved.keys, wanted.keys);
+        assert_eq!(host.borrow_mut().keys(), wanted.keys);
+
+        // The same controls are visible, but inert, on a managed deck.
+        app.update(cx, |app, cx| {
+            app.use_state(
+                FileState::Loaded {
+                    file: DeckFile::load(&path).expect("read the managed deck"),
+                    writable: false,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        click("field key 1.view=CPU + RAM", cx);
+        assert_eq!(
+            Config::load(&path).expect("read the deck").keys,
+            wanted.keys
+        );
+        click("done", cx);
+        assert!(
+            cx.debug_bounds("com.divmode.system-monitor.overview Keys 1, 15")
+                .is_some()
+        );
+        assert!(cx.debug_bounds("field key 10.ram=Percent").is_some());
     }
 
     /// Dragging one key onto another swaps the two keys, settings and all, and
@@ -2179,9 +2337,9 @@ mod tests {
 
         // Unset, the default shows as chosen, so clicking it writes
         // nothing; choosing another writes that at once.
-        click("field key.kind=All", cx);
+        click("field key 1.kind=All", cx);
         assert_eq!(edited_settings(&app, cx).0.get("kind"), None);
-        click("field key.kind=Wired", cx);
+        click("field key 1.kind=Wired", cx);
         assert_eq!(
             edited_settings(&app, cx).0.get("kind"),
             Some(&serde_json::json!("wired"))
@@ -2209,7 +2367,7 @@ mod tests {
         // A key's own text field: dropping the key's action back onto it
         // while typing neither finishes nor drops what is typed; leaving the
         // key for another finishes it.
-        click("field key.site", cx);
+        click("field key 1.site", cx);
         cx.simulate_input("lab");
         drag("com.example.net.clients", "key 1", cx);
         assert!(
@@ -2465,6 +2623,63 @@ mod tests {
         click("settings of com.example.many", cx);
         assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
         assert!(cx.debug_bounds("section com.example.many").is_some());
+    }
+
+    /// Back acts like Done, including when the mouse utility sends a
+    /// keystroke or a text field needs finishing.
+    #[gpui::test]
+    fn settings_back_finishes_fields_and_returns_to_the_deck(cx: &mut TestAppContext) {
+        let path = scratch_deck("settings-back");
+        install_many(&path);
+        let (app, cx, _) = open(cx, &path);
+        cx.simulate_resize(gpui::size(px(1060.), px(760.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        #[cfg(target_os = "macos")]
+        {
+            cx.simulate_keystrokes("cmd-[");
+            assert!(app.read_with(cx, |app, _| app.page == Page::Deck));
+            click("settings of com.example.many", cx);
+        }
+        #[cfg(not(target_os = "macos"))]
+        click("nav com.example.many", cx);
+        click("field plugin.console", cx);
+        cx.simulate_input("lab");
+        let at = cx
+            .debug_bounds("field plugin.console")
+            .expect("console")
+            .center();
+        cx.simulate_mouse_down(
+            at,
+            MouseButton::Navigate(gpui::NavigationDirection::Forward),
+            Modifiers::none(),
+        );
+        assert!(app.read_with(cx, |app, _| app.page == Page::Settings));
+        cx.simulate_mouse_down(
+            at,
+            MouseButton::Navigate(gpui::NavigationDirection::Back),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.page == Page::Deck));
+        assert_eq!(
+            Config::load(&path).expect("read the deck").plugins["com.example.many"]["console"],
+            "lab"
+        );
+
+        // Back can arrive before the left button is released on the slider.
+        click("settings", cx);
+        click("nav stream-deck", cx);
+        let slider = cx.debug_bounds("brightness").expect("slider").center();
+        cx.simulate_mouse_down(slider, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(
+            slider,
+            MouseButton::Navigate(gpui::NavigationDirection::Back),
+            Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(app.read_with(cx, |app, _| app.page == Page::Deck && !app.keeps_screen()));
+        assert_eq!(Config::load(&path).expect("read the deck").brightness, 50);
     }
 
     /// The deck stays where it is whatever key is selected: a plugin key
