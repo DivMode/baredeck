@@ -602,6 +602,14 @@ impl AppView {
     /// deck.toml changed, as the `deck.toml` thread read it: shown at once,
     /// unless that would discard something unwritten here.
     fn file_changed(&mut self, state: FileState<DeckFile>, cx: &mut Context<Self>) {
+        if let (Screen::Deck(deck), FileState::Loaded { file, .. }) = (&self.screen, &state)
+            && file.observed < deck.session.file().observed
+        {
+            if let Some(reading) = &self.reading {
+                reading.refresh();
+            }
+            return;
+        }
         let switches = match &state {
             FileState::Loaded { file, .. } => Some(Settings::of(&file.config)),
             FileState::Missing | FileState::Unreadable(_) => None,
@@ -2453,9 +2461,20 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
 
-        // Return commits it to deck.toml and the deck.
+        // The watcher reads the last key edit just before Return, but its
+        // message reaches the window after the plugin setting was saved.
+        let queued = DeckFile::load(&path).expect("read before Return");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            app.file_changed(
+                FileState::Loaded {
+                    file: queued,
+                    writable: true,
+                },
+                cx,
+            )
+        });
         assert_eq!(
             DeckFile::load(&path).expect("load the deck").saved.plugins["com.example.net"]
                 .get("console"),

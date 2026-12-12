@@ -108,7 +108,7 @@ async fn the_deck_toml_thread_sends_each_state_of_the_file_once() -> Result<()> 
         reason = "a file left by an earlier run may or may not be there"
     )]
     let _ = fs::remove_file(&path);
-    let (mut states, _) = ConfigFile::watch(
+    let (mut states, reading) = ConfigFile::watch(
         path.clone(),
         |_| WRITABLE.load(Ordering::SeqCst),
         Config::load,
@@ -152,6 +152,13 @@ async fn the_deck_toml_thread_sends_each_state_of_the_file_once() -> Result<()> 
             .await
             .is_err()
     );
+    // If the window discarded a pre-save read, it needs the current state
+    // even when the bytes and writability match that discarded read.
+    reading.refresh();
+    assert!(matches!(
+        next_state(&mut states).await,
+        Some(FileState::Loaded { file, writable: false }) if file.brightness == 60
+    ));
     fs::remove_file(&path)?;
     assert!(matches!(
         next_state(&mut states).await,
