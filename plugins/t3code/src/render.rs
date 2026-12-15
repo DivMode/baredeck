@@ -266,20 +266,28 @@ impl Renderer {
     fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
-        self.text(tile, provider_label(provider), 10.0, (36, 15), 64.0, accent);
+        let both = windows.is_some_and(|w| w.five_hour.is_some() && w.weekly.is_some());
+        let header = if both { 14 } else { 15 };
+        self.text(
+            tile,
+            provider_label(provider),
+            10.0,
+            (36, header),
+            64.0,
+            accent,
+        );
         let Some(windows) = windows else {
             self.text(tile, "No data", 12.0, (36, 43), 64.0, TEXT);
             self.text(tile, "LIMITS", 9.0, (36, 61), 64.0, MUTED);
             return;
         };
         let (five_hour, weekly) = (windows.five_hour.as_ref(), windows.weekly.as_ref());
-        let both = five_hour.is_some() && weekly.is_some();
         let five_binds = five_hour.is_some_and(|five| {
             weekly.is_none_or(|week| (five.stale, five.left) < (week.stale, week.left))
         });
-        for (label, window, binds, row) in [
-            ("5H", five_hour, five_binds, 26),
-            ("WK", weekly, !five_binds, 48),
+        for (label, window, binds, row, time_row) in [
+            ("5H", five_hour, five_binds, 25, 35),
+            ("WK", weekly, !five_binds, 47, 68),
         ] {
             let Some(window) = window else { continue };
             let (figure, size, color) = if window.stale {
@@ -307,20 +315,24 @@ impl Renderer {
             } else {
                 TEXT
             };
-            let mut y = baseline;
             if let Some(date) = &window.reset_date {
-                y += if both { 9 } else { 13 };
                 self.text(
                     tile,
                     date,
                     if both { 10.0 } else { 12.0 },
-                    (36, y),
+                    (36, if both { 56 } else { 50 }),
                     64.0,
                     color,
                 );
             }
             if let Some(time) = &window.reset_time {
-                y += if both { 10 } else { 14 };
+                let y = if both {
+                    time_row
+                } else if window.reset_date.is_some() {
+                    64
+                } else {
+                    51
+                };
                 self.text(
                     tile,
                     time,
@@ -858,7 +870,7 @@ mod tests {
                     Provider::Antigravity,
                     limits(
                         weekly(40, None, Some("14:42:05"), false),
-                        weekly(64, Some("Dec 15"), Some("23:41:38"), false),
+                        weekly(64, Some("May 15"), Some("23:41:38"), false),
                     ),
                 ),
             ),

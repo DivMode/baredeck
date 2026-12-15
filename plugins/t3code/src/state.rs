@@ -161,7 +161,7 @@ impl View {
                         window
                     })
                 });
-                *trouble = trouble_of(config, driver, weekly.as_ref().or(five_hour.as_ref()));
+                *trouble = trouble_of(config, driver, [five_hour.as_ref(), weekly.as_ref()]);
                 *reading = (five_hour.is_some() || weekly.is_some())
                     .then_some(Windows { five_hour, weekly });
             }
@@ -919,7 +919,11 @@ fn pooled(
 // (packages/contracts/src/providerUsageLimits.ts; wording after limitsNotice in
 // packages/shared/src/usageLimitsCopy.ts) matters only when no fresh figure is
 // left to show. Priority: signed out, not shared, error, down, no access.
-fn trouble_of(config: &ServerConfig, driver: &str, figure: Option<&Weekly>) -> Option<Trouble> {
+fn trouble_of(
+    config: &ServerConfig,
+    driver: &str,
+    figures: [Option<&Weekly>; 2],
+) -> Option<Trouble> {
     let instances: Vec<_> = config
         .providers
         .iter()
@@ -932,7 +936,7 @@ fn trouble_of(config: &ServerConfig, driver: &str, figure: Option<&Weekly>) -> O
             && matches!(provider.status.as_deref(), None | Some("ready" | "warning"))
             && !signed_out(provider)
     });
-    let fresh = figure.is_some_and(|figure| !figure.stale);
+    let fresh = figures.into_iter().flatten().any(|figure| !figure.stale);
     let sources = || config.usage_limit_sources.iter().flatten();
     let hub_accounts = || {
         sources()
@@ -1674,7 +1678,7 @@ mod tests {
         })?;
         assert_eq!(down.codex_trouble, Some(Trouble::Down));
 
-        // With nothing else wrong, an old figure is only stale: the percentage stays.
+        // An old reading alone is stale, not a provider error.
         let stale = view(OLD, &|_| {})?;
         assert_eq!(stale.codex_trouble, None);
         assert_eq!(percent(&stale), Some((63, true)));
