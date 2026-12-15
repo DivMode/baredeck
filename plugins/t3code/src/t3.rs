@@ -618,7 +618,9 @@ fn refresh_request(id: &str, scope: RefreshScope) -> Value {
 /// When to ask T3 Code to rescan usage limits and provider health.
 struct Refresher {
     next: Option<Instant>,
+    reset: Option<Stamp>,
     scheduled: u64,
+    resets: u64,
     pressed: u64,
     in_flight: Option<(String, Instant)>,
 }
@@ -627,7 +629,9 @@ impl Refresher {
     fn new(start: Option<Instant>) -> Self {
         Self {
             next: start,
+            reset: None,
             scheduled: 0,
+            resets: 0,
             pressed: 0,
             in_flight: None,
         }
@@ -637,10 +641,18 @@ impl Refresher {
         self.next
     }
 
-    /// The scheduled refresh, if one is due: full first, then every third.
-    fn due(&mut self, now: Instant) -> Option<Value> {
-        if self.next.is_none_or(|at| at > now) {
-            return None;
+    /// The regular scan (full first, then every third) covers a coincident
+    /// reset. Otherwise rescan limits once when the fresh reading expires.
+    fn due(&mut self, now: Instant, stamp: Stamp) -> Option<Value> {
+        let reset = self.reset.take_if(|at| *at <= stamp);
+        if self.next? > now {
+            reset?;
+            // A press still in flight may have sampled the pre-reset limits.
+            self.resets += 1;
+            return Some(refresh_request(
+                &format!("reset-{}", self.resets),
+                RefreshScope::LimitsOnly,
+            ));
         }
         let scope = if self.scheduled.is_multiple_of(FULL_REFRESH_EVERY) {
             RefreshScope::Full
@@ -734,11 +746,14 @@ fn subscribe(
             now < idle_by,
             "T3 Code sent no WebSocket frames for 60 seconds"
         );
-        if synced && let Some(frame) = refresher.due(now) {
+        if synced && let Some(frame) = refresher.due(now, stamp) {
             send(socket, frame)?;
         }
         if synced && (dirty || wake.is_some_and(|wake| wake <= stamp)) {
             let (mut view, next_wake) = View::derive(&shell.threads, config.as_ref(), stamp);
+            // The existing freshness deadline wakes us at the reset. A
+            // repeat of the expired report is stale and cannot rearm it.
+            refresher.reset = view.next_reset;
             wake = next_wake;
             if let (Some(controls), Some(config)) = (&mut controls, &config) {
                 wake = wake
@@ -1357,11 +1372,16 @@ mod tests {
     #[test]
     fn only_every_third_scheduled_refresh_checks_provider_health() {
         let start = Instant::now();
+        let stamp = Stamp::now();
         let mut refresher = Refresher::new(Some(start));
         let mut at = start;
         for number in 1..=7 {
             assert_eq!(refresher.deadline(), Some(at));
-            assert!(refresher.due(at - Duration::from_millis(1)).is_none());
+            assert!(
+                refresher
+                    .due(at - Duration::from_millis(1), stamp)
+                    .is_none()
+            );
             // Health checks are a full refresh: the first after connect, then
             // every 15 minutes. The ones between only rescan limits.
             let payload = if number % 3 == 1 {
@@ -1370,14 +1390,56 @@ mod tests {
                 limits_only()
             };
             assert_eq!(
-                refresher.due(at),
+                refresher.due(at, stamp),
                 Some(refresh_frame(&format!("limits-{number}"), payload)),
                 "scheduled refresh {number}"
             );
             at += Duration::from_secs(5 * 60);
         }
-        assert!(Refresher::new(None).due(start).is_none());
+        assert!(Refresher::new(None).due(start, stamp).is_none());
         assert!(Refresher::new(None).press(start).is_none());
+    }
+
+    #[test]
+    fn a_fresh_reset_rescans_once_without_shifting_the_regular_scan() -> Result<()> {
+        let mut recorded: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/snapshot.json"))?;
+        recorded["serverConfig"]["providers"][2]["usageLimits"]["windows"][0]["resetsAt"] =
+            "2026-12-03T13:10:01.000Z".into();
+        let config = serde_json::from_value(recorded["serverConfig"].clone())?;
+        let start = Instant::now();
+        let stamp = Stamp::from_iso("2026-12-03T13:10:00.000Z").context("start")?;
+        let reset = stamp.after(Duration::from_secs(1));
+        let (view, wake) = View::derive(&Default::default(), Some(&config), stamp);
+        assert_eq!(wake, Some(reset));
+        let mut refresher = Refresher::new(Some(start));
+        assert_eq!(
+            refresher.due(start, stamp),
+            Some(refresh_frame("limits-1", full()))
+        );
+        refresher.reset = view.next_reset;
+        assert!(refresher.due(start, stamp).is_none());
+        let at = start + Duration::from_secs(1);
+        assert_eq!(
+            refresher.press(start),
+            Some(refresh_frame("refresh-1", full()))
+        );
+        assert_eq!(
+            refresher.due(at, reset),
+            Some(refresh_frame("reset-1", limits_only()))
+        );
+        assert!(refresher.press(at).is_none());
+        refresher.answered("refresh-1");
+        // T3 Code returns the old reading: it stays stale, without a retry loop.
+        let (stale, _) = View::derive(&Default::default(), Some(&config), reset);
+        let weekly = stale.claude.context("Claude")?.weekly.context("weekly")?;
+        assert!(weekly.stale);
+        assert_eq!(weekly.reset_date, reset.month_day());
+        assert_eq!(weekly.reset_time, reset.time_of_day());
+        refresher.reset = stale.next_reset;
+        assert!(refresher.due(at, reset).is_none());
+        assert_eq!(refresher.deadline(), Some(start + LIMITS_REFRESH_INTERVAL));
+        Ok(())
     }
 
     #[cfg(unix)]
