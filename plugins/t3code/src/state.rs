@@ -1460,6 +1460,44 @@ mod tests {
     }
 
     #[test]
+    fn five_hour_requires_a_general_session_of_the_right_length() -> Result<()> {
+        let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let config = &mut recorded["serverConfig"];
+        config["usageLimitSources"] = json!([]);
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").context("now")?;
+        for (driver, id) in [
+            ("codex", "primary"),
+            ("claudeAgent", "five_hour"),
+            ("antigravity", "gemini-5h"),
+        ] {
+            let provider = &mut config["providers"][0];
+            provider["driver"] = driver.into();
+            provider["usageLimits"] = json!({
+                "checkedAt": "2026-12-03T13:08:00.000Z",
+                "windows": [
+                    {"kind": "session", "id": id, "usedPercent": 99, "windowDurationMins": 60},
+                    {"kind": "session", "id": "other", "usedPercent": 98},
+                    {"kind": "session", "id": id, "usedPercent": 97, "modelIds": ["only-one"], "windowDurationMins": 300}
+                ]
+            });
+            let read = |config: &Value| -> Result<Option<Weekly>> {
+                let config = serde_json::from_value(config.clone())?;
+                Ok(window(&config, driver, "session", now).map(|(reading, _)| reading))
+            };
+            assert_eq!(read(config)?, None, "{driver}");
+            // A native five-hour window can omit both its duration and its reset.
+            config["providers"][0]["usageLimits"]["windows"]
+                .as_array_mut()
+                .context("windows")?
+                .push(json!({"kind": "session", "id": id, "usedPercent": 40}));
+            let reading = read(config)?.context("native five-hour window")?;
+            assert_eq!(reading.left, 60, "{driver}");
+            assert!(reading.reset_date.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn weekly_keys_say_why_a_provider_is_not_current_in_priority_order() -> Result<()> {
         const FRESH: &str = "2026-12-03T13:10:00.000Z";
         // Every report in the fixture is over 15 minutes old by now.
@@ -1677,7 +1715,9 @@ mod tests {
         assert!(
             five_hour_reset
                 .as_deref()
-                .is_some_and(|time| time.len() == 5 && time.as_bytes()[2] == b':'),
+                .is_some_and(|time| time.len() == 8
+                    && time.as_bytes()[2] == b':'
+                    && time.ends_with(":05")),
             "{five_hour_reset:?} is a time of day"
         );
         assert_eq!(
@@ -1728,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_shows_its_five_hour_and_weekly_windows_and_claude_its_weekly_one() -> Result<()> {
+    fn codex_and_claude_show_their_general_five_hour_and_weekly_windows() -> Result<()> {
         const NOW: &str = "2026-12-03T13:10:00.000Z";
         let face = |driver: Provider, edit: &dyn Fn(&mut Value)| -> Result<Face> {
             let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
@@ -1783,8 +1823,7 @@ mod tests {
         // Claude as T3 Code sends it: `five_hour` beside `seven_day`, and
         // model-named weekly windows (`claudeUsageResponseToLimits`'
         // `scopedWindow`), which carry no `modelIds`. Those are not the weekly
-        // window, even when they come first, and Claude's key shows no
-        // five-hour window even when Anthropic reports one.
+        // window, even when they come first.
         let claude = face(Provider::ClaudeAgent, &|config| {
             config["providers"][2]["usageLimits"]["windows"] = json!([
                 {"id": "seven_day_fable", "kind": "weekly", "label": "Weekly · Fable",
@@ -1804,7 +1843,7 @@ mod tests {
             Face::Limits(
                 Provider::ClaudeAgent,
                 Some(Windows {
-                    five_hour: None,
+                    five_hour: window(65, "time", "2026-12-03T17:15:00.000Z")?,
                     weekly: window(22, "date", "2026-12-08T12:00:00.000Z")?,
                 })
             )
