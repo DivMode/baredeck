@@ -1625,6 +1625,29 @@ mod tests {
         assert_eq!(view(FRESH, &probe_failed)?.codex_trouble, None);
         assert_eq!(view(FRESH, &needs_access)?.codex_trouble, None);
         assert_eq!(view(FRESH, &hub_error)?.codex_trouble, None);
+        // A weekly reset must not hide a fresh session behind a hub error.
+        let partial = view(FRESH, &|c| {
+            hub_error(c);
+            c["usageLimitSources"][0]["accounts"][0]["usageLimits"]["windows"] = json!([
+                {"id": "secondary", "kind": "weekly", "usedPercent": 100, "resetsAt": FRESH},
+                {"id": "primary", "kind": "session", "usedPercent": 20, "windowDurationMins": 300}
+            ]);
+        })?;
+        assert_eq!(partial.codex_trouble, None);
+        assert!(matches!(
+            codex(&partial),
+            Face::Limits(
+                _,
+                Some(Windows {
+                    five_hour: Some(Weekly {
+                        left: 80,
+                        stale: false,
+                        ..
+                    }),
+                    weekly: Some(Weekly { stale: true, .. }),
+                })
+            )
+        ));
         let failed = view(FRESH, &|c| {
             no_hub(c);
             probe_failed(c);
