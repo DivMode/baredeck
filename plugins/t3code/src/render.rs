@@ -15,7 +15,7 @@ use skrifa::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
-use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, Weekly, Windows};
+use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, Windows};
 
 /// BareDeck's one font, the core's own copy.
 const INTER: &[u8] = include_bytes!("../../../assets/Inter-Bold.ttf");
@@ -261,77 +261,87 @@ impl Renderer {
         Ok(tile)
     }
 
-    /// A limits key: the provider's five-hour and weekly windows, or its
-    /// weekly window alone when it shows no five-hour one, in the provider's
-    /// brand colour. The binding window, the fresh one with less left (the
-    /// weekly one on a tie, as it resets later), has its label in the brand
-    /// colour. A figure at or below 35% left warns in its own colour; a spent
-    /// window shows, in its figure's place, when it comes back. The weekly
-    /// reset shows at the bottom, as it says how fast the week can be spent.
+    /// Each reported window has its own percentage and reset. The fresh
+    /// window with less left binds (weekly on a tie).
     fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
-        self.text(tile, provider_label(provider), 10.0, (36, 15), 64.0, accent);
+        let both = windows.is_some_and(|w| w.five_hour.is_some() && w.weekly.is_some());
+        let header = if both { 14 } else { 15 };
+        self.text(
+            tile,
+            provider_label(provider),
+            10.0,
+            (36, header),
+            64.0,
+            accent,
+        );
         let Some(windows) = windows else {
             self.text(tile, "No data", 12.0, (36, 43), 64.0, TEXT);
             self.text(tile, "LIMITS", 9.0, (36, 61), 64.0, MUTED);
             return;
         };
         let (five_hour, weekly) = (windows.five_hour.as_ref(), windows.weekly.as_ref());
-        // Each row: its label, its window, its baseline.
-        let rows = if provider.shows_five_hour() {
-            vec![("5H", five_hour, 35), ("WK", weekly, 52)]
-        } else {
-            vec![("WK", weekly, 44)]
-        };
-        let binding = match (five_hour, weekly) {
-            // A five-hour window goes stale at its reset, while the weekly one
-            // is still good: the fresh one binds first.
-            (Some(five_hour), Some(weekly))
-                if (five_hour.stale, five_hour.left) < (weekly.stale, weekly.left) =>
-            {
-                0
-            }
-            (Some(_), None) => 0,
-            _ => rows.len() - 1,
-        };
-        // A spent window's reset, when the window is fresh and reports one.
-        fn comes_back(window: &Weekly) -> Option<&str> {
-            (window.left == 0 && !window.stale)
-                .then_some(window.reset_date.as_deref())
-                .flatten()
-        }
-        for (index, (label, window, baseline)) in rows.into_iter().enumerate() {
-            let label_color = if index == binding { accent } else { MUTED };
-            self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
-            let (figure, figure_color) = match window {
-                None => ("–".to_owned(), TEXT),
-                Some(window) if window.stale => (format!("{}%", window.left), MUTED),
-                Some(window) => match comes_back(window) {
-                    Some(reset) => (format!("↻ {reset}"), RED),
-                    None => (
-                        format!("{}%", window.left),
-                        match window.left {
-                            0..=15 => RED,
-                            16..=35 => AMBER,
-                            _ => TEXT,
-                        },
-                    ),
-                },
+        let five_binds = five_hour.is_some_and(|five| {
+            weekly.is_none_or(|week| (five.stale, five.left) < (week.stale, week.left))
+        });
+        for (label, window, binds, row, time_row) in [
+            ("5H", five_hour, five_binds, 25, 35),
+            ("WK", weekly, !five_binds, 47, 68),
+        ] {
+            let Some(window) = window else { continue };
+            let (figure, size, color) = if window.stale {
+                ("STALE".to_owned(), 11.0, MUTED)
+            } else {
+                let color = match window.left {
+                    0..=15 => RED,
+                    16..=35 => AMBER,
+                    _ => TEXT,
+                };
+                (
+                    format!("{}%", window.left),
+                    if both { 13.0 } else { 19.0 },
+                    color,
+                )
             };
-            self.text(tile, &figure, 17.0, (47, baseline), 42.0, figure_color);
-        }
-        match weekly {
-            Some(weekly) if weekly.stale => {
-                self.text(tile, "STALE", 9.0, (36, 65), 64.0, MUTED);
+            let baseline = if both { row } else { 37 };
+            let label_color = if binds { accent } else { MUTED };
+            self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
+            self.text(tile, &figure, size, (47, baseline), 42.0, color);
+            let color = if window.stale {
+                MUTED
+            } else if window.left == 0 {
+                RED
+            } else {
+                TEXT
+            };
+            if let Some(date) = &window.reset_date {
+                self.text(
+                    tile,
+                    date,
+                    if both { 10.0 } else { 12.0 },
+                    (36, if both { 56 } else { 50 }),
+                    64.0,
+                    color,
+                );
             }
-            // A spent weekly window already shows its reset in its row.
-            Some(weekly) if comes_back(weekly).is_none() => {
-                if let Some(reset) = &weekly.reset_date {
-                    self.text(tile, &format!("↻ {reset}"), 10.0, (36, 65), 64.0, TEXT);
-                }
+            if let Some(time) = &window.reset_time {
+                let y = if both {
+                    time_row
+                } else if window.reset_date.is_some() {
+                    64
+                } else {
+                    51
+                };
+                self.text(
+                    tile,
+                    time,
+                    if both { 11.5 } else { 14.0 },
+                    (36, y),
+                    64.0,
+                    color,
+                );
             }
-            _ => {}
         }
     }
 
@@ -538,6 +548,7 @@ mod tests {
 
     use super::*;
     use crate::controls::{Badge, ControlFace, Cue, Icon, ReviewFace, ULTRATHINK_COLORS};
+    use crate::state::Weekly;
 
     /// A control face: `icon` and `label`, with nothing else shown.
     fn control(icon: Icon, label: &str) -> ControlFace {
@@ -733,10 +744,11 @@ mod tests {
     /// `<name>-blink.png`; then the control faces, made by this renderer.
     /// The core's `render.rs` tests hold the same list.
     fn goldens() -> Vec<(&'static str, Face)> {
-        let weekly = |left, reset: Option<&str>, stale| {
+        let weekly = |left, date: Option<&str>, time: Option<&str>, stale| {
             Some(Weekly {
                 left,
-                reset_date: reset.map(str::to_owned),
+                reset_date: date.map(str::to_owned),
+                reset_time: time.map(str::to_owned),
                 stale,
             })
         };
@@ -840,8 +852,8 @@ mod tests {
                 Face::Limits(
                     Provider::Codex,
                     limits(
-                        weekly(81, Some("14:42"), false),
-                        weekly(58, Some("Dec 8"), false),
+                        weekly(81, None, Some("14:42:05"), false),
+                        weekly(58, Some("Dec 8"), Some("23:41:38"), false),
                     ),
                 ),
             ),
@@ -849,7 +861,7 @@ mod tests {
                 "limits-claude",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(None, weekly(28, Some("Dec 8"), false)),
+                    limits(None, weekly(28, Some("Dec 8"), Some("23:41:38"), false)),
                 ),
             ),
             (
@@ -857,8 +869,8 @@ mod tests {
                 Face::Limits(
                     Provider::Antigravity,
                     limits(
-                        weekly(40, Some("14:42"), false),
-                        weekly(64, Some("Dec 15"), false),
+                        weekly(40, None, Some("14:42:05"), false),
+                        weekly(64, Some("May 15"), Some("23:41:38"), false),
                     ),
                 ),
             ),
@@ -868,8 +880,8 @@ mod tests {
                 Face::Limits(
                     Provider::Codex,
                     limits(
-                        weekly(0, Some("14:42"), false),
-                        weekly(64, Some("Dec 8"), false),
+                        weekly(0, None, Some("14:42:05"), false),
+                        weekly(64, Some("Dec 8"), Some("23:41:38"), false),
                     ),
                 ),
             ),
@@ -880,24 +892,38 @@ mod tests {
                 Face::Limits(
                     Provider::Codex,
                     limits(
-                        weekly(0, Some("14:42"), true),
-                        weekly(64, Some("Dec 8"), false),
+                        weekly(0, None, Some("14:42:05"), true),
+                        weekly(64, Some("Dec 8"), Some("23:41:38"), false),
                     ),
                 ),
             ),
-            // A spent weekly window shows its date in its row, not twice.
+            // A spent weekly window keeps its percentage, date and time.
             (
                 "limits-claude-spent",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(None, weekly(0, Some("Dec 8"), false)),
+                    limits(None, weekly(0, Some("Dec 8"), Some("23:41:38"), false)),
                 ),
             ),
             (
                 "limits-claude-stale",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(None, weekly(64, Some("Dec 8"), true)),
+                    limits(None, weekly(64, Some("Dec 8"), Some("23:41:38"), true)),
+                ),
+            ),
+            (
+                "limits-gemini-spent",
+                Face::Limits(
+                    Provider::Antigravity,
+                    limits(None, weekly(0, Some("Dec 14"), Some("23:41:38"), false)),
+                ),
+            ),
+            (
+                "limits-codex-5h-only",
+                Face::Limits(
+                    Provider::Codex,
+                    limits(weekly(100, None, Some("08:06:59"), false), None),
                 ),
             ),
             (

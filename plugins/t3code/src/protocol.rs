@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Stamp(i64);
 
 impl Stamp {
@@ -80,20 +80,24 @@ impl Stamp {
         Some(format!("{} {}", MONTHS.get(local.month)?, local.day))
     }
 
-    /// The local 24-hour time of day of this instant, such as "14:05".
+    /// The local 24-hour time of day of this instant, such as "14:05:38".
     pub fn time_of_day(self) -> Option<String> {
         let local = local_time(self.0.div_euclid(1000))?;
-        Some(format!("{:02}:{:02}", local.hour, local.minute))
+        Some(format!(
+            "{:02}:{:02}:{:02}",
+            local.hour, local.minute, local.second
+        ))
     }
 }
 
 /// An instant in the local time zone: the month from 0, the day of the
-/// month from 1, and the hour and minute.
+/// month from 1, and the hour, minute and second.
 struct LocalTime {
     month: usize,
     day: i32,
     hour: i32,
     minute: i32,
+    second: i32,
 }
 
 #[cfg(unix)]
@@ -141,6 +145,7 @@ fn local_time(epoch_seconds: i64) -> Option<LocalTime> {
         day: local.day,
         hour: local.hour,
         minute: local.minute,
+        second: local.second,
     })
 }
 
@@ -182,6 +187,7 @@ fn local_time(epoch_seconds: i64) -> Option<LocalTime> {
         day: i32::from(local.wDay),
         hour: i32::from(local.wHour),
         minute: i32::from(local.wMinute),
+        second: i32::from(local.wSecond),
     })
 }
 
@@ -758,6 +764,7 @@ pub struct Unavailable {
 pub struct Window {
     pub id: String,
     pub kind: String,
+    pub window_duration_mins: Option<f64>,
     pub used_percent: f64,
     pub resets_at: Option<String>,
     pub model_ids: Option<Vec<String>>,

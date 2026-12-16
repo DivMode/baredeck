@@ -40,15 +40,6 @@ pub enum Provider {
     Antigravity,
 }
 
-impl Provider {
-    /// Whether the key shows a five-hour window beside the weekly one.
-    /// Claude's key shows its weekly window alone: Anthropic reports no
-    /// five-hour window for some accounts, and the key never shows one.
-    pub fn shows_five_hour(self) -> bool {
-        self != Self::ClaudeAgent
-    }
-}
-
 /// What a send key sends (the core's `config::SendTemplate`).
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
@@ -88,18 +79,17 @@ pub struct Target {
     pub waiting: bool,
 }
 
-/// One pooled usage window: the share left, when it resets (the local date,
-/// or for a five-hour window the local time of day), and whether the
-/// reading is old.
+/// One pooled usage window, with its local reset time and, for a weekly
+/// window, the date as well.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Weekly {
     pub left: u8,
     pub reset_date: Option<String>,
+    pub reset_time: Option<String>,
     pub stale: bool,
 }
 
-/// A provider's five-hour and weekly windows. A provider that does not
-/// show a five-hour window ([`Provider::shows_five_hour`]) has none.
+/// The windows the provider actually reports.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Windows {
     pub five_hour: Option<Weekly>,
@@ -134,6 +124,8 @@ pub struct View {
     pub codex: Option<Windows>,
     pub claude: Option<Windows>,
     pub gemini: Option<Windows>,
+    /// The first fresh pool that will go stale because a member resets.
+    pub next_reset: Option<Stamp>,
     pub codex_trouble: Option<Trouble>,
     pub claude_trouble: Option<Trouble>,
     pub gemini_trouble: Option<Trouble>,
@@ -158,12 +150,18 @@ impl View {
                 ("antigravity", &mut view.gemini, &mut view.gemini_trouble),
             ] {
                 let [five_hour, weekly] = ["session", "weekly"].map(|kind| {
-                    window(config, driver, kind, now).map(|(window, reset)| {
-                        wake = wake.into_iter().chain(reset).min();
+                    window(config, driver, kind, now).map(|(window, expiry)| {
+                        if let Some(expiry) = expiry {
+                            wake = wake.into_iter().chain([expiry.at]).min();
+                            if expiry.reset {
+                                view.next_reset =
+                                    view.next_reset.into_iter().chain([expiry.at]).min();
+                            }
+                        }
                         window
                     })
                 });
-                *trouble = trouble_of(config, driver, weekly.as_ref().or(five_hour.as_ref()));
+                *trouble = trouble_of(config, driver, [five_hour.as_ref(), weekly.as_ref()]);
                 *reading = (five_hour.is_some() || weekly.is_some())
                     .then_some(Windows { five_hour, weekly });
             }
@@ -643,37 +641,49 @@ impl Account<'_> {
 }
 
 // T3 Code (MIT), packages/shared/src/usageLimits.ts, the plan capacities:
-// Codex's apply to its five-hour and weekly windows. Claude's published
-// multipliers apply to its five-hour window only, which its key does not show.
+// Codex's apply to its five-hour and weekly windows, Claude's published
+// multipliers to its five-hour (session) window only.
 fn capacity(driver: &str, kind: &str, plan: &str) -> Option<f64> {
     match (driver, kind, plan) {
-        ("codex", "session" | "weekly", "ChatGPT Plus Subscription") => Some(1.0),
-        ("codex", "session" | "weekly", "ChatGPT Pro 100 Subscription") => Some(5.0),
-        ("codex", "session" | "weekly", "ChatGPT Pro 200 Subscription") => Some(20.0),
+        ("codex", "session" | "weekly", "ChatGPT Plus Subscription")
+        | ("claudeAgent", "session", "Pro") => Some(1.0),
+        ("codex", "session" | "weekly", "ChatGPT Pro 100 Subscription")
+        | ("claudeAgent", "session", "Max") => Some(5.0),
+        ("codex", "session" | "weekly", "ChatGPT Pro 200 Subscription")
+        | ("claudeAgent", "session", "Ultra") => Some(20.0),
         _ => None,
     }
+}
+
+struct Expiry {
+    at: Stamp,
+    reset: bool,
 }
 
 // T3 Code (MIT), packages/shared/src/usageLimits.ts. The limit of every model
 // in one window of `driver`, pooled across accounts: `kind` is "session" for
 // the five-hour window and "weekly" for the weekly one. T3 Code reports Codex's
-// five-hour window as `primary` and Claude's weekly one as `seven_day`, apart
-// from model-named windows such as `seven_day_fable`; Claude's `five_hour`
-// window is never read, as its key does not show one
-// ([`Provider::shows_five_hour`]). `agy usage` meters the Gemini models in
-// windows whose IDs start `gemini-`, apart from Claude and GPT's `3p-` ones.
+// five-hour window as `primary`, Claude's as `five_hour` and its weekly one as
+// `seven_day`, apart from model-named windows such as `seven_day_fable`.
+// `agy usage` meters Gemini separately from Claude and GPT's `3p-` windows.
 fn window(
     config: &ServerConfig,
     driver: &str,
     kind: &str,
     now: Stamp,
-) -> Option<(Weekly, Option<Stamp>)> {
+) -> Option<(Weekly, Option<Expiry>)> {
     pooled(config, driver, now, |window| {
         window.kind == kind
             && window.model_ids.is_none()
-            && match driver {
-                "claudeAgent" => matches!(window.id.as_str(), "seven_day" | "weekly"),
-                "antigravity" => window.id.starts_with("gemini-"),
+            && (kind != "session" || window.window_duration_mins.is_none_or(|mins| mins == 300.0))
+            && match (driver, kind) {
+                ("codex", "session") => {
+                    window.window_duration_mins.is_some() || window.id == "primary"
+                }
+                ("claudeAgent", "session") => window.id == "five_hour",
+                ("claudeAgent", _) => matches!(window.id.as_str(), "seven_day" | "weekly"),
+                ("antigravity", "session") => window.id == "gemini-5h",
+                ("antigravity", _) => window.id == "gemini-weekly",
                 _ => true,
             }
     })
@@ -687,7 +697,7 @@ fn pooled(
     driver: &str,
     now: Stamp,
     chosen: impl Fn(&Window) -> bool,
-) -> Option<(Weekly, Option<Stamp>)> {
+) -> Option<(Weekly, Option<Expiry>)> {
     let native = config
         .providers
         .iter()
@@ -833,7 +843,7 @@ fn pooled(
             let window = limits
                 .windows
                 .iter()
-                .find(|window| window.model_ids.is_none() && same_pool(window, first))?;
+                .find(|window| chosen(window) && same_pool(window, first))?;
             Some((*account, *limits, window))
         })
         .collect();
@@ -876,24 +886,29 @@ fn pooled(
         .min()
         .flatten()
         .map(|checked| checked.after(max_age));
-    let expiry =
-        status_expiry.map(|age| resets.iter().map(|(_, stamp)| *stamp).fold(age, Stamp::min));
-    let stale = expiry.is_none_or(|expiry| expiry <= now);
-    let reset_date = resets.into_iter().min().and_then(|(_, stamp)| {
-        // A five-hour window resets within the day: its time says more.
-        if first.kind == "session" {
-            stamp.time_of_day()
-        } else {
-            stamp.month_day()
-        }
-    });
+    let first_reset = resets.iter().map(|(_, stamp)| *stamp).min();
+    let expiry = status_expiry
+        .map(|age| {
+            let at = first_reset.map_or(age, |reset| reset.min(age));
+            Expiry {
+                at,
+                reset: first_reset == Some(at),
+            }
+        })
+        .filter(|expiry| expiry.at > now);
+    // The displayed reset favours accounts with usage. Any member's
+    // reset, even one with no usage, expires the pooled reading above.
+    let reset = resets.into_iter().min().map(|(_, stamp)| stamp);
     Some((
         Weekly {
             left,
-            reset_date,
-            stale,
+            reset_date: reset
+                .filter(|_| first.kind == "weekly")
+                .and_then(Stamp::month_day),
+            reset_time: reset.and_then(Stamp::time_of_day),
+            stale: expiry.is_none(),
         },
-        expiry.filter(|_| !stale),
+        expiry,
     ))
 }
 
@@ -904,7 +919,11 @@ fn pooled(
 // (packages/contracts/src/providerUsageLimits.ts; wording after limitsNotice in
 // packages/shared/src/usageLimitsCopy.ts) matters only when no fresh figure is
 // left to show. Priority: signed out, not shared, error, down, no access.
-fn trouble_of(config: &ServerConfig, driver: &str, figure: Option<&Weekly>) -> Option<Trouble> {
+fn trouble_of(
+    config: &ServerConfig,
+    driver: &str,
+    figures: [Option<&Weekly>; 2],
+) -> Option<Trouble> {
     let instances: Vec<_> = config
         .providers
         .iter()
@@ -917,7 +936,7 @@ fn trouble_of(config: &ServerConfig, driver: &str, figure: Option<&Weekly>) -> O
             && matches!(provider.status.as_deref(), None | Some("ready" | "warning"))
             && !signed_out(provider)
     });
-    let fresh = figure.is_some_and(|figure| !figure.stale);
+    let fresh = figures.into_iter().flatten().any(|figure| !figure.stale);
     let sources = || config.usage_limit_sources.iter().flatten();
     let hub_accounts = || {
         sources()
@@ -1460,6 +1479,44 @@ mod tests {
     }
 
     #[test]
+    fn five_hour_requires_a_general_session_of_the_right_length() -> Result<()> {
+        let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let config = &mut recorded["serverConfig"];
+        config["usageLimitSources"] = json!([]);
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").context("now")?;
+        for (driver, id) in [
+            ("codex", "primary"),
+            ("claudeAgent", "five_hour"),
+            ("antigravity", "gemini-5h"),
+        ] {
+            let provider = &mut config["providers"][0];
+            provider["driver"] = driver.into();
+            provider["usageLimits"] = json!({
+                "checkedAt": "2026-12-03T13:08:00.000Z",
+                "windows": [
+                    {"kind": "session", "id": id, "usedPercent": 99, "windowDurationMins": 60},
+                    {"kind": "session", "id": "other", "usedPercent": 98},
+                    {"kind": "session", "id": id, "usedPercent": 97, "modelIds": ["only-one"], "windowDurationMins": 300}
+                ]
+            });
+            let read = |config: &Value| -> Result<Option<Weekly>> {
+                let config = serde_json::from_value(config.clone())?;
+                Ok(window(&config, driver, "session", now).map(|(reading, _)| reading))
+            };
+            assert_eq!(read(config)?, None, "{driver}");
+            // A native five-hour window can omit both its duration and its reset.
+            config["providers"][0]["usageLimits"]["windows"]
+                .as_array_mut()
+                .context("windows")?
+                .push(json!({"kind": "session", "id": id, "usedPercent": 40}));
+            let reading = read(config)?.context("native five-hour window")?;
+            assert_eq!(reading.left, 60, "{driver}");
+            assert!(reading.reset_date.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn weekly_keys_say_why_a_provider_is_not_current_in_priority_order() -> Result<()> {
         const FRESH: &str = "2026-12-03T13:10:00.000Z";
         // Every report in the fixture is over 15 minutes old by now.
@@ -1572,6 +1629,29 @@ mod tests {
         assert_eq!(view(FRESH, &probe_failed)?.codex_trouble, None);
         assert_eq!(view(FRESH, &needs_access)?.codex_trouble, None);
         assert_eq!(view(FRESH, &hub_error)?.codex_trouble, None);
+        // A weekly reset must not hide a fresh session behind a hub error.
+        let partial = view(FRESH, &|c| {
+            hub_error(c);
+            c["usageLimitSources"][0]["accounts"][0]["usageLimits"]["windows"] = json!([
+                {"id": "secondary", "kind": "weekly", "usedPercent": 100, "resetsAt": FRESH},
+                {"id": "primary", "kind": "session", "usedPercent": 20, "windowDurationMins": 300}
+            ]);
+        })?;
+        assert_eq!(partial.codex_trouble, None);
+        assert!(matches!(
+            codex(&partial),
+            Face::Limits(
+                _,
+                Some(Windows {
+                    five_hour: Some(Weekly {
+                        left: 80,
+                        stale: false,
+                        ..
+                    }),
+                    weekly: Some(Weekly { stale: true, .. }),
+                })
+            )
+        ));
         let failed = view(FRESH, &|c| {
             no_hub(c);
             probe_failed(c);
@@ -1598,7 +1678,7 @@ mod tests {
         })?;
         assert_eq!(down.codex_trouble, Some(Trouble::Down));
 
-        // With nothing else wrong, an old figure is only stale: the percentage stays.
+        // An old reading alone is stale, not a provider error.
         let stale = view(OLD, &|_| {})?;
         assert_eq!(stale.codex_trouble, None);
         assert_eq!(percent(&stale), Some((63, true)));
@@ -1666,18 +1746,25 @@ mod tests {
         let five_hour_reset = Stamp::from_iso("2026-12-09T12:42:05.000Z")
             .context("reset")?
             .time_of_day();
-        let window = |left, reset_date: &Option<String>| Weekly {
+        let weekly_reset = Stamp::from_iso("2026-12-15T09:41:38.000Z").context("reset")?;
+        let five_hour = |left| Weekly {
             left,
-            reset_date: reset_date.clone(),
+            reset_date: None,
+            reset_time: five_hour_reset.clone(),
             stale: false,
         };
-        let weekly_reset = Stamp::from_iso("2026-12-15T09:41:38.000Z")
-            .context("reset")?
-            .month_day();
+        let weekly = Weekly {
+            left: 64,
+            reset_date: weekly_reset.month_day(),
+            reset_time: weekly_reset.time_of_day(),
+            stale: false,
+        };
         assert!(
             five_hour_reset
                 .as_deref()
-                .is_some_and(|time| time.len() == 5 && time.as_bytes()[2] == b':'),
+                .is_some_and(|time| time.len() == 8
+                    && time.as_bytes()[2] == b':'
+                    && time.ends_with(":05")),
             "{five_hour_reset:?} is a time of day"
         );
         assert_eq!(
@@ -1685,8 +1772,8 @@ mod tests {
             Face::Limits(
                 Provider::Antigravity,
                 Some(Windows {
-                    five_hour: Some(window(94, &five_hour_reset)),
-                    weekly: Some(window(64, &weekly_reset)),
+                    five_hour: Some(five_hour(94)),
+                    weekly: Some(weekly.clone()),
                 })
             )
         );
@@ -1697,8 +1784,8 @@ mod tests {
             Face::Limits(
                 Provider::Antigravity,
                 Some(Windows {
-                    five_hour: Some(window(0, &five_hour_reset)),
-                    weekly: Some(window(64, &weekly_reset)),
+                    five_hour: Some(five_hour(0)),
+                    weekly: Some(weekly),
                 })
             )
         );
@@ -1728,7 +1815,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_shows_its_five_hour_and_weekly_windows_and_claude_its_weekly_one() -> Result<()> {
+    fn codex_and_claude_show_their_general_five_hour_and_weekly_windows() -> Result<()> {
         const NOW: &str = "2026-12-03T13:10:00.000Z";
         let face = |driver: Provider, edit: &dyn Fn(&mut Value)| -> Result<Face> {
             let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
@@ -1740,14 +1827,10 @@ mod tests {
         };
         let window = |left, reset: &str, stamp: &str| -> Result<Option<Weekly>> {
             let stamp = Stamp::from_iso(stamp).context(stamp.to_owned())?;
-            let reset_date = if reset == "time" {
-                stamp.time_of_day()
-            } else {
-                stamp.month_day()
-            };
             Ok(Some(Weekly {
                 left,
-                reset_date,
+                reset_date: (reset == "date").then(|| stamp.month_day()).flatten(),
+                reset_time: stamp.time_of_day(),
                 stale: false,
             }))
         };
@@ -1783,8 +1866,7 @@ mod tests {
         // Claude as T3 Code sends it: `five_hour` beside `seven_day`, and
         // model-named weekly windows (`claudeUsageResponseToLimits`'
         // `scopedWindow`), which carry no `modelIds`. Those are not the weekly
-        // window, even when they come first, and Claude's key shows no
-        // five-hour window even when Anthropic reports one.
+        // window, even when they come first.
         let claude = face(Provider::ClaudeAgent, &|config| {
             config["providers"][2]["usageLimits"]["windows"] = json!([
                 {"id": "seven_day_fable", "kind": "weekly", "label": "Weekly · Fable",
@@ -1804,7 +1886,7 @@ mod tests {
             Face::Limits(
                 Provider::ClaudeAgent,
                 Some(Windows {
-                    five_hour: None,
+                    five_hour: window(65, "time", "2026-12-03T17:15:00.000Z")?,
                     weekly: window(22, "date", "2026-12-08T12:00:00.000Z")?,
                 })
             )
