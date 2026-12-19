@@ -1140,6 +1140,36 @@ mod tests {
     const SNAPSHOT: &[u8] = include_bytes!("../tests/fixtures/snapshot.json");
 
     #[test]
+    fn provider_only_keys_hide_reset_times_while_usage_remains() -> Result<()> {
+        use crate::{Settings, WeeklySettings};
+
+        let settings: WeeklySettings = serde_json::from_value(json!({"provider": "claudeAgent"}))?;
+        let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        recorded["serverConfig"]["providers"][2]["usageLimits"]["windows"]
+            .as_array_mut()
+            .context("Claude windows")?
+            .push(json!({
+                "id": "five_hour", "kind": "session", "usedPercent": 19,
+                "windowDurationMins": 300, "resetsAt": "2026-12-03T15:42:05.000Z"
+            }));
+        let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+        let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").context("now")?;
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        let Face::Limits(Provider::ClaudeAgent, Some(windows)) =
+            Face::for_key("limits", settings.key(), Ok(&view))
+        else {
+            anyhow::bail!("expected Claude limits");
+        };
+        let five = windows.five_hour.context("five-hour window")?;
+        let week = windows.weekly.context("weekly window")?;
+        assert_eq!((five.left, week.left), (81, 22));
+        assert!(!five.stale && !week.stale);
+        assert!(five.reset_date.is_none() && week.reset_date.is_some());
+        assert_eq!((five.reset_time, week.reset_time), (None, None));
+        Ok(())
+    }
+
+    #[test]
     fn recorded_snapshot_and_shell_updates_match_status_and_activity() -> Result<()> {
         let (mut shell, mut server) = read_recording(SNAPSHOT)?;
         let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").unwrap();
