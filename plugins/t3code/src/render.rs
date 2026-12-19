@@ -263,7 +263,7 @@ impl Renderer {
 
     /// Each reported window has its own percentage and reset. The fresh
     /// window with less left binds (weekly on a tie).
-    fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows>) {
+    fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows<String>>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
         let both = windows.is_some_and(|w| w.five_hour.is_some() && w.weekly.is_some());
@@ -285,10 +285,21 @@ impl Renderer {
         let five_binds = five_hour.is_some_and(|five| {
             weekly.is_none_or(|week| (five.stale, five.left) < (week.stale, week.left))
         });
-        for (label, window, binds, row, time_row) in [
-            ("5H", five_hour, five_binds, 25, 35),
-            ("WK", weekly, !five_binds, 47, 68),
-        ] {
+        // Spend the space freed by hidden resets on larger figures. Keep
+        // each reset closer to its own figure than to the next window.
+        let resets = usize::from(five_hour.is_some_and(|w| w.reset_time.is_some()))
+            + usize::from(weekly.is_some_and(|w| w.reset_time.is_some()))
+            + usize::from(weekly.is_some_and(|w| w.reset_date.is_some()));
+        let (mut baseline, figure_size, window_step, reset_step) = match (both, resets) {
+            (false, 0) => (48, 22.0, 0, 0),
+            (false, 1) => (39, 19.0, 0, 17),
+            (false, _) => (37, 19.0, 0, 14),
+            (true, 0) => (36, 19.0, 22, 0),
+            (true, 1) => (32, 16.0, 18, 14),
+            (true, 2) => (28, 14.0, 14, 12),
+            (true, _) => (25, 13.0, 12, 10),
+        };
+        for (label, window, binds) in [("5H", five_hour, five_binds), ("WK", weekly, !five_binds)] {
             let Some(window) = window else { continue };
             let (figure, size, color) = if window.stale {
                 ("STALE".to_owned(), 11.0, MUTED)
@@ -298,13 +309,8 @@ impl Renderer {
                     16..=35 => AMBER,
                     _ => TEXT,
                 };
-                (
-                    format!("{}%", window.left),
-                    if both { 13.0 } else { 19.0 },
-                    color,
-                )
+                (format!("{}%", window.left), figure_size, color)
             };
-            let baseline = if both { row } else { 37 };
             let label_color = if binds { accent } else { MUTED };
             self.text(tile, label, 10.0, (15, baseline), 20.0, label_color);
             self.text(tile, &figure, size, (47, baseline), 42.0, color);
@@ -316,32 +322,30 @@ impl Renderer {
                 TEXT
             };
             if let Some(date) = &window.reset_date {
+                baseline += reset_step;
+                // Leave room below the descender in "May" above a time.
+                let y = baseline - i32::from(window.reset_time.is_some());
                 self.text(
                     tile,
                     date,
-                    if both { 10.0 } else { 12.0 },
-                    (36, if both { 56 } else { 50 }),
-                    64.0,
-                    color,
-                );
-            }
-            if let Some(time) = &window.reset_time {
-                let y = if both {
-                    time_row
-                } else if window.reset_date.is_some() {
-                    64
-                } else {
-                    51
-                };
-                self.text(
-                    tile,
-                    time,
-                    if both { 11.5 } else { 14.0 },
+                    if both && resets > 1 { 10.0 } else { 12.0 },
                     (36, y),
                     64.0,
                     color,
                 );
             }
+            if let Some(time) = &window.reset_time {
+                baseline += reset_step;
+                self.text(
+                    tile,
+                    time,
+                    if both { 11.5 } else { 14.0 },
+                    (36, baseline),
+                    64.0,
+                    color,
+                );
+            }
+            baseline += window_step;
         }
     }
 
@@ -852,8 +856,8 @@ mod tests {
                 Face::Limits(
                     Provider::Codex,
                     limits(
-                        weekly(81, None, Some("14:42:05"), false),
-                        weekly(58, Some("Dec 8"), Some("23:41:38"), false),
+                        weekly(81, None, None, false),
+                        weekly(58, Some("Dec 8"), None, false),
                     ),
                 ),
             ),
@@ -861,7 +865,7 @@ mod tests {
                 "limits-claude",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(None, weekly(28, Some("Dec 8"), Some("23:41:38"), false)),
+                    limits(None, weekly(28, Some("Dec 8"), None, false)),
                 ),
             ),
             (
@@ -869,8 +873,8 @@ mod tests {
                 Face::Limits(
                     Provider::Antigravity,
                     limits(
-                        weekly(40, None, Some("14:42:05"), false),
-                        weekly(64, Some("May 15"), Some("23:41:38"), false),
+                        weekly(40, None, None, false),
+                        weekly(64, Some("May 15"), None, false),
                     ),
                 ),
             ),
@@ -881,7 +885,7 @@ mod tests {
                     Provider::Codex,
                     limits(
                         weekly(0, None, Some("14:42:05"), false),
-                        weekly(64, Some("Dec 8"), Some("23:41:38"), false),
+                        weekly(64, Some("Dec 8"), None, false),
                     ),
                 ),
             ),
@@ -892,8 +896,8 @@ mod tests {
                 Face::Limits(
                     Provider::Codex,
                     limits(
-                        weekly(0, None, Some("14:42:05"), true),
-                        weekly(64, Some("Dec 8"), Some("23:41:38"), false),
+                        weekly(0, None, None, true),
+                        weekly(64, Some("Dec 8"), None, false),
                     ),
                 ),
             ),
@@ -909,21 +913,46 @@ mod tests {
                 "limits-claude-stale",
                 Face::Limits(
                     Provider::ClaudeAgent,
-                    limits(None, weekly(64, Some("Dec 8"), Some("23:41:38"), true)),
+                    limits(None, weekly(64, Some("Dec 8"), None, true)),
                 ),
             ),
             (
                 "limits-gemini-spent",
                 Face::Limits(
                     Provider::Antigravity,
-                    limits(None, weekly(0, Some("Dec 14"), Some("23:41:38"), false)),
+                    limits(
+                        weekly(40, None, None, false),
+                        weekly(0, Some("Dec 14"), Some("23:41:38"), false),
+                    ),
                 ),
             ),
             (
                 "limits-codex-5h-only",
                 Face::Limits(
                     Provider::Codex,
-                    limits(weekly(100, None, Some("08:06:59"), false), None),
+                    limits(weekly(100, None, None, false), None),
+                ),
+            ),
+            // The sparsest and densest settings for two windows. Always
+            // keeps even a stale window's reset visible, in muted text.
+            (
+                "limits-claude-percentages",
+                Face::Limits(
+                    Provider::ClaudeAgent,
+                    limits(
+                        weekly(100, None, None, false),
+                        weekly(11, None, None, false),
+                    ),
+                ),
+            ),
+            (
+                "limits-codex-12h",
+                Face::Limits(
+                    Provider::Codex,
+                    limits(
+                        weekly(0, None, Some("12:58:59 AM"), true),
+                        weekly(0, Some("May 15"), Some("12:59:58 PM"), false),
+                    ),
                 ),
             ),
             (

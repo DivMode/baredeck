@@ -279,7 +279,7 @@ impl<H: Host> Plugin<H> {
         let limits = if self
             .keys
             .values()
-            .any(|key| matches!(key, Key::WeeklyLimit(_)))
+            .any(|key| matches!(key, Key::WeeklyLimit(..)))
         {
             UsageLimits::Shown
         } else {
@@ -397,7 +397,7 @@ fn target(key: Key, view: Option<&View>) -> Option<Target> {
             environment: view.environment_id.clone(),
             thread: target.id.clone(),
         }),
-        Key::WeeklyLimit(_) => Some(Target::Refresh),
+        Key::WeeklyLimit(..) => Some(Target::Refresh),
         Key::Count(_) | Key::Overview => None,
         Key::New | Key::Model | Key::Effort | Key::Send(_) | Key::Plan => {
             let control = Control::for_key(key)?;
@@ -1568,8 +1568,14 @@ mod tests {
                 ("effort", Key::Effort),
                 ("send", Key::Send(SendTemplate::Continue)),
                 ("plan", Key::Plan),
-                ("weekly-codex", Key::WeeklyLimit(Provider::Codex)),
-                ("weekly-claude", Key::WeeklyLimit(Provider::ClaudeAgent)),
+                (
+                    "weekly-codex",
+                    Key::WeeklyLimit(Provider::Codex, Default::default()),
+                ),
+                (
+                    "weekly-claude",
+                    Key::WeeklyLimit(Provider::ClaudeAgent, Default::default()),
+                ),
             ];
             let shell_frame = json!({
                 "_tag": "Chunk",

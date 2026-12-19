@@ -41,6 +41,53 @@
           { "value": "claudeAgent", "label": "Claude" },
           { "value": "antigravity", "label": "Antigravity (Gemini)" }
         ]
+      },
+      {
+        "name": "five_hour_time",
+        "label": "5H reset time",
+        "type": "choice",
+        "default": "at_zero",
+        "options": [
+          { "value": "at_zero", "label": "At 0%" },
+          { "value": "always", "label": "Always" },
+          { "value": "never", "label": "Never" }
+        ],
+        "help": "At 0% shows the time only when a fresh five-hour reading has nothing left."
+      },
+      {
+        "name": "weekly_time",
+        "label": "Weekly reset time",
+        "type": "choice",
+        "default": "at_zero",
+        "options": [
+          { "value": "at_zero", "label": "At 0%" },
+          { "value": "always", "label": "Always" },
+          { "value": "never", "label": "Never" }
+        ],
+        "help": "At 0% uses the weekly reading alone. Stale readings only show resets set to Always."
+      },
+      {
+        "name": "weekly_date",
+        "label": "Weekly reset date",
+        "type": "choice",
+        "default": "always",
+        "options": [
+          { "value": "at_zero", "label": "At 0%" },
+          { "value": "always", "label": "Always" },
+          { "value": "never", "label": "Never" }
+        ],
+        "help": "Show the local month and day independently of the weekly time."
+      },
+      {
+        "name": "clock",
+        "label": "Reset clock",
+        "type": "choice",
+        "default": "24h",
+        "options": [
+          { "value": "24h", "label": "24-hour" },
+          { "value": "12h", "label": "12-hour (AM/PM)" }
+        ],
+        "help": "Both times use the local clock and include seconds, for example 14:05:38 or 2:05:38 PM."
       }
     ],
     "com.divmode.t3code.send": [
