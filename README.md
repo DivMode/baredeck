@@ -61,6 +61,18 @@ local counters. The other plugins had no accounts configured.
 The editor owns the window's graphics allocations. Closing it ends that
 process. Settings includes the editor in the total while it is open.
 
+The headless host (`baredeck run`) also ran for a minute per layout with
+USB access blocked and no accounts configured. The T3 Code plugin used
+0.00 seconds of CPU at idle with one usage key.
+
+| Headless layout | Host | Plugin |
+|---|---:|---:|
+| Empty | 5.8 MiB | — |
+| System Monitor Overview | 6.8 MiB | 2.4 MiB |
+| UniFi clients | 7.0 MiB | 2.7 MiB |
+| Grafana firing alerts | 6.0 MiB | 2.6 MiB |
+| T3 Code usage limits | 6.0 MiB | 2.5 MiB |
+
 ## Design
 
 - **One native host process**, plus one small native process for each plugin
@@ -395,11 +407,31 @@ in each reported window. The key shows **5H** only for a general five-hour
 limit, and **WK** for a weekly limit. It omits model-specific windows such as
 Claude's Sonnet or Fable weekly limits.
 
-Each percentage has its local reset time underneath in 24-hour **HH:MM:SS**
-when the provider supplies one. **WK** also shows the month and day, including
-on reset day. The window with less left takes the brand colour on its label.
-A figure turns amber at 35% left and red at 15%. At **0%** the reset turns
-red too.
+By default, **5H** shows the percentage left, and **WK** adds the local reset
+month and day, including on reset day. When a fresh reading reaches **0%**,
+that window also shows its exact local reset time in **HH:MM:SS**. The time
+is fixed and only appears if the provider supplies it. The window with less
+left takes the brand colour on its label. A figure turns amber at 35% left
+and red at 15%. At **0%** the reset turns red too.
+
+Choose what each key shows under **Settings → T3 Code** or in the selected
+key's inspector. **5H reset time**, **Weekly reset time** and **Weekly reset
+date** each offer **At 0%**, **Always** and **Never**. **Reset clock** applies
+to both times. Choose **24-hour** (the default, e.g. **14:05:38**) or
+**12-hour (AM/PM)** (e.g. **2:05:38 PM**).
+
+In `deck.toml`, the same choices go in the key's `settings`. For example,
+this key always shows the five-hour reset time, shows the weekly date and
+time only at 0%, and uses the 12-hour clock.
+
+```toml
+settings = { provider = "codex", five_hour_time = "always", weekly_time = "at_zero", weekly_date = "at_zero", clock = "12h" }
+```
+
+Use `"never"` to hide any of the three reset fields. The defaults are
+`"at_zero"` for each time, `"always"` for the date and `"24h"` for the clock.
+An invalid display choice uses its own default and leaves the other choices
+and the provider unchanged.
 
 When the provider cannot run or its limits cannot be read, the key says why
 instead, first match wins. A provider that cannot run shows even if a hub
@@ -415,7 +447,7 @@ still reports fresh numbers for it:
 
 A provider is fine when any enabled instance is installed, ready or in warning,
 and signed in. If a reading is old or its reset has passed, the key replaces
-the percentage with **STALE** and dims the last reported reset. A fresh
+the percentage with **STALE** and dims reset fields set to **Always**. A fresh
 window takes priority until T3 Code reports new figures.
 
 An `"antigravity"` key shows Antigravity's Gemini models, which T3 Code reads
@@ -876,7 +908,7 @@ connects to T3 Code only while one of its keys is on the deck.
 | `com.divmode.t3code.unseen` | How many finished threads you have not looked at yet, and the newest one's title. Press to open it in T3 Code. |
 | `com.divmode.t3code.urgent` | The thread that needs you most: an approval, a question, a failure or a finished run, blinking while it waits on you. Press to open it in T3 Code. |
 | `com.divmode.t3code.overview` | Working, needs, new and failed thread counts on one key; the needs quadrant blinks while any thread waits on you. |
-| `com.divmode.t3code.weekly` | Usage left and local reset times for each reported five-hour or weekly window. Use `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models). Press to refresh the limits ([Usage limit keys](#usage-limit-keys)). |
+| `com.divmode.t3code.weekly` | Usage left, the weekly reset date and local reset times at 0% by default. Use `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models). Press to refresh the limits ([Usage limit keys](#usage-limit-keys)). |
 | `com.divmode.t3code.new` | Starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
 | `com.divmode.t3code.model` | Shows and cycles the selected thread's model. |
 | `com.divmode.t3code.effort` | Shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |

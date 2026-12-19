@@ -80,14 +80,22 @@ impl Stamp {
         Some(format!("{} {}", MONTHS.get(local.month)?, local.day))
     }
 
-    /// The local 24-hour time of day of this instant, such as "14:05:38".
-    pub fn time_of_day(self) -> Option<String> {
+    /// The local time of day, before a key chooses its clock format.
+    pub fn time_of_day(self) -> Option<TimeOfDay> {
         let local = local_time(self.0.div_euclid(1000))?;
-        Some(format!(
-            "{:02}:{:02}:{:02}",
-            local.hour, local.minute, local.second
-        ))
+        Some(TimeOfDay {
+            hour: local.hour,
+            minute: local.minute,
+            second: local.second,
+        })
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TimeOfDay {
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
 }
 
 /// An instant in the local time zone: the month from 0, the day of the

@@ -30,7 +30,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use keys::{Event, Places};
-use state::{Count, Key, Provider, SendTemplate};
+use state::{Count, Key, Provider, ResetDisplay, SendTemplate};
 
 fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -254,17 +254,17 @@ impl Settings for OverviewSettings {
     }
 }
 
-/// `com.divmode.t3code.weekly`: `provider` is whose limit it shows.
+/// `com.divmode.t3code.weekly`: whose limits and which resets this key shows.
 #[derive(Default, Deserialize, Serialize)]
-struct WeeklySettings {
-    #[serde(default)]
-    provider: Provider,
-}
+struct WeeklySettings(Value);
 
 impl Settings for WeeklySettings {
     const UUID: &'static str = "com.divmode.t3code.weekly";
     fn key(&self) -> Key {
-        Key::WeeklyLimit(self.provider)
+        // OpenAction defaults the entire key on a decode error. Read each
+        // choice separately so a bad display value cannot change providers.
+        let provider = Provider::deserialize(&self.0["provider"]).unwrap_or_default();
+        Key::WeeklyLimit(provider, ResetDisplay::from_settings(&self.0))
     }
 }
 

@@ -2374,6 +2374,54 @@ mod tests {
         fs::set_permissions(&path, original).expect("restore scratch file permissions");
     }
 
+    /// Editing an old weekly-limit assignment through the shipped schema
+    /// keeps its provider and leaves the next provider's key untouched.
+    #[gpui::test]
+    fn usage_reset_choices_reach_only_the_selected_legacy_key(cx: &mut TestAppContext) {
+        let path = scratch_deck("usage-clock");
+        fs::write(&path, include_str!("../../tests/fixtures/legacy-deck.toml")).expect("old deck");
+        let folder = path.with_file_name("plugins/com.divmode.t3code.sdPlugin");
+        fs::create_dir_all(folder.join("bin")).expect("plugin directory");
+        let program = format!("bin/baredeck-t3code{}", std::env::consts::EXE_SUFFIX);
+        fs::write(folder.join(program), "").expect("plugin file");
+        fs::write(
+            folder.join("manifest.json"),
+            include_str!("../../plugins/t3code/manifest.json"),
+        )
+        .expect("manifest");
+        fs::write(
+            folder.join("baredeck.json"),
+            include_str!("../../plugins/t3code/baredeck.json"),
+        )
+        .expect("schema");
+        let original = Config::load(&path).expect("read fixture");
+        let (app, cx, host) = open(cx, &path);
+        cx.simulate_resize(gpui::size(px(1060.), px(760.)));
+        cx.update(|window, cx| app.update(cx, |app, cx| app.attach(window, cx)));
+        cx.run_until_parked();
+        click("done", cx);
+        click("key 13", cx);
+        click("settings", cx);
+        assert!(cx.debug_bounds("selected settings key 13").is_some());
+        click("field key 13.five_hour_time=Never", cx);
+        click("field key 13.weekly_time=Always", cx);
+        click("field key 13.weekly_date=At 0%", cx);
+        click("field key 13.clock=12-hour (AM/PM)", cx);
+        let saved = Config::load(&path).expect("saved deck");
+        assert_eq!(saved.keys[13], original.keys[13]);
+        assert_eq!(host.borrow_mut().keys(), saved.keys);
+        let Key::Plugin { settings, .. } = &saved.keys[12] else {
+            panic!("missing usage key")
+        };
+        assert_eq!(settings["provider"], "codex");
+        assert_eq!(settings["five_hour_time"], "never");
+        assert_eq!(settings["weekly_time"], "always");
+        assert_eq!(settings["weekly_date"], "at_zero");
+        assert_eq!(settings["clock"], "12h");
+        click("settings key 13", cx);
+        assert!(cx.debug_bounds("field key 13.clock=24-hour").is_some());
+    }
+
     /// Dragging one key onto another swaps the two keys, settings and all, and
     /// writes deck.toml at once.
     #[gpui::test]
