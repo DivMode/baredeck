@@ -1636,6 +1636,28 @@ mod tests {
     }
 
     #[test]
+    fn malformed_reset_choices_keep_the_provider_and_other_choices() -> Result<()> {
+        use crate::{Settings, WeeklySettings};
+
+        let settings: WeeklySettings = serde_json::from_value(json!({
+            "provider": "antigravity", "weekly_date": false, "clock": "12",
+            "five_hour_time": "always", "weekly_time": "never"
+        }))?;
+        assert_eq!(
+            settings.key(),
+            Key::WeeklyLimit(
+                Provider::Antigravity,
+                ResetDisplay {
+                    five_hour_time: Visibility::Always,
+                    weekly_time: Visibility::Never,
+                    ..Default::default()
+                }
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reset_choices_apply_to_each_key_and_only_its_matching_window() -> Result<()> {
         use crate::{Settings, WeeklySettings};
 
