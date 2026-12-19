@@ -96,7 +96,7 @@ pub struct Windows<T = TimeOfDay> {
     pub weekly: Option<Weekly<T>>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Visibility {
     AtZero,
@@ -114,7 +114,7 @@ impl Visibility {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 enum Clock {
     #[serde(rename = "24h")]
     Hour24,
@@ -140,8 +140,7 @@ impl Clock {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResetDisplay {
     five_hour_time: Visibility,
     weekly_time: Visibility,
@@ -161,6 +160,19 @@ impl Default for ResetDisplay {
 }
 
 impl ResetDisplay {
+    pub fn from_settings(settings: &serde_json::Value) -> Self {
+        let defaults = Self::default();
+        Self {
+            five_hour_time: Visibility::deserialize(&settings["five_hour_time"])
+                .unwrap_or(defaults.five_hour_time),
+            weekly_time: Visibility::deserialize(&settings["weekly_time"])
+                .unwrap_or(defaults.weekly_time),
+            weekly_date: Visibility::deserialize(&settings["weekly_date"])
+                .unwrap_or(defaults.weekly_date),
+            clock: Clock::deserialize(&settings["clock"]).unwrap_or(defaults.clock),
+        }
+    }
+
     fn for_key(self, windows: &Windows) -> Windows<String> {
         let show = |window: &Weekly, time: Visibility| Weekly {
             left: window.left,

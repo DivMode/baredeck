@@ -61,12 +61,17 @@ local counters. The other plugins had no accounts configured.
 The editor owns the window's graphics allocations. Closing it ends that
 process. Settings includes the editor in the total while it is open.
 
-For the reset display change we also measured the headless host
-(`baredeck run`) on Apple silicon for 60 seconds per layout, with USB access
-blocked and no accounts configured. The usage key plugin used 2.7 MiB and
-0.00 seconds of CPU at idle. The host used 6.2 MiB with that key and
-5.8 MiB with an empty deck. System Monitor, UniFi and Grafana used 2.4,
-2.7 and 2.6 MiB respectively when each ran alone.
+The headless host (`baredeck run`) also ran for a minute per layout with
+USB access blocked and no accounts configured. The T3 Code plugin used
+0.00 seconds of CPU at idle with one usage key.
+
+| Headless layout | Host | Plugin |
+|---|---:|---:|
+| Empty | 5.8 MiB | — |
+| System Monitor Overview | 6.8 MiB | 2.4 MiB |
+| UniFi clients | 7.0 MiB | 2.7 MiB |
+| Grafana firing alerts | 6.0 MiB | 2.6 MiB |
+| T3 Code usage limits | 6.0 MiB | 2.5 MiB |
 
 ## Design
 
@@ -425,6 +430,8 @@ settings = { provider = "codex", five_hour_time = "always", weekly_time = "at_ze
 
 Use `"never"` to hide any of the three reset fields. The defaults are
 `"at_zero"` for each time, `"always"` for the date and `"24h"` for the clock.
+An invalid display choice uses its own default and leaves the other choices
+and the provider unchanged.
 
 When the provider cannot run or its limits cannot be read, the key says why
 instead, first match wins. A provider that cannot run shows even if a hub

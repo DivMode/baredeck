@@ -256,17 +256,15 @@ impl Settings for OverviewSettings {
 
 /// `com.divmode.t3code.weekly`: whose limits and which resets this key shows.
 #[derive(Default, Deserialize, Serialize)]
-struct WeeklySettings {
-    #[serde(default)]
-    provider: Provider,
-    #[serde(flatten)]
-    display: ResetDisplay,
-}
+struct WeeklySettings(Value);
 
 impl Settings for WeeklySettings {
     const UUID: &'static str = "com.divmode.t3code.weekly";
     fn key(&self) -> Key {
-        Key::WeeklyLimit(self.provider, self.display)
+        // OpenAction defaults the entire key on a decode error. Read each
+        // choice separately so a bad display value cannot change providers.
+        let provider = Provider::deserialize(&self.0["provider"]).unwrap_or_default();
+        Key::WeeklyLimit(provider, ResetDisplay::from_settings(&self.0))
     }
 }
 
