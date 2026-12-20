@@ -227,18 +227,24 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
         );
         return;
     }
-    const ROWS: usize = 5;
+    // One volume per page, at the sizes of the other faces. Five rows on
+    // one key drew text at 9 pixels and names as small as 6.
     let count = selected.clone().count();
-    let pages = count.div_ceil(ROWS).max(1);
+    let pages = count.max(1);
     let page = page % pages;
+    // Keep the heading at the label size: "LOCAL FREE" or "LOCAL 10/10"
+    // would shrink it. From ten pages, only the page number is shown.
     let mut heading = match drives {
-        Drives::Local => "LOCAL FREE",
-        Drives::Network => "NET FREE",
+        Drives::Local => "LOCAL",
+        Drives::Network => "NET",
         _ => "FREE",
     }
     .to_owned();
     if pages > 1 {
-        heading.push_str(&format!(" {}/{}", page + 1, pages));
+        heading.push_str(&format!(" {}", page + 1));
+        if pages < 10 {
+            heading.push_str(&format!("/{pages}"));
+        }
     }
     if count == 0 || (matches!(drives, Drives::One(_)) && count != 1) {
         label(svg, &heading, ACCENT, 52.0);
@@ -252,22 +258,14 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
         return;
     }
 
-    let start = page * ROWS;
-    let rows = (count - start).min(ROWS);
-    label(svg, &heading, ACCENT, if rows == 1 { 35.0 } else { 25.0 });
+    label(svg, &heading, ACCENT, 35.0);
     let mut used = BTreeSet::new();
-    // Reserve 49 units for a three-digit amount and its unit, plus a
-    // four-unit gap. A pinned volume has the whole line to itself.
-    let name_width = if count == 1 {
-        WIDTH
-    } else {
-        WIDTH - 49.0 - 4.0
-    };
     // Name the preceding pages too, so two shares never get the same
     // abbreviation even if they are not on screen together.
-    for (i, volume) in selected.take(start + rows).enumerate() {
-        let name = volume_label(volume, &mut used, name_width);
-        if i < start {
+    for (i, volume) in selected.take(page + 1).enumerate() {
+        // Short enough to stay at least 10 pixels tall across the key.
+        let name = volume_label(volume, &mut used, WIDTH / 20.0);
+        if i < page {
             continue;
         }
         let colour = if volume.location == Location::Network {
@@ -276,30 +274,16 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
             TEXT
         };
         let (value, unit) = space(volume.free);
-        if rows == 1 {
-            svg.push_str(&Line::new(vec![Span::new(&name, 1.0, colour)], 28.0).svg(72.0));
-            svg.push_str(&amount(&value, unit, 38.0).svg(116.0));
-        } else {
-            // Centre each row in its share of the space below the heading.
-            let y = 36.0 + ((i - start) as f64 + 0.5) * 104.0 / rows as f64;
-            let size = if rows == ROWS { 18.0 } else { 21.0 };
-            let left = Line::new(vec![Span::new(&name, 1.0, colour)], size);
-            let right = Line::new(
-                vec![Span::new(&value, 1.0, TEXT), Span::new(unit, 0.85, MUTED)],
-                size,
-            );
-            let width = (name.chars().map(advance).sum::<f32>() * MIN_FONT).max(59.0);
-            svg.push_str(&left.at(10.0, y, width, "start"));
-            svg.push_str(&right.at(134.0, y, WIDTH - width - 4.0, "end"));
-        }
+        svg.push_str(&Line::new(vec![Span::new(&name, 1.0, colour)], 28.0).svg(72.0));
+        svg.push_str(&amount(&value, unit, 38.0).svg(116.0));
     }
 }
 
 /// Short, XML-safe names in the key's font. Resolve collisions after
 /// shortening, including case differences and already-numbered names.
-fn volume_label(volume: &Volume, used: &mut BTreeSet<String>, width: f32) -> String {
+fn volume_label(volume: &Volume, used: &mut BTreeSet<String>, ems: f32) -> String {
     let mut name = String::new();
-    let mut remaining = width / MIN_FONT;
+    let mut remaining = ems;
     if volume.location != Location::Startup
         && let Some(base) = volume.mount.file_name()
     {
@@ -338,8 +322,8 @@ fn volume_label(volume: &Volume, used: &mut BTreeSet<String>, width: f32) -> Str
     candidate
 }
 
-/// Decimal units. Keep the number to three characters so the unit fits
-/// beside the volume name, even for a multi-petabyte share.
+/// Decimal units. Keep the number to three characters so the amount stays
+/// at full size, even for a multi-petabyte share.
 fn space(free: Option<u64>) -> (String, &'static str) {
     let Some(bytes) = free else {
         return ("--".into(), "");
@@ -696,7 +680,7 @@ pub mod tests {
     }
 
     #[test]
-    fn five_volumes_keep_distinct_labels_and_legible_amounts_on_the_same_key() {
+    fn five_volumes_take_turns_with_distinct_labels() {
         let volumes = [
             ("/System/Volumes/Data", Location::Startup, Some(0)),
             ("/Volumes/workbooks", Location::Local, Some(999_000_000_000)),
@@ -721,40 +705,124 @@ pub mod tests {
             volumes: Reading::Read(volumes.into()),
             ..Default::default()
         };
-        let svg = face(Kind::Storage(Drives::All), &readings);
-        let text = texts(&svg);
-        assert_eq!(text[0].text, "FREE");
-        assert_eq!(text[3].text, "workbooks");
-        assert_eq!(text.len(), 11);
         let mut names = BTreeSet::new();
-        let mut bottom = text[0].bounds.bottom();
-        let (rows, _) = text[1..].as_chunks::<2>();
-        for (row, expected) in rows.iter().zip(["0 B", "999 GB", "999 GB", "18 EB", "--"]) {
-            let [name, amount] = row;
-            assert!(names.insert(name.text.to_lowercase()));
+        for (page, expected) in ["0 B", "999 GB", "999 GB", "18 EB", "--"]
+            .into_iter()
+            .enumerate()
+        {
+            let svg = super::face(&Kind::Storage(Drives::All), &readings, page);
+            let text = texts(&svg);
+            let [heading, name, amount] = text.as_slice() else {
+                panic!("{}", read(&svg));
+            };
+            assert_eq!(heading.text, format!("FREE {}/5", page + 1));
+            if page == 1 {
+                assert_eq!(name.text, "workbooks");
+            }
+            assert!(names.insert(name.text.to_lowercase()), "{}", name.text);
             assert_eq!(amount.text, expected);
-            assert!(name.bounds.right() < amount.bounds.left());
-            for item in row {
+            assert!(heading.bounds.bottom() < name.bounds.top());
+            assert!(name.bounds.bottom() < amount.bounds.top());
+            for item in [heading, name, amount] {
+                assert!(item.size >= 18.0, "{} at size {}", item.text, item.size);
                 assert!(
-                    item.bounds.left() >= 10.0 && item.bounds.right() <= 134.0,
+                    item.bounds.left() >= 10.0
+                        && item.bounds.right() <= 134.0
+                        && item.bounds.bottom() <= 134.0,
                     "{} at {:?}",
                     item.text,
                     item.bounds
                 );
-                assert!(
-                    item.size >= 12.0
-                        && item.bounds.top() > bottom
-                        && item.bounds.bottom() <= 134.0
-                );
             }
-            bottom = name.bounds.bottom().max(amount.bounds.bottom());
         }
+        // The pages repeat.
+        assert_eq!(
+            read(&super::face(&Kind::Storage(Drives::All), &readings, 6)),
+            "FREE 2/5 workbooks 999 GB"
+        );
         let mut none = readings;
         none.volumes = Reading::Read(Vec::new());
         assert_eq!(
             read(&face(Kind::Storage(Drives::Network), &none)),
-            "NET FREE No drives"
+            "NET No drives"
         );
+    }
+
+    /// Five mounts must not shrink the Storage key's text below the size
+    /// of every other face's headings: 9 pixels on the physical key.
+    #[test]
+    fn many_volumes_keep_storage_text_as_large_as_other_faces() {
+        let volumes = [
+            (
+                "/System/Volumes/Data",
+                Location::Startup,
+                Some(400_000_000_000),
+            ),
+            ("/Volumes/Archive", Location::Local, Some(1_800_000_000_000)),
+            (
+                "/Volumes/media",
+                Location::Network,
+                Some(12_000_000_000_000),
+            ),
+            (
+                "/Volumes/backups",
+                Location::Network,
+                Some(3_100_000_000_000),
+            ),
+            (
+                "/Volumes/projects",
+                Location::Network,
+                Some(640_000_000_000),
+            ),
+        ]
+        .map(|(mount, location, free)| Volume {
+            mount: mount.into(),
+            location,
+            free,
+        });
+        let readings = Readings {
+            volumes: Reading::Read(volumes.into()),
+            ..Default::default()
+        };
+        let legible = |drives: &Drives, readings: &Readings, page| {
+            let svg = super::face(&Kind::Storage(drives.clone()), readings, page);
+            for Shown { text, bounds, size } in texts(&svg) {
+                assert!(
+                    size >= 18.0,
+                    "{drives:?} page {page}: {text:?} at size {size}"
+                );
+                assert!(
+                    bounds.left() >= 10.0 && bounds.right() <= 134.0,
+                    "{drives:?} page {page}: {text:?} at {bounds:?}"
+                );
+            }
+        };
+        for drives in [Drives::All, Drives::Local, Drives::Network] {
+            for page in 0..5 {
+                legible(&drives, &readings, page);
+            }
+        }
+        // Local headings with only the startup volume, and with ten pages.
+        let alone = Readings {
+            volumes: startup(400_000_000_000),
+            ..Default::default()
+        };
+        legible(&Drives::Local, &alone, 0);
+        let disks = Readings {
+            volumes: Reading::Read(
+                (0..10)
+                    .map(|i| Volume {
+                        location: Location::Local,
+                        mount: format!("/Volumes/Disk{i}").into(),
+                        free: Some(999_000_000_000),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        for page in 0..10 {
+            legible(&Drives::Local, &disks, page);
+        }
     }
 
     /// No text runs off the key or is too small to read, whatever the

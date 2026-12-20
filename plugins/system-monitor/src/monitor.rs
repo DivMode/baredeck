@@ -640,15 +640,15 @@ mod tests {
         assert_eq!(
             plugin.sent().await,
             [
-                face("drives", "FREE Mac 95 GB Team 1.2 TB"),
+                face("drives", "FREE 1/2 Mac 95 GB"),
                 face("pin", "FREE Team 1.2 TB"),
             ]
         );
         for expected in [
-            "LOCAL FREE Mac 95 GB",
-            "NET FREE Team 1.2 TB",
+            "LOCAL Mac 95 GB",
+            "NET Team 1.2 TB",
             "SWAP USED 0.0 GB DISK FREE 95.0 GB",
-            "FREE Mac 95 GB Team 1.2 TB",
+            "FREE 1/2 Mac 95 GB",
         ] {
             plugin.events.send(press()).unwrap();
             assert_eq!(plugin.sent().await, [face("drives", expected)]);
@@ -685,13 +685,15 @@ mod tests {
             })
             .collect()));
         plugin.appear("all", Kind::Storage(Drives::All));
-        let first = face(
-            "all",
-            "FREE 1/2 Vol1 0 B Vol2 0 B Vol3 0 B Vol4 0 B Vol5 0 B",
-        );
+        let first = face("all", "FREE 1/6 Vol1 0 B");
         assert_eq!(plugin.sent().await, std::slice::from_ref(&first));
-        tokio::time::sleep(SECOND * 5).await;
-        assert_eq!(plugin.sent().await, [face("all", "FREE 2/2 Vol6 0 B")]);
+        for i in 2..=6 {
+            tokio::time::sleep(SECOND * 5).await;
+            assert_eq!(
+                plugin.sent().await,
+                [face("all", &format!("FREE {i}/6 Vol{i} 0 B"))]
+            );
+        }
         tokio::time::sleep(SECOND * 5).await;
         assert_eq!(plugin.sent().await, [first]);
     }
