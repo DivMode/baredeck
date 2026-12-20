@@ -3,13 +3,16 @@ name = "baredeck-system-monitor"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "This Mac's CPU and memory use on Stream Deck keys: an OpenAction plugin for BareDeck"
+description = "This Mac's CPU, memory and storage on Stream Deck keys: an OpenAction plugin for BareDeck"
 repository = "https://github.com/DivMode/baredeck"
 publish = false
 
 # macOS only: elsewhere the program only says so and exits, and its manifest
 # offers it on macOS alone.
 [target.'cfg(target_os = "macos")'.dependencies]
+# Read IOKit's storage protocol dictionary to distinguish physical drives
+# from mounted disk images.
+core-foundation = "0.10"
 # The machine's CPU ticks and memory counts (`host_statistics`,
 # `host_statistics64`) and its physical memory (`sysctlbyname`), pinned as
 # BareDeck pins it.

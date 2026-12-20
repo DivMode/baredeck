@@ -4,7 +4,12 @@
 //! draws the text in its embedded Inter Bold, which has every character
 //! used here.
 
-use crate::sample::{Memory, Pressure};
+use std::{collections::BTreeSet, ffi::OsStr, path::Path};
+
+use crate::{
+    sample::{Memory, Pressure},
+    volume::{Location, Volume},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ram {
@@ -18,12 +23,21 @@ pub enum View {
     Storage,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Drives {
+    All,
+    Local,
+    Network,
+    Startup,
+    One(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Cpu,
     Memory(Ram),
-    Storage,
-    Overview(Ram, View),
+    Storage(Drives),
+    Overview(Ram, View, Drives),
 }
 
 /// One figure, as last read.
@@ -38,14 +52,14 @@ pub enum Reading<T> {
 }
 
 /// The latest figures.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Readings {
     /// Percent busy.
     pub cpu: Reading<f64>,
     pub memory: Reading<Memory>,
     pub pressure: Reading<Pressure>,
     pub swap_used: Reading<u64>,
-    pub disk_free: Reading<u64>,
+    pub volumes: Reading<Vec<Volume>>,
 }
 
 /// The accent: the top bar and the figure's name.
@@ -77,7 +91,7 @@ const METER_X: f64 = 16.0;
 const METER_LENGTH: f64 = 112.0;
 const GIB: f64 = 1_073_741_824.0;
 
-pub fn face(kind: Kind, readings: &Readings) -> String {
+pub fn face(kind: &Kind, readings: &Readings, page: usize) -> String {
     let mut svg = HEAD.to_owned();
     match kind {
         Kind::Cpu => {
@@ -98,8 +112,10 @@ pub fn face(kind: Kind, readings: &Readings) -> String {
             }
             below(&mut svg, readings.memory.map(Memory::percent), colour);
         }
-        Kind::Overview(ram, View::System) => overview(&mut svg, ram, readings),
-        Kind::Storage | Kind::Overview(_, View::Storage) => storage(&mut svg, readings),
+        Kind::Overview(ram, View::System, _) => overview(&mut svg, *ram, readings),
+        Kind::Storage(drives) | Kind::Overview(_, View::Storage, drives) => {
+            storage(&mut svg, drives, readings, page)
+        }
     }
     svg.push_str("</g></svg>");
     svg
@@ -175,11 +191,168 @@ fn overview(svg: &mut String, ram: Ram, readings: &Readings) {
     meter(svg, share, colour, 122.0, 8.0);
 }
 
-fn storage(svg: &mut String, readings: &Readings) {
+impl Drives {
+    fn includes(&self, volume: &Volume) -> bool {
+        match self {
+            Self::All => true,
+            Self::Local => volume.location != Location::Network,
+            Self::Network => volume.location == Location::Network,
+            Self::Startup => volume.location == Location::Startup,
+            // Compare against the inventory, never resolve a path supplied
+            // by a key. A bare name always means /Volumes/<name>.
+            Self::One(name) => {
+                let name = OsStr::new(name);
+                volume.mount.as_os_str() == name
+                    || (volume.mount.parent() == Some(Path::new("/Volumes"))
+                        && volume.mount.file_name() == Some(name))
+            }
+        }
+    }
+}
+
+fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) {
+    let volumes = match &readings.volumes {
+        Reading::Read(volumes) => volumes.as_slice(),
+        _ => &[],
+    };
+    let mut selected = volumes.iter().filter(|v| drives.includes(v));
+    if *drives == Drives::Startup {
+        let free = selected.next().and_then(|v| v.free);
+        startup(
+            svg,
+            readings,
+            free.map_or(Reading::Unavailable, Reading::Read),
+        );
+        return;
+    }
+    const ROWS: usize = 5;
+    let count = selected.clone().count();
+    let pages = count.div_ceil(ROWS).max(1);
+    let page = page % pages;
+    let mut heading = match drives {
+        Drives::Local => "LOCAL FREE",
+        Drives::Network => "NET FREE",
+        _ => "FREE",
+    }
+    .to_owned();
+    if pages > 1 {
+        heading.push_str(&format!(" {}/{}", page + 1, pages));
+    }
+    if count == 0 || (matches!(drives, Drives::One(_)) && count != 1) {
+        label(svg, &heading, ACCENT, 52.0);
+        let message =
+            if matches!(readings.volumes, Reading::Read(_)) && !matches!(drives, Drives::One(_)) {
+                "No drives"
+            } else {
+                "unavailable"
+            };
+        label(svg, message, MUTED, 88.0);
+        return;
+    }
+
+    let start = page * ROWS;
+    let rows = (count - start).min(ROWS);
+    label(svg, &heading, ACCENT, if rows == 1 { 35.0 } else { 25.0 });
+    let mut used = BTreeSet::new();
+    // Name the preceding pages too, so two shares never get the same
+    // abbreviation even if they are not on screen together.
+    for (i, volume) in selected.take(start + rows).enumerate() {
+        let name = volume_label(volume, &mut used);
+        if i < start {
+            continue;
+        }
+        let colour = if volume.location == Location::Network {
+            "#9ED5FF"
+        } else {
+            TEXT
+        };
+        let (value, unit) = space(volume.free);
+        if rows == 1 {
+            svg.push_str(&Line::new(vec![Span::new(&name, 1.0, colour)], 28.0).svg(72.0));
+            svg.push_str(&amount(&value, unit, 38.0).svg(116.0));
+        } else {
+            // Centre each row in its share of the space below the heading.
+            let y = 36.0 + ((i - start) as f64 + 0.5) * 104.0 / rows as f64;
+            let size = if rows == ROWS { 18.0 } else { 21.0 };
+            let left = Line::new(vec![Span::new(&name, 1.0, colour)], size);
+            let right = Line::new(
+                vec![Span::new(&value, 1.0, TEXT), Span::new(unit, 0.85, MUTED)],
+                size,
+            );
+            svg.push_str(&left.at(10.0, y, 59.0, "start"));
+            svg.push_str(&right.at(134.0, y, 61.0, "end"));
+        }
+    }
+}
+
+/// Short, XML-safe names in the key's font. Resolve collisions after
+/// shortening, including case differences and already-numbered names.
+fn volume_label(volume: &Volume, used: &mut BTreeSet<String>) -> String {
+    let mut name = String::new();
+    if volume.location != Location::Startup
+        && let Some(base) = volume.mount.file_name()
+    {
+        for ch in base
+            .to_string_lossy()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .take(6)
+        {
+            if name.chars().map(advance).sum::<f32>() + advance(ch) > 4.6 {
+                break;
+            }
+            name.push(ch);
+        }
+    }
+    if name.is_empty() {
+        name.push_str(match volume.location {
+            Location::Startup => "Mac",
+            Location::Local => "Disk",
+            Location::Network => "Net",
+        });
+    }
+    let mut candidate = name.clone();
+    let mut n = 1;
+    while !used.insert(candidate.to_ascii_lowercase()) {
+        n += 1;
+        let suffix = n.to_string();
+        while !name.is_empty()
+            && (name.len() + suffix.len() > 6
+                || name.chars().chain(suffix.chars()).map(advance).sum::<f32>() > 4.6)
+        {
+            name.pop();
+        }
+        candidate = format!("{name}{suffix}");
+    }
+    candidate
+}
+
+/// Decimal units. Keep the number to three characters so the unit fits
+/// beside the volume name, even for a multi-petabyte share.
+fn space(free: Option<u64>) -> (String, &'static str) {
+    let Some(bytes) = free else {
+        return ("--".into(), "");
+    };
+    let mut value = bytes as f64;
+    for unit in [" B", " KB", " MB", " GB", " TB", " PB", " EB"] {
+        if value < 999.5 {
+            let value = if unit != " B" && value < 9.95 {
+                format!("{value:.1}")
+            } else {
+                format!("{value:.0}")
+            };
+            return (value, unit);
+        }
+        value /= 1000.0;
+    }
+    ("--".into(), "")
+}
+
+fn startup(svg: &mut String, readings: &Readings, disk_free: Reading<u64>) {
     // macOS reports swap in binary units, disk capacity in decimal units.
     for (name, reading, unit, baseline) in [
         ("SWAP USED", readings.swap_used, 1024_u64, 31.0),
-        ("DISK FREE", readings.disk_free, 1000, 96.0),
+        ("DISK FREE", disk_free, 1000, 96.0),
     ] {
         label(svg, name, ACCENT, baseline);
         let line = match reading {
@@ -286,17 +459,21 @@ impl Line {
     /// The line centred on `baseline`, at its size or smaller so it fits in
     /// `WIDTH`.
     fn svg(&self, baseline: f64) -> String {
+        self.at(72.0, baseline, WIDTH, "middle")
+    }
+
+    fn at(&self, x: f64, baseline: f64, width: f32, anchor: &str) -> String {
         let ems: f32 = self
             .spans
             .iter()
             .map(|span| span.text.chars().map(advance).sum::<f32>() * span.scale)
             .sum();
-        let size = if ems * self.size > WIDTH {
-            WIDTH / ems
+        let size = if ems * self.size > width {
+            width / ems
         } else {
             self.size
         };
-        let mut svg = format!(r#"<text x="72" y="{baseline:.1}">"#);
+        let mut svg = format!(r#"<text x="{x}" y="{baseline:.1}" text-anchor="{anchor}">"#);
         for span in &self.spans {
             svg.push_str(&format!(
                 r#"<tspan font-size="{:.1}" fill="{}">{}</tspan>"#,
@@ -321,7 +498,9 @@ fn advance(ch: char) -> f32 {
         '!' => 0.34,
         '/' => 0.44,
         '-' => 0.47,
-        'M' => 1.05,
+        'M' | 'W' => 1.05,
+        'm' | 'w' => 0.98,
+        'i' | 'l' | 't' | 'r' | 'f' => 0.45,
         '0'..='9' => 0.68,
         'a'..='z' => 0.64,
         'B' | 'E' | 'P' | 'S' | 'Y' | 'T' => 0.7,
@@ -333,6 +512,18 @@ fn advance(ch: char) -> f32 {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    fn face(kind: Kind, readings: &Readings) -> String {
+        super::face(&kind, readings, 0)
+    }
+
+    fn startup(free: u64) -> Reading<Vec<Volume>> {
+        Reading::Read(vec![Volume {
+            location: Location::Startup,
+            mount: "/System/Volumes/Data".into(),
+            free: Some(free),
+        }])
+    }
 
     /// One text of a face, as BareDeck lays it out.
     struct Shown {
@@ -415,7 +606,7 @@ pub mod tests {
             readings.pressure = pressure;
             for (kind, expected) in [
                 (
-                    Kind::Overview(Ram::Gb, View::System),
+                    Kind::Overview(Ram::Gb, View::System, Drives::All),
                     format!("CPU 20% RAM{cue} 72/96 GB"),
                 ),
                 (Kind::Memory(Ram::Percent), format!("MEMORY{cue} 75%")),
@@ -441,7 +632,7 @@ pub mod tests {
         assert_eq!(face(Kind::Cpu), "CPU 23%");
         assert_eq!(face(Kind::Memory(Ram::Gb)), "MEMORY 23.5 GB of 64 GB");
         assert_eq!(
-            face(Kind::Overview(Ram::Gb, View::System)),
+            face(Kind::Overview(Ram::Gb, View::System, Drives::All)),
             "CPU 23% RAM 24/64 GB"
         );
     }
@@ -452,7 +643,10 @@ pub mod tests {
         let warming = readings(Reading::Waiting, memory(8 * GB, 16 * GB));
         assert_eq!(read(&face(Kind::Cpu, &warming)), "CPU --");
         assert_eq!(
-            read(&face(Kind::Overview(Ram::Gb, View::System), &warming)),
+            read(&face(
+                Kind::Overview(Ram::Gb, View::System, Drives::All),
+                &warming
+            )),
             "CPU -- RAM 8/16 GB"
         );
         assert_eq!(
@@ -470,7 +664,10 @@ pub mod tests {
             "MEMORY -- unavailable"
         );
         assert_eq!(
-            read(&face(Kind::Overview(Ram::Gb, View::System), &broken)),
+            read(&face(
+                Kind::Overview(Ram::Gb, View::System, Drives::All),
+                &broken
+            )),
             "CPU -- RAM --"
         );
     }
@@ -489,6 +686,67 @@ pub mod tests {
         assert_eq!(shown(GB * 9994 / 100, 128 * GB), "MEMORY 99.9 GB of 128 GB");
     }
 
+    #[test]
+    fn five_volumes_keep_distinct_labels_and_legible_amounts_on_the_same_key() {
+        let volumes = [
+            ("/System/Volumes/Data", Location::Startup, Some(0)),
+            ("/Volumes/Studio", Location::Local, Some(999_000_000_000)),
+            (
+                "/Volumes/WWWWWWWW & <>",
+                Location::Network,
+                Some(999_000_000_000),
+            ),
+            (
+                "/Volumes/WWWWWWWW with a long suffix",
+                Location::Network,
+                Some(u64::MAX),
+            ),
+            ("/Volumes/🎛️<>&gy", Location::Network, None),
+        ]
+        .map(|(mount, location, free)| Volume {
+            mount: mount.into(),
+            location,
+            free,
+        });
+        let readings = Readings {
+            volumes: Reading::Read(volumes.into()),
+            ..Default::default()
+        };
+        let svg = face(Kind::Storage(Drives::All), &readings);
+        let text = texts(&svg);
+        assert_eq!(text[0].text, "FREE");
+        assert_eq!(text.len(), 11);
+        let mut names = BTreeSet::new();
+        let mut bottom = text[0].bounds.bottom();
+        let (rows, _) = text[1..].as_chunks::<2>();
+        for (row, expected) in rows.iter().zip(["0 B", "999 GB", "999 GB", "18 EB", "--"]) {
+            let [name, amount] = row;
+            assert!(names.insert(name.text.to_lowercase()));
+            assert_eq!(amount.text, expected);
+            assert!(name.bounds.right() < amount.bounds.left());
+            for item in row {
+                assert!(
+                    item.bounds.left() >= 10.0 && item.bounds.right() <= 134.0,
+                    "{} at {:?}",
+                    item.text,
+                    item.bounds
+                );
+                assert!(
+                    item.size >= 12.0
+                        && item.bounds.top() > bottom
+                        && item.bounds.bottom() <= 134.0
+                );
+            }
+            bottom = name.bounds.bottom().max(amount.bounds.bottom());
+        }
+        let mut none = readings;
+        none.volumes = Reading::Read(Vec::new());
+        assert_eq!(
+            read(&face(Kind::Storage(Drives::Network), &none)),
+            "NET FREE No drives"
+        );
+    }
+
     /// No text runs off the key or is too small to read, whatever the
     /// figures.
     #[test]
@@ -498,13 +756,13 @@ pub mod tests {
             Readings {
                 pressure: Reading::Read(Pressure::Critical),
                 swap_used: Reading::Read(1023 << 20),
-                disk_free: Reading::Read(15_500_000_000_000),
+                volumes: startup(15_500_000_000_000),
                 ..readings(Reading::Read(100.0), memory(511 * GB + GB / 2, 512 * GB))
             },
             Readings {
                 pressure: Reading::Read(Pressure::Warning),
                 swap_used: Reading::Read(0),
-                disk_free: Reading::Read(91_000_000_000),
+                volumes: startup(91_000_000_000),
                 ..readings(Reading::Read(23.0), memory(74 * GB, 96 * GB))
             },
             readings(Reading::Read(0.0), memory(GB / 10, 8 * GB)),
@@ -517,9 +775,9 @@ pub mod tests {
                 Kind::Cpu,
                 Kind::Memory(Ram::Gb),
                 Kind::Memory(Ram::Percent),
-                Kind::Overview(Ram::Gb, View::System),
-                Kind::Overview(Ram::Percent, View::System),
-                Kind::Overview(Ram::Gb, View::Storage),
+                Kind::Overview(Ram::Gb, View::System, Drives::All),
+                Kind::Overview(Ram::Percent, View::System, Drives::All),
+                Kind::Overview(Ram::Gb, View::Storage, Drives::Startup),
             ] {
                 let svg = face(kind, &readings);
                 for Shown { text, bounds, size } in texts(&svg) {

@@ -717,11 +717,15 @@ without a window or menu bar. No setup or account is needed.
 |---|---|---|
 | CPU | `com.divmode.system-monitor.cpu` | CPU in use across all cores, from 0% to 100% |
 | Memory | `com.divmode.system-monitor.memory` | RAM used and macOS memory pressure |
-| Swap + Disk | `com.divmode.system-monitor.storage` | Swap used and free space on the startup disk |
-| Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. Press to see swap used and free startup disk space, then press again to return |
+| Storage | `com.divmode.system-monitor.storage` | Free space on mounted drives. Press to cycle through drive views |
+| Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. Press to switch to the selected storage view and back |
 
-To keep storage visible, drag **Swap + Disk** onto a key. Pressing it leaves
-the display on storage. Only **Overview** switches views.
+Drag **Storage** onto a key to see the startup data volume (**Mac**), other
+physical volumes and mounted network shares together. Network names are
+blue. Each row shows the space available on that volume in decimal units.
+Two rows can share the same underlying space, so there is no total. Names
+are shortened to fit and numbered when they would look alike. More than
+five rows rotate through numbered pages every five seconds.
 
 On **Overview** and **Memory**, the RAM bar's length shows the share in use.
 Its colour shows the pressure macOS reports. Green means normal, amber with
@@ -733,19 +737,41 @@ Open **Settings → System Monitor** to change the options for each assigned
 key. You can also select the key in the deck grid. Both places edit the
 same settings.
 
+On **Storage** and **Overview**, choose **Drives** for that key.
+
+| Drives | `drives` in the key's settings | What it shows |
+|---|---|---|
+| All (default) | `"all"` | Local and network volumes together |
+| Local | `"local"` | Startup and other mounted physical drives |
+| Network | `"network"` | Mounted network shares |
+| Startup + swap | `"startup"` | Startup disk free space and swap used, as on the former Swap + Disk key |
+| One volume | `"one"` | Just the mount named in **Volume** |
+
+For **One volume**, select the key on the deck and enter its exact mount
+name under `/Volumes` or its absolute local mount path in **Volume**.
+For example, `settings = { drives = "one", volume = "Archive" }` selects
+`/Volumes/Archive`. The key shows **unavailable** while the mount is
+missing. It never connects to a server or opens the path you type.
+
+A press on **Storage** cycles through All, Local, Network and Startup + swap,
+and back through One volume if configured. Presses affect only that key and
+leave the saved settings unchanged, even on a read-only deck.
+
 On **Memory** and **Overview**, set **RAM display** to **Used / total GB**
 (the default) or **Percent**. On **Overview**, set **Initial view** to
-**CPU + RAM** or **Swap + Disk**. Presses affect only that Overview key and
-leave its saved view unchanged. In `deck.toml`, the equivalent
+**CPU + RAM** or **Storage**. In `deck.toml`, the equivalent
 key settings are `ram = "gb"` or `"percent"` and, for Overview, `view = "system"`
 (the default) or `"storage"`.
 
 RAM includes app, wired and compressed memory and excludes cached files
-and purgeable pages. RAM and swap use 2³⁰ bytes per GB. Disk space is
-available space on the startup data volume, in decimal units.
-The keys share one reading per second for each visible figure. CPU needs
-two readings, so the first percentage takes up to a second. Removing the
-last System Monitor key stops the plugin.
+and purgeable pages. RAM and swap use 2³⁰ bytes per GB.
+The keys share one reading per second for each visible figure. While storage
+is visible the plugin checks the mount list every second, skipping system
+mounts, helpers and disk images. It reads the startup disk directly and
+uses macOS's cached space figures for other volumes so that a disconnected
+share cannot stall the keys. Cached figures can lag until macOS refreshes
+them. CPU needs two readings, so the first percentage takes up to a second.
+Removing the last System Monitor key stops the plugin.
 
 Before pressure and storage were added, the release build used 2.6 MiB
 of memory and 9.9 ms of CPU time in 63 seconds with all three actions on

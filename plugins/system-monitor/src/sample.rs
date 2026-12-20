@@ -218,23 +218,6 @@ impl System {
         let swap: libc::xsw_usage = unsafe { sysctl(c"vm.swapusage") }?;
         Ok(swap.xsu_used)
     }
-
-    #[expect(unsafe_code, reason = "disk space comes from statfs")]
-    pub fn disk_free() -> Result<u64, String> {
-        let mut info = MaybeUninit::<libc::statfs>::zeroed();
-        // SAFETY: a NUL-terminated path and writable storage for one statfs.
-        if unsafe { libc::statfs(c"/System/Volumes/Data".as_ptr(), info.as_mut_ptr()) } != 0 {
-            return Err(format!(
-                "statfs for the data volume: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: statfs succeeded and filled this integer and byte array struct.
-        let info = unsafe { info.assume_init() };
-        info.f_bavail
-            .checked_mul(u64::from(info.f_bsize))
-            .ok_or_else(|| "Data volume free space overflowed".to_owned())
-    }
 }
 
 /// The page size the kernel counts in, as `vm_stat` and Activity Monitor
@@ -360,10 +343,14 @@ mod tests {
         let memory = system.memory().unwrap();
         assert!(memory.total >= 1 << 30, "{memory:?}");
         assert!(memory.used > 0 && memory.used <= memory.total, "{memory:?}");
-        let pressure = System::pressure().unwrap();
-        let swap = System::swap_used().unwrap();
-        let disk = System::disk_free().unwrap();
-        println!("{memory:?}, pressure {pressure:?}, swap used {swap}, disk free {disk}");
+        System::pressure().unwrap();
+        System::swap_used().unwrap();
+        let volumes = System::volumes().unwrap();
+        assert!(
+            volumes
+                .iter()
+                .any(|v| v.location == crate::volume::Location::Startup && v.free.is_some())
+        );
         let first = system.ticks().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
         let busy = system.ticks().unwrap().busy_since(first).unwrap();
