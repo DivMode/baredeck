@@ -1,6 +1,28 @@
 {
   "plugin": [],
   "actions": {
+    "com.divmode.system-monitor.storage": [
+      {
+        "name": "drives",
+        "label": "Drives",
+        "type": "choice",
+        "default": "all",
+        "options": [
+          { "value": "all", "label": "All" },
+          { "value": "local", "label": "Local" },
+          { "value": "network", "label": "Network" },
+          { "value": "startup", "label": "Startup + swap" },
+          { "value": "one", "label": "One volume" }
+        ]
+      },
+      {
+        "name": "volume",
+        "label": "Volume",
+        "type": "text",
+        "placeholder": "Archive or /Volumes/Archive",
+        "help": "For One volume, enter the exact name under /Volumes or a local mount path."
+      }
+    ],
     "com.divmode.system-monitor.overview": [
       {
         "name": "view",
@@ -9,7 +31,7 @@
         "default": "system",
         "options": [
           { "value": "system", "label": "CPU + RAM" },
-          { "value": "storage", "label": "Swap + Disk" }
+          { "value": "storage", "label": "Storage" }
         ],
         "help": "Press the key to switch views. The RAM meter colour shows macOS memory pressure."
       },
@@ -22,6 +44,26 @@
           { "value": "gb", "label": "Used / total GB" },
           { "value": "percent", "label": "Percent" }
         ]
+      },
+      {
+        "name": "drives",
+        "label": "Drives",
+        "type": "choice",
+        "default": "all",
+        "options": [
+          { "value": "all", "label": "All" },
+          { "value": "local", "label": "Local" },
+          { "value": "network", "label": "Network" },
+          { "value": "startup", "label": "Startup + swap" },
+          { "value": "one", "label": "One volume" }
+        ]
+      },
+      {
+        "name": "volume",
+        "label": "Volume",
+        "type": "text",
+        "placeholder": "Archive or /Volumes/Archive",
+        "help": "For One volume, enter the exact name under /Volumes or a local mount path."
       }
     ],
     "com.divmode.system-monitor.memory": [

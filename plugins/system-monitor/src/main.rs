@@ -9,6 +9,8 @@ mod face;
 mod monitor;
 #[cfg(target_os = "macos")]
 mod sample;
+#[cfg(target_os = "macos")]
+mod volume;
 
 use std::process::ExitCode;
 
@@ -43,7 +45,7 @@ mod actions {
     use tokio::sync::mpsc::UnboundedSender;
 
     use crate::{
-        face::{Kind, Ram, View},
+        face::{Drives, Kind, Ram, View},
         monitor::{self, Event},
         sample::System,
     };
@@ -113,8 +115,8 @@ mod actions {
 
     impl Shown for Storage {
         const UUID: &'static str = "com.divmode.system-monitor.storage";
-        fn kind(_: &Value) -> Kind {
-            Kind::Storage
+        fn kind(settings: &Value) -> Kind {
+            Kind::Storage(drives(settings))
         }
     }
 
@@ -126,7 +128,17 @@ mod actions {
             } else {
                 View::System
             };
-            Kind::Overview(ram(settings), view)
+            Kind::Overview(ram(settings), view, drives(settings))
+        }
+    }
+
+    fn drives(settings: &Value) -> Drives {
+        match settings["drives"].as_str() {
+            Some("local") => Drives::Local,
+            Some("network") => Drives::Network,
+            Some("startup") => Drives::Startup,
+            Some("one") => Drives::One(settings["volume"].as_str().unwrap_or_default().into()),
+            _ => Drives::All,
         }
     }
 
@@ -143,20 +155,26 @@ mod actions {
         let defaults = serde_json::json!({});
         assert_eq!(
             Overview::kind(&defaults),
-            Kind::Overview(Ram::Gb, View::System)
+            Kind::Overview(Ram::Gb, View::System, Drives::All)
         );
         assert_eq!(Memory::kind(&defaults), Kind::Memory(Ram::Gb));
-        assert_eq!(Storage::kind(&defaults), Kind::Storage);
+        assert_eq!(Storage::kind(&defaults), Kind::Storage(Drives::All));
         let percent = serde_json::json!({"ram":"percent"});
         assert_eq!(Memory::kind(&percent), Kind::Memory(Ram::Percent));
         assert_eq!(
             Overview::kind(&percent),
-            Kind::Overview(Ram::Percent, View::System)
+            Kind::Overview(Ram::Percent, View::System, Drives::All)
         );
-        let storage = serde_json::json!({"view":"storage","ram":"percent"});
+        let storage = serde_json::json!({"view":"storage","ram":"percent","drives":"network"});
         assert_eq!(
             Overview::kind(&storage),
-            Kind::Overview(Ram::Percent, View::Storage)
+            Kind::Overview(Ram::Percent, View::Storage, Drives::Network)
+        );
+        assert_eq!(Storage::kind(&storage), Kind::Storage(Drives::Network));
+        let pin = serde_json::json!({"drives":"one","volume":"Archive"});
+        assert_eq!(
+            Storage::kind(&pin),
+            Kind::Storage(Drives::One("Archive".into()))
         );
     }
 

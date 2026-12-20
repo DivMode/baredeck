@@ -31,8 +31,8 @@
     },
     {
       "UUID": "com.divmode.system-monitor.storage",
-      "Name": "Swap + Disk",
-      "Tooltip": "Swap used and free space on this Mac's startup disk",
+      "Name": "Storage",
+      "Tooltip": "Free space on mounted drives. Press to cycle through views, including startup disk and swap.",
       "Icon": "imgs/plugin",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plugin" }]
@@ -40,7 +40,7 @@
     {
       "UUID": "com.divmode.system-monitor.overview",
       "Name": "Overview",
-      "Tooltip": "CPU, RAM and memory pressure. Press to switch to swap used and free disk space.",
+      "Tooltip": "Press to switch between CPU, RAM and memory pressure and the selected storage view.",
       "Icon": "imgs/plugin",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plugin" }]

@@ -2260,11 +2260,24 @@ mod tests {
         assert!(matches!(&wanted.keys[8], Key::Plugin { action, .. }
             if action == "com.divmode.system-monitor.storage"));
         click("settings of com.divmode.system-monitor", cx);
-        click("field key 1.view=Swap + Disk", cx);
+        click("field key 1.view=Storage", cx);
+        click("field key 1.drives=Network", cx);
         click("field key 15.ram=Percent", cx);
         click("field key 10.ram=Percent", cx);
+        click("done", cx);
+        click("action key 9", cx);
+        click("settings", cx);
+        click("field key 9.drives=One volume", cx);
+        click("settings key 9", cx);
+        click("field key 9.volume", cx);
+        cx.simulate_input("Archive");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
         for (index, name, value) in [
             (0, "view", "storage"),
+            (0, "drives", "network"),
+            (8, "drives", "one"),
+            (8, "volume", "Archive"),
             (14, "ram", "percent"),
             (9, "ram", "percent"),
         ] {
@@ -2280,7 +2293,6 @@ mod tests {
 
         // Even at minimum height a later key with the same action opens
         // with its own controls in view. The heading returns to that key.
-        click("done", cx);
         cx.simulate_resize(gpui::size(px(1060.), px(760.)));
         click("key 15", cx);
         let before = fs::read(&path).expect("assigned deck");
