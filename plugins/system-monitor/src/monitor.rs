@@ -645,8 +645,8 @@ mod tests {
             ]
         );
         for expected in [
-            "LOCAL FREE Mac 95 GB",
-            "NET FREE Team 1.2 TB",
+            "LOCAL Mac 95 GB",
+            "NET Team 1.2 TB",
             "SWAP USED 0.0 GB DISK FREE 95.0 GB",
             "FREE 1/2 Mac 95 GB",
         ] {

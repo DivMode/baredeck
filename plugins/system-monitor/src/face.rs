@@ -232,16 +232,20 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
     let count = selected.clone().count();
     let pages = count.max(1);
     let page = page % pages;
-    // With a page count, the filter's name alone keeps the heading at the
-    // label size.
-    let heading = match (drives, pages) {
-        (Drives::Local, 1) => "LOCAL FREE".to_owned(),
-        (Drives::Network, 1) => "NET FREE".to_owned(),
-        (_, 1) => "FREE".to_owned(),
-        (Drives::Local, _) => format!("LOCAL {}/{pages}", page + 1),
-        (Drives::Network, _) => format!("NET {}/{pages}", page + 1),
-        _ => format!("FREE {}/{pages}", page + 1),
-    };
+    // Keep the heading at the label size: "LOCAL FREE" or "LOCAL 10/10"
+    // would shrink it. From ten pages, only the page number is shown.
+    let mut heading = match drives {
+        Drives::Local => "LOCAL",
+        Drives::Network => "NET",
+        _ => "FREE",
+    }
+    .to_owned();
+    if pages > 1 {
+        heading.push_str(&format!(" {}", page + 1));
+        if pages < 10 {
+            heading.push_str(&format!("/{pages}"));
+        }
+    }
     if count == 0 || (matches!(drives, Drives::One(_)) && count != 1) {
         label(svg, &heading, ACCENT, 52.0);
         let message =
@@ -318,8 +322,8 @@ fn volume_label(volume: &Volume, used: &mut BTreeSet<String>, ems: f32) -> Strin
     candidate
 }
 
-/// Decimal units. Keep the number to three characters so the unit fits
-/// beside the volume name, even for a multi-petabyte share.
+/// Decimal units. Keep the number to three characters so the amount stays
+/// at full size, even for a multi-petabyte share.
 fn space(free: Option<u64>) -> (String, &'static str) {
     let Some(bytes) = free else {
         return ("--".into(), "");
@@ -720,6 +724,7 @@ pub mod tests {
             assert!(heading.bounds.bottom() < name.bounds.top());
             assert!(name.bounds.bottom() < amount.bounds.top());
             for item in [heading, name, amount] {
+                assert!(item.size >= 18.0, "{} at size {}", item.text, item.size);
                 assert!(
                     item.bounds.left() >= 10.0
                         && item.bounds.right() <= 134.0
@@ -739,7 +744,7 @@ pub mod tests {
         none.volumes = Reading::Read(Vec::new());
         assert_eq!(
             read(&face(Kind::Storage(Drives::Network), &none)),
-            "NET FREE No drives"
+            "NET No drives"
         );
     }
 
@@ -779,20 +784,44 @@ pub mod tests {
             volumes: Reading::Read(volumes.into()),
             ..Default::default()
         };
+        let legible = |drives: &Drives, readings: &Readings, page| {
+            let svg = super::face(&Kind::Storage(drives.clone()), readings, page);
+            for Shown { text, bounds, size } in texts(&svg) {
+                assert!(
+                    size >= 18.0,
+                    "{drives:?} page {page}: {text:?} at size {size}"
+                );
+                assert!(
+                    bounds.left() >= 10.0 && bounds.right() <= 134.0,
+                    "{drives:?} page {page}: {text:?} at {bounds:?}"
+                );
+            }
+        };
         for drives in [Drives::All, Drives::Local, Drives::Network] {
             for page in 0..5 {
-                let svg = super::face(&Kind::Storage(drives.clone()), &readings, page);
-                for Shown { text, bounds, size } in texts(&svg) {
-                    assert!(
-                        size >= 18.0,
-                        "{drives:?} page {page}: {text:?} at size {size}"
-                    );
-                    assert!(
-                        bounds.left() >= 10.0 && bounds.right() <= 134.0,
-                        "{drives:?} page {page}: {text:?} at {bounds:?}"
-                    );
-                }
+                legible(&drives, &readings, page);
             }
+        }
+        // Local headings with only the startup volume, and with ten pages.
+        let alone = Readings {
+            volumes: startup(400_000_000_000),
+            ..Default::default()
+        };
+        legible(&Drives::Local, &alone, 0);
+        let disks = Readings {
+            volumes: Reading::Read(
+                (0..10)
+                    .map(|i| Volume {
+                        location: Location::Local,
+                        mount: format!("/Volumes/Disk{i}").into(),
+                        free: Some(999_000_000_000),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        for page in 0..10 {
+            legible(&Drives::Local, &disks, page);
         }
     }
 
