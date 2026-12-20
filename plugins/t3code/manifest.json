@@ -55,7 +55,7 @@
     {
       "UUID": "com.divmode.t3code.weekly",
       "Name": "Usage limits",
-      "Tooltip": "Usage left for Codex, Claude or Gemini. By default, shows the weekly reset date and each local reset time at 0%. Press to refresh.",
+      "Tooltip": "Usage left for Codex, Claude or Gemini. By default, shows the weekly reset date and counts down to a reset at 0%, the weekly one only on its reset day. Press to refresh.",
       "Icon": "imgs/weekly",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/weekly" }]
