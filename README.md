@@ -917,7 +917,7 @@ connects to T3 Code only while one of its keys is on the deck.
 | `com.divmode.t3code.unseen` | How many finished threads you have not looked at yet, and the newest one's title. Press to open it in T3 Code. |
 | `com.divmode.t3code.urgent` | The thread that needs you most: an approval, a question, a failure or a finished run, blinking while it waits on you. Press to open it in T3 Code. |
 | `com.divmode.t3code.overview` | Working, needs, new and failed thread counts on one key; the needs quadrant blinks while any thread waits on you. |
-| `com.divmode.t3code.weekly` | Usage left, the weekly reset date and local reset times at 0% by default. Use `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models). Press to refresh the limits ([Usage limit keys](#usage-limit-keys)). |
+| `com.divmode.t3code.weekly` | Usage left and the weekly reset date by default, with a countdown at 0% (the weekly countdown only on its reset day). Use `settings = { provider = "codex" }` (the default), `"claudeAgent"`, or `"antigravity"` (its Gemini models). Press to refresh the limits ([Usage limit keys](#usage-limit-keys)). |
 | `com.divmode.t3code.new` | Starts a new thread in the selected thread's project (or a scratch project when there is none) and opens it in T3 Code ([T3 Code controls](#t3-code-controls)). |
 | `com.divmode.t3code.model` | Shows and cycles the selected thread's model. |
 | `com.divmode.t3code.effort` | Shows and cycles the selected thread's effort, including Claude's Ultrathink when offered. |
