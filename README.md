@@ -723,11 +723,13 @@ without a window or menu bar. No setup or account is needed.
 | Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. Press to switch to the selected storage view and back |
 
 Drag **Storage** onto a key to see the startup data volume (**Mac**), other
-physical volumes and mounted network shares together. Network names are
-blue. Each row shows the space available on that volume in decimal units.
-Two rows can share the same underlying space, so there is no total. Names
-are shortened to fit and numbered when they would look alike. More than
-five rows rotate through numbered pages every five seconds.
+physical volumes and mounted network shares. The key shows one volume at a
+time, at the same text size as the other keys, and moves to the next every
+five seconds; the heading counts the pages, as in **FREE 2/5**. Network
+names are blue. Each page shows the space available on that volume in
+decimal units. Two volumes can share the same underlying space, so there is
+no total. Names are shortened to fit and numbered when they would look
+alike.
 
 On **Overview** and **Memory**, the RAM bar's length shows the share in use.
 Its colour shows the pressure macOS reports. Green means normal, amber with
