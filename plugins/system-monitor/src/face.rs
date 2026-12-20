@@ -86,6 +86,8 @@ const HEAD: &str = concat!(
 
 /// The widest a line may be: the panel less a margin either side.
 const WIDTH: f32 = 124.0;
+/// Six pixels on the physical key.
+const MIN_FONT: f32 = 12.0;
 /// The meters' left edge and length.
 const METER_X: f64 = 16.0;
 const METER_LENGTH: f64 = 112.0;
@@ -254,10 +256,17 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
     let rows = (count - start).min(ROWS);
     label(svg, &heading, ACCENT, if rows == 1 { 35.0 } else { 25.0 });
     let mut used = BTreeSet::new();
+    // Reserve 49 units for a three-digit amount and its unit, plus a
+    // four-unit gap. A pinned volume has the whole line to itself.
+    let name_width = if count == 1 {
+        WIDTH
+    } else {
+        WIDTH - 49.0 - 4.0
+    };
     // Name the preceding pages too, so two shares never get the same
     // abbreviation even if they are not on screen together.
     for (i, volume) in selected.take(start + rows).enumerate() {
-        let name = volume_label(volume, &mut used);
+        let name = volume_label(volume, &mut used, name_width);
         if i < start {
             continue;
         }
@@ -279,16 +288,18 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
                 vec![Span::new(&value, 1.0, TEXT), Span::new(unit, 0.85, MUTED)],
                 size,
             );
-            svg.push_str(&left.at(10.0, y, 59.0, "start"));
-            svg.push_str(&right.at(134.0, y, 61.0, "end"));
+            let width = (name.chars().map(advance).sum::<f32>() * MIN_FONT).max(59.0);
+            svg.push_str(&left.at(10.0, y, width, "start"));
+            svg.push_str(&right.at(134.0, y, WIDTH - width - 4.0, "end"));
         }
     }
 }
 
 /// Short, XML-safe names in the key's font. Resolve collisions after
 /// shortening, including case differences and already-numbered names.
-fn volume_label(volume: &Volume, used: &mut BTreeSet<String>) -> String {
+fn volume_label(volume: &Volume, used: &mut BTreeSet<String>, width: f32) -> String {
     let mut name = String::new();
+    let mut remaining = width / MIN_FONT;
     if volume.location != Location::Startup
         && let Some(base) = volume.mount.file_name()
     {
@@ -296,11 +307,11 @@ fn volume_label(volume: &Volume, used: &mut BTreeSet<String>) -> String {
             .to_string_lossy()
             .chars()
             .filter(char::is_ascii_alphanumeric)
-            .take(6)
         {
-            if name.chars().map(advance).sum::<f32>() + advance(ch) > 4.6 {
+            if advance(ch) > remaining {
                 break;
             }
+            remaining -= advance(ch);
             name.push(ch);
         }
     }
@@ -316,11 +327,11 @@ fn volume_label(volume: &Volume, used: &mut BTreeSet<String>) -> String {
     while !used.insert(candidate.to_ascii_lowercase()) {
         n += 1;
         let suffix = n.to_string();
-        while !name.is_empty()
-            && (name.len() + suffix.len() > 6
-                || name.chars().chain(suffix.chars()).map(advance).sum::<f32>() > 4.6)
+        let needed = suffix.chars().map(advance).sum::<f32>();
+        while needed > remaining
+            && let Some(ch) = name.pop()
         {
-            name.pop();
+            remaining += advance(ch);
         }
         candidate = format!("{name}{suffix}");
     }
@@ -477,9 +488,7 @@ impl Line {
         for span in &self.spans {
             svg.push_str(&format!(
                 r#"<tspan font-size="{:.1}" fill="{}">{}</tspan>"#,
-                // Even alongside two four-digit RAM counts, keep the unit
-                // at least six pixels tall on a 72-pixel key.
-                (size * span.scale).max(12.0),
+                (size * span.scale).max(MIN_FONT),
                 span.colour,
                 span.text
             ));
@@ -690,7 +699,7 @@ pub mod tests {
     fn five_volumes_keep_distinct_labels_and_legible_amounts_on_the_same_key() {
         let volumes = [
             ("/System/Volumes/Data", Location::Startup, Some(0)),
-            ("/Volumes/Studio", Location::Local, Some(999_000_000_000)),
+            ("/Volumes/workbooks", Location::Local, Some(999_000_000_000)),
             (
                 "/Volumes/WWWWWWWW & <>",
                 Location::Network,
@@ -715,6 +724,7 @@ pub mod tests {
         let svg = face(Kind::Storage(Drives::All), &readings);
         let text = texts(&svg);
         assert_eq!(text[0].text, "FREE");
+        assert_eq!(text[3].text, "workbooks");
         assert_eq!(text.len(), 11);
         let mut names = BTreeSet::new();
         let mut bottom = text[0].bounds.bottom();
