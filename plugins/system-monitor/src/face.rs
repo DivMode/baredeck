@@ -757,6 +757,40 @@ pub mod tests {
         );
     }
 
+    /// Five mounts must not shrink the Storage key's text below the size
+    /// of every other face's headings: 9 pixels on the physical key.
+    #[test]
+    fn many_volumes_keep_storage_text_as_large_as_other_faces() {
+        let volumes = [
+            ("/System/Volumes/Data", Location::Startup, Some(400_000_000_000)),
+            ("/Volumes/Archive", Location::Local, Some(1_800_000_000_000)),
+            ("/Volumes/media", Location::Network, Some(12_000_000_000_000)),
+            ("/Volumes/backups", Location::Network, Some(3_100_000_000_000)),
+            ("/Volumes/projects", Location::Network, Some(640_000_000_000)),
+        ]
+        .map(|(mount, location, free)| Volume {
+            mount: mount.into(),
+            location,
+            free,
+        });
+        let readings = Readings {
+            volumes: Reading::Read(volumes.into()),
+            ..Default::default()
+        };
+        for drives in [Drives::All, Drives::Local, Drives::Network] {
+            for page in 0..5 {
+                let svg = super::face(&Kind::Storage(drives.clone()), &readings, page);
+                for Shown { text, bounds, size } in texts(&svg) {
+                    assert!(size >= 18.0, "{drives:?} page {page}: {text:?} at size {size}");
+                    assert!(
+                        bounds.left() >= 10.0 && bounds.right() <= 134.0,
+                        "{drives:?} page {page}: {text:?} at {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// No text runs off the key or is too small to read, whatever the
     /// figures.
     #[test]
