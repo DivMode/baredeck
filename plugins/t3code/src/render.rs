@@ -15,7 +15,7 @@ use skrifa::{
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
-use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, Windows};
+use crate::state::{Attention, Count, Face, Offline, Provider, Trouble, WindowFace, Windows};
 
 /// BareDeck's one font, the core's own copy.
 const INTER: &[u8] = include_bytes!("../../../assets/Inter-Bold.ttf");
@@ -263,7 +263,7 @@ impl Renderer {
 
     /// Each reported window has its own percentage and reset. The fresh
     /// window with less left binds (weekly on a tie).
-    fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows<String>>) {
+    fn limits(&self, tile: &mut Pixmap, provider: Provider, windows: Option<&Windows<WindowFace>>) {
         let accent = brand(provider);
         self.panel(tile, accent, Flash::Steady);
         let both = windows.is_some_and(|w| w.five_hour.is_some() && w.weekly.is_some());
@@ -552,7 +552,6 @@ mod tests {
 
     use super::*;
     use crate::controls::{Badge, ControlFace, Cue, Icon, ReviewFace, ULTRATHINK_COLORS};
-    use crate::state::Weekly;
 
     /// A control face: `icon` and `label`, with nothing else shown.
     fn control(icon: Icon, label: &str) -> ControlFace {
@@ -749,7 +748,7 @@ mod tests {
     /// The core's `render.rs` tests hold the same list.
     fn goldens() -> Vec<(&'static str, Face)> {
         let weekly = |left, date: Option<&str>, time: Option<&str>, stale| {
-            Some(Weekly {
+            Some(WindowFace {
                 left,
                 reset_date: date.map(str::to_owned),
                 reset_time: time.map(str::to_owned),
@@ -924,6 +923,20 @@ mod tests {
                         weekly(40, None, None, false),
                         weekly(0, Some("Dec 14"), Some("23:41:38"), false),
                     ),
+                ),
+            ),
+            (
+                "limits-gemini-before-reset-day",
+                Face::Limits(
+                    Provider::Antigravity,
+                    limits(None, weekly(0, Some("Dec 21"), None, false)),
+                ),
+            ),
+            (
+                "limits-gemini-countdown",
+                Face::Limits(
+                    Provider::Antigravity,
+                    limits(None, weekly(0, Some("Dec 21"), Some("23h 41m"), false)),
                 ),
             ),
             (

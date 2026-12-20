@@ -79,35 +79,43 @@ pub struct Target {
     pub waiting: bool,
 }
 
-/// One pooled usage window. The shared view keeps local clock components,
-/// each key's face keeps only the text it shows.
+/// A pooled window keeps the reset instant shared by all the keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reading {
+    pub left: u8,
+    pub reset: Option<Stamp>,
+    pub stale: bool,
+}
+
+/// A face compares only what the key actually displays.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Weekly<T = TimeOfDay> {
+pub struct WindowFace {
     pub left: u8,
     pub reset_date: Option<String>,
-    pub reset_time: Option<T>,
+    pub reset_time: Option<String>,
     pub stale: bool,
 }
 
 /// The windows the provider actually reports.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Windows<T = TimeOfDay> {
-    pub five_hour: Option<Weekly<T>>,
-    pub weekly: Option<Weekly<T>>,
+pub struct Windows<T = Reading> {
+    pub five_hour: Option<T>,
+    pub weekly: Option<T>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Visibility {
     AtZero,
+    ResetDay,
     Always,
     Never,
 }
 
 impl Visibility {
-    fn shows(self, window: &Weekly) -> bool {
+    fn qualifies(self, window: &Reading) -> bool {
         match self {
-            Self::AtZero => !window.stale && window.left == 0,
+            Self::AtZero | Self::ResetDay => !window.stale && window.left == 0,
             Self::Always => true,
             Self::Never => false,
         }
@@ -116,6 +124,8 @@ impl Visibility {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 enum Clock {
+    #[serde(rename = "countdown")]
+    Countdown,
     #[serde(rename = "24h")]
     Hour24,
     #[serde(rename = "12h")]
@@ -123,18 +133,46 @@ enum Clock {
 }
 
 impl Clock {
-    fn format(self, time: TimeOfDay) -> String {
-        let TimeOfDay {
-            hour,
-            minute,
-            second,
-        } = time;
+    fn format(self, reset: Stamp, now: Stamp, wake: &mut Option<Stamp>) -> Option<String> {
         match self {
-            Self::Hour24 => format!("{hour:02}:{minute:02}:{second:02}"),
+            Self::Countdown => {
+                let remaining = now.until(reset);
+                // Round up to the next whole second so zero is never early.
+                let seconds = remaining.as_secs() + u64::from(remaining.subsec_millis() != 0);
+                let (text, step) = match seconds {
+                    86400.. => (
+                        format!("{}d {}h", seconds / 86400, seconds / 3600 % 24),
+                        3600,
+                    ),
+                    3600.. => (format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60), 60),
+                    _ => (format!("{}m {:02}s", seconds / 60, seconds % 60), 1),
+                };
+                if seconds > 0 {
+                    // The text changes one second below this unit boundary,
+                    // including the switches to minutes and then seconds.
+                    let next = Duration::from_secs(seconds / step * step - 1);
+                    let at = now.after(remaining - next);
+                    *wake = (*wake).into_iter().chain([at]).min();
+                }
+                Some(text)
+            }
+            Self::Hour24 => {
+                let TimeOfDay {
+                    hour,
+                    minute,
+                    second,
+                } = reset.time_of_day()?;
+                Some(format!("{hour:02}:{minute:02}:{second:02}"))
+            }
             Self::Hour12 => {
+                let TimeOfDay {
+                    hour,
+                    minute,
+                    second,
+                } = reset.time_of_day()?;
                 let period = if hour < 12 { "AM" } else { "PM" };
                 let hour = (hour + 11) % 12 + 1;
-                format!("{hour}:{minute:02}:{second:02} {period}")
+                Some(format!("{hour}:{minute:02}:{second:02} {period}"))
             }
         }
     }
@@ -152,9 +190,9 @@ impl Default for ResetDisplay {
     fn default() -> Self {
         Self {
             five_hour_time: Visibility::AtZero,
-            weekly_time: Visibility::AtZero,
+            weekly_time: Visibility::ResetDay,
             weekly_date: Visibility::Always,
-            clock: Clock::Hour24,
+            clock: Clock::Countdown,
         }
     }
 }
@@ -168,31 +206,49 @@ impl ResetDisplay {
             weekly_time: Visibility::deserialize(&settings["weekly_time"])
                 .unwrap_or(defaults.weekly_time),
             weekly_date: Visibility::deserialize(&settings["weekly_date"])
+                .ok()
+                .filter(|choice| *choice != Visibility::ResetDay)
                 .unwrap_or(defaults.weekly_date),
             clock: Clock::deserialize(&settings["clock"]).unwrap_or(defaults.clock),
         }
     }
 
-    fn for_key(self, windows: &Windows) -> Windows<String> {
-        let show = |window: &Weekly, time: Visibility| Weekly {
+    fn for_key(
+        self,
+        windows: &Windows,
+        now: Stamp,
+        wake: &mut Option<Stamp>,
+    ) -> Windows<WindowFace> {
+        let mut show = |window: &Reading, time: Visibility, date: Visibility| WindowFace {
             left: window.left,
             stale: window.stale,
             reset_date: window
-                .reset_date
-                .as_ref()
-                .filter(|_| self.weekly_date.shows(window))
-                .cloned(),
+                .reset
+                .filter(|_| date.qualifies(window))
+                .and_then(Stamp::month_day),
             reset_time: window
-                .reset_time
-                .filter(|_| time.shows(window))
-                .map(|time| self.clock.format(time)),
+                .reset
+                .filter(|_| time.qualifies(window))
+                .and_then(|reset| {
+                    if time == Visibility::ResetDay {
+                        let start = reset.reset_day_from(now)?;
+                        if start > now {
+                            *wake = (*wake).into_iter().chain([start]).min();
+                            return None;
+                        }
+                    }
+                    self.clock.format(reset, now, wake)
+                }),
         };
         Windows {
             five_hour: windows
                 .five_hour
                 .as_ref()
-                .map(|w| show(w, self.five_hour_time)),
-            weekly: windows.weekly.as_ref().map(|w| show(w, self.weekly_time)),
+                .map(|w| show(w, self.five_hour_time, Visibility::Never)),
+            weekly: windows
+                .weekly
+                .as_ref()
+                .map(|w| show(w, self.weekly_time, self.weekly_date)),
         }
     }
 }
@@ -772,7 +828,7 @@ fn window(
     driver: &str,
     kind: &str,
     now: Stamp,
-) -> Option<(Weekly, Option<Expiry>)> {
+) -> Option<(Reading, Option<Expiry>)> {
     pooled(config, driver, now, |window| {
         window.kind == kind
             && window.model_ids.is_none()
@@ -798,7 +854,7 @@ fn pooled(
     driver: &str,
     now: Stamp,
     chosen: impl Fn(&Window) -> bool,
-) -> Option<(Weekly, Option<Expiry>)> {
+) -> Option<(Reading, Option<Expiry>)> {
     let native = config
         .providers
         .iter()
@@ -1001,12 +1057,9 @@ fn pooled(
     // reset, even one with no usage, expires the pooled reading above.
     let reset = resets.into_iter().min().map(|(_, stamp)| stamp);
     Some((
-        Weekly {
+        Reading {
             left,
-            reset_date: reset
-                .filter(|_| first.kind == "weekly")
-                .and_then(Stamp::month_day),
-            reset_time: reset.and_then(Stamp::time_of_day),
+            reset,
             stale: expiry.is_none(),
         },
         expiry,
@@ -1023,7 +1076,7 @@ fn pooled(
 fn trouble_of(
     config: &ServerConfig,
     driver: &str,
-    figures: [Option<&Weekly>; 2],
+    figures: [Option<&Reading>; 2],
 ) -> Option<Trouble> {
     let instances: Vec<_> = config
         .providers
@@ -1135,7 +1188,7 @@ pub enum Face {
         failed: usize,
     },
     /// A limits key: the provider's five-hour and weekly windows.
-    Limits(Provider, Option<Windows<String>>),
+    Limits(Provider, Option<Windows<WindowFace>>),
     LimitsTrouble(Provider, Trouble),
     Control(ControlFace),
     ControlResult(&'static str),
@@ -1143,15 +1196,20 @@ pub enum Face {
 }
 
 impl Face {
-    /// What the key `context`, a `key`, shows while T3 Code shows `state`.
-    pub fn for_key(context: &str, key: Key, state: Result<&View, Offline>) -> Self {
+    /// What the key shows, and when its text next changes without a new view.
+    pub fn for_key(
+        context: &str,
+        key: Key,
+        state: Result<&View, Offline>,
+        now: Stamp,
+    ) -> (Self, Option<Stamp>) {
         let view = match state {
             Ok(view) => view,
-            Err(reason) => return Self::Offline(reason),
+            Err(reason) => return (Self::Offline(reason), None),
         };
         if let Some(control) = Control::for_key(key) {
             let Some(controls) = &view.controls else {
-                return Self::Offline(Offline::Unknown);
+                return (Self::Offline(Offline::Unknown), None);
             };
             // Only a send key reviews; a review left from a send key whose
             // settings changed is not another key's.
@@ -1159,14 +1217,16 @@ impl Face {
                 && let Some((slot, review)) = &controls.review
                 && slot == context
             {
-                return Self::ControlReview(review.clone());
+                return (Self::ControlReview(review.clone()), None);
             }
-            return controls.feedback.get(context).copied().map_or_else(
+            let face = controls.feedback.get(context).copied().map_or_else(
                 || Self::Control(controls.faces[control.index()].clone()),
                 Self::ControlResult,
             );
+            return (face, None);
         }
-        match key {
+        let mut wake = None;
+        let face = match key {
             Key::Count(Count::Working) => Self::Working {
                 working: view.working,
                 waiting: view.waiting,
@@ -1204,7 +1264,12 @@ impl Face {
                     Provider::Antigravity => (&view.gemini, view.gemini_trouble),
                 };
                 trouble.map_or_else(
-                    || Self::Limits(provider, windows.as_ref().map(|w| display.for_key(w))),
+                    || {
+                        Self::Limits(
+                            provider,
+                            windows.as_ref().map(|w| display.for_key(w, now, &mut wake)),
+                        )
+                    },
                     |trouble| Self::LimitsTrouble(provider, trouble),
                 )
             }
@@ -1215,7 +1280,8 @@ impl Face {
             Key::New | Key::Model | Key::Effort | Key::Send(_) | Key::Plan => {
                 unreachable!("handled by control faces")
             }
-        }
+        };
+        (face, wake)
     }
 
     pub fn blinks(&self) -> bool {
@@ -1241,6 +1307,120 @@ mod tests {
     const SNAPSHOT: &[u8] = include_bytes!("../tests/fixtures/snapshot.json");
 
     #[test]
+    fn spent_gemini_weekly_hides_the_time_before_reset_day() -> Result<()> {
+        use crate::{Settings, WeeklySettings};
+
+        let settings: WeeklySettings = serde_json::from_value(json!({"provider": "antigravity"}))?;
+        let checked = "2026-12-19T12:00:00-10:00";
+        let reset = "2026-12-22T09:41:38Z";
+        let mut recorded: Value = serde_json::from_slice(SNAPSHOT)?;
+        let provider = &mut recorded["serverConfig"]["providers"][0];
+        provider["driver"] = "antigravity".into();
+        provider["usageLimits"] = json!({
+            "checkedAt": checked, "windows": [{
+                "id": "gemini-weekly", "kind": "weekly", "usedPercent": 100,
+                "resetsAt": reset, "windowDurationMins": 10080
+            }]
+        });
+        let (shell, server) = read_recording(recorded.to_string().as_bytes())?;
+        let now = Stamp::from_iso(checked).context("checked")?;
+        let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
+        let (Face::Limits(Provider::Antigravity, Some(windows)), wake) =
+            Face::for_key("gemini", settings.key(), Ok(&view), now)
+        else {
+            anyhow::bail!("expected Gemini limits");
+        };
+        let week = windows.weekly.context("weekly window")?;
+        assert_eq!((week.left, week.stale), (0, false));
+        assert_eq!(
+            week.reset_date,
+            Stamp::from_iso(reset).context("reset")?.month_day()
+        );
+        assert_eq!(week.reset_time, None);
+        let midnight = wake.context("wake for the local reset date")?;
+        assert_eq!(midnight.month_day(), week.reset_date);
+        assert_eq!(
+            midnight.time_of_day(),
+            Some(TimeOfDay {
+                hour: 0,
+                minute: 0,
+                second: 0
+            })
+        );
+        assert!(midnight > now);
+        let (Face::Limits(_, Some(on_day)), next) =
+            Face::for_key("gemini", settings.key(), Ok(&view), midnight)
+        else {
+            anyhow::bail!("expected Gemini limits on reset day");
+        };
+        let on_day = on_day.weekly.context("weekly window")?;
+        assert_eq!(on_day.reset_date, week.reset_date);
+        assert!(on_day.reset_time.is_some());
+        assert!(
+            next.is_some_and(|at| at > midnight && at <= midnight.after(Duration::from_secs(60)))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn countdown_wakes_when_the_displayed_unit_changes_and_stops_at_zero() {
+        let now = Stamp::from_millis(1000);
+        for (millis, text, wait) in [
+            (201_600_000, "2d 8h", Some(1000)),
+            (201_599_000, "2d 7h", Some(3_600_000)),
+            (86_400_000, "1d 0h", Some(1000)),
+            (86_399_000, "23h 59m", Some(60_000)),
+            (85_298_000, "23h 41m", Some(39_000)),
+            (29_100_000, "8h 05m", Some(1000)),
+            (3_600_000, "1h 00m", Some(1000)),
+            (3_599_000, "59m 59s", Some(1000)),
+            (2_468_000, "41m 08s", Some(1000)),
+            (250, "0m 01s", Some(250)),
+            (0, "0m 00s", None),
+            (-1, "0m 00s", None),
+        ] {
+            let mut wake = None;
+            let reset = Stamp::from_millis(1000 + millis);
+            let shown = Clock::Countdown.format(reset, now, &mut wake);
+            assert_eq!(shown.as_deref(), Some(text), "{millis} ms left");
+            assert_eq!(
+                wake.map(|at| now.until(at)),
+                wait.map(Duration::from_millis),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn reset_day_only_schedules_fresh_spent_windows_with_a_reset() -> Result<()> {
+        let now = Stamp::from_iso("2026-12-19T12:00:00-10:00").context("now")?;
+        let reset = Stamp::from_iso("2026-12-22T09:41:38Z").context("reset")?;
+        let display = ResetDisplay::from_settings(&json!({
+            "five_hour_time": "reset_day", "weekly_date": "reset_day", "clock": "24h"
+        }));
+        assert_eq!(display.weekly_date, Visibility::Always);
+        let face = |now, left, stale, reset| {
+            let windows = Windows {
+                five_hour: Some(Reading { left, reset, stale }),
+                weekly: None,
+            };
+            let mut wake = None;
+            let shown = display.for_key(&windows, now, &mut wake).five_hour.unwrap();
+            (shown.reset_time, wake)
+        };
+        assert_eq!(face(now, 5, false, Some(reset)), (None, None));
+        assert_eq!(face(now, 0, true, Some(reset)), (None, None));
+        assert_eq!(face(now, 0, false, None), (None, None));
+        let (hidden, wake) = face(now, 0, false, Some(reset));
+        assert_eq!(hidden, None);
+        let midnight = wake.context("wake at midnight")?;
+        let (time, wake) = face(midnight, 0, false, Some(reset));
+        assert!(time.is_some());
+        assert_eq!(wake, None, "a fixed clock does not tick");
+        Ok(())
+    }
+
+    #[test]
     fn provider_only_keys_hide_reset_times_while_usage_remains() -> Result<()> {
         use crate::{Settings, WeeklySettings};
 
@@ -1257,7 +1437,7 @@ mod tests {
         let now = Stamp::from_iso("2026-12-03T13:10:00.000Z").context("now")?;
         let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
         let Face::Limits(Provider::ClaudeAgent, Some(windows)) =
-            Face::for_key("limits", settings.key(), Ok(&view))
+            Face::for_key("limits", settings.key(), Ok(&view), now).0
         else {
             anyhow::bail!("expected Claude limits");
         };
@@ -1292,7 +1472,7 @@ mod tests {
         for (reading, expected) in [(view.codex, 63), (view.claude, 22)] {
             let reading = reading.unwrap().weekly.unwrap();
             assert_eq!(reading.left, expected);
-            assert!(reading.reset_date.is_some());
+            assert!(reading.reset.and_then(Stamp::month_day).is_some());
             assert!(!reading.stale);
         }
 
@@ -1356,7 +1536,11 @@ mod tests {
         let urgent = view.most_urgent.as_ref().unwrap();
         assert_eq!(urgent.id, "failed");
         assert_eq!(urgent.state, Attention::Failed);
-        assert!(!Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            !Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
         assert_eq!(view.needs, 0);
 
         let mut card = raw["snapshot"]["threads"][9].clone();
@@ -1368,7 +1552,11 @@ mod tests {
         let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
         assert_eq!(view.needs, 1);
         assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
 
         // A fork owns its delegated question. Give its source a newer update
         // so the source would win if both inherited the same urgency.
@@ -1386,7 +1574,11 @@ mod tests {
         let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
         assert_eq!(view.needs, 1);
         assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
 
         fork["settledOverride"] = "settled".into();
         let changed = json!({
@@ -1396,7 +1588,11 @@ mod tests {
         let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
         assert_eq!(view.needs, 1);
         assert_eq!(view.most_urgent.as_ref().unwrap().id, "parent");
-        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
         Ok(())
     }
 
@@ -1447,7 +1643,7 @@ mod tests {
         );
         let key = Key::Count(Count::Working);
         assert_eq!(
-            Face::for_key("working", key, Ok(&view)),
+            Face::for_key("working", key, Ok(&view), now).0,
             Face::Working {
                 working: 1,
                 waiting: 3
@@ -1470,7 +1666,11 @@ mod tests {
         let (view, wake) = View::derive(&shell.threads, None, now);
         assert_eq!(view.needs, 0);
         assert!(view.most_urgent.is_none());
-        assert!(!Face::for_key("overview", Key::Overview, Ok(&view)).blinks());
+        assert!(
+            !Face::for_key("overview", Key::Overview, Ok(&view), now)
+                .0
+                .blinks()
+        );
         assert!(wake == Some(deadline));
         assert_eq!(View::derive(&shell.threads, None, deadline).0.needs, 1);
 
@@ -1482,7 +1682,11 @@ mod tests {
         let (view, wake) = View::derive(&shell.threads, None, now);
         assert_eq!(view.needs, 1);
         assert_eq!(view.most_urgent.as_ref().unwrap().id, "answer");
-        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
         assert!(wake.is_none());
         Ok(())
     }
@@ -1512,7 +1716,11 @@ mod tests {
             (urgent.id.as_str(), urgent.state),
             ("parent", Attention::Approval)
         );
-        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
 
         // Settling the owner does not stop its subagent, so the approval stays
         // actionable there.
@@ -1528,7 +1736,11 @@ mod tests {
             (urgent.id.as_str(), urgent.state),
             ("parent", Attention::Approval)
         );
-        assert!(Face::for_key("urgent", Key::MostUrgent, Ok(&view)).blinks());
+        assert!(
+            Face::for_key("urgent", Key::MostUrgent, Ok(&view), now)
+                .0
+                .blinks()
+        );
         Ok(())
     }
 
@@ -1630,7 +1842,7 @@ mod tests {
                     {"kind": "session", "id": id, "usedPercent": 97, "modelIds": ["only-one"], "windowDurationMins": 300}
                 ]
             });
-            let read = |config: &Value| -> Result<Option<Weekly>> {
+            let read = |config: &Value| -> Result<Option<Reading>> {
                 let config = serde_json::from_value(config.clone())?;
                 Ok(window(&config, driver, "session", now).map(|(reading, _)| reading))
             };
@@ -1642,7 +1854,7 @@ mod tests {
                 .push(json!({"kind": "session", "id": id, "usedPercent": 40}));
             let reading = read(config)?.context("native five-hour window")?;
             assert_eq!(reading.left, 60, "{driver}");
-            assert!(reading.reset_date.is_none());
+            assert!(reading.reset.is_none());
         }
         Ok(())
     }
@@ -1673,25 +1885,22 @@ mod tests {
     fn reset_choices_apply_to_each_key_and_only_its_matching_window() -> Result<()> {
         use crate::{Settings, WeeklySettings};
 
-        let time = |hour| {
-            Some(TimeOfDay {
-                hour,
-                minute: 4,
-                second: 9,
-            })
-        };
+        let dec_8 = Stamp::from_iso("2026-12-08T10:00:00Z").context("December")?;
+        let now = dec_8
+            .reset_day_from(Stamp::from_millis(0))
+            .context("local midnight")?;
+        let date = now.month_day().context("reset date")?;
+        let time = |hour: u64| Some(now.after(Duration::from_secs(hour * 3600 + 4 * 60 + 9)));
         let mut view = View {
             codex: Some(Windows {
-                five_hour: Some(Weekly {
+                five_hour: Some(Reading {
                     left: 81,
-                    reset_time: time(14),
-                    reset_date: None,
+                    reset: time(14),
                     stale: false,
                 }),
-                weekly: Some(Weekly {
+                weekly: Some(Reading {
                     left: 0,
-                    reset_time: time(0),
-                    reset_date: Some("Dec 8".into()),
+                    reset: time(0),
                     stale: false,
                 }),
             }),
@@ -1700,7 +1909,7 @@ mod tests {
         let resets = |view: &View, settings: Value| -> Result<_> {
             let settings: WeeklySettings = serde_json::from_value(settings)?;
             let Face::Limits(Provider::Codex, Some(windows)) =
-                Face::for_key("limits", settings.key(), Ok(view))
+                Face::for_key("limits", settings.key(), Ok(view), now).0
             else {
                 anyhow::bail!("expected Codex limits");
             };
@@ -1714,11 +1923,15 @@ mod tests {
         });
         assert_eq!(
             resets(&view, custom.clone())?,
-            (Some("2:04:09 PM".into()), None, Some("Dec 8".into()))
+            (Some("2:04:09 PM".into()), None, Some(date.clone()))
         );
         assert_eq!(
             resets(&view, json!({}))?,
-            (None, Some("00:04:09".into()), Some("Dec 8".into()))
+            (None, Some("4m 09s".into()), Some(date.clone()))
+        );
+        assert_eq!(
+            resets(&view, json!({"clock": "24h"}))?,
+            (None, Some("00:04:09".into()), Some(date.clone()))
         );
         assert_eq!(
             resets(&view, json!({"clock": "12h", "weekly_date": "never"}))?,
@@ -1730,7 +1943,7 @@ mod tests {
         let windows = view.codex.as_mut().context("Codex")?;
         let five = windows.five_hour.as_mut().context("five-hour window")?;
         five.left = 0;
-        five.reset_time = time(12);
+        five.reset = time(12);
         windows.weekly.as_mut().context("weekly window")?.stale = true;
         assert_eq!(
             resets(&view, custom)?,
@@ -1738,14 +1951,18 @@ mod tests {
         );
         assert_eq!(
             resets(&view, json!({}))?,
-            (Some("12:04:09".into()), None, Some("Dec 8".into()))
+            (Some("12h 04m".into()), None, Some(date.clone()))
+        );
+        assert_eq!(
+            resets(&view, json!({"clock": "24h"}))?,
+            (Some("12:04:09".into()), None, Some(date.clone()))
         );
         assert_eq!(
             resets(
                 &view,
-                json!({"five_hour_time": "never", "weekly_time": "always"})
+                json!({"five_hour_time": "never", "weekly_time": "always", "clock":"24h"})
             )?,
-            (None, Some("00:04:09".into()), Some("Dec 8".into()))
+            (None, Some("00:04:09".into()), Some(date))
         );
         Ok(())
     }
@@ -1767,13 +1984,15 @@ mod tests {
                 "weekly",
                 Key::WeeklyLimit(Provider::Codex, ResetDisplay::default()),
                 Ok(view),
+                Stamp::from_iso(FRESH).unwrap(),
             )
+            .0
         };
         let percent = |view: &View| match codex(view) {
             Face::Limits(
                 _,
                 Some(Windows {
-                    weekly: Some(Weekly { left, stale, .. }),
+                    weekly: Some(WindowFace { left, stale, .. }),
                     ..
                 }),
             ) => Some((left, stale)),
@@ -1882,12 +2101,12 @@ mod tests {
             Face::Limits(
                 _,
                 Some(Windows {
-                    five_hour: Some(Weekly {
+                    five_hour: Some(WindowFace {
                         left: 80,
                         stale: false,
                         ..
                     }),
-                    weekly: Some(Weekly { stale: true, .. }),
+                    weekly: Some(WindowFace { stale: true, .. }),
                 })
             )
         ));
@@ -1978,22 +2197,31 @@ mod tests {
             let (view, _) = View::derive(&shell.threads, server.as_ref(), now);
             Ok(Face::for_key(
                 "gemini",
-                Key::WeeklyLimit(Provider::Antigravity, ResetDisplay::default()),
+                Key::WeeklyLimit(
+                    Provider::Antigravity,
+                    ResetDisplay {
+                        clock: Clock::Hour24,
+                        ..Default::default()
+                    },
+                ),
                 Ok(&view),
-            ))
+                now,
+            )
+            .0)
         };
-        let five_hour_reset = Stamp::from_iso("2026-12-09T12:42:05.000Z")
-            .context("reset")?
-            .time_of_day()
-            .map(|time| Clock::Hour24.format(time));
+        let five_hour_reset = Clock::Hour24.format(
+            Stamp::from_iso("2026-12-09T12:42:05.000Z").context("reset")?,
+            Stamp::from_millis(0),
+            &mut None,
+        );
         let weekly_reset = Stamp::from_iso("2026-12-15T09:41:38.000Z").context("reset")?;
-        let five_hour = |left, reset_time| Weekly {
+        let five_hour = |left, reset_time| WindowFace {
             left,
             reset_date: None,
             reset_time,
             stale: false,
         };
-        let weekly = Weekly {
+        let weekly = WindowFace {
             left: 64,
             reset_date: weekly_reset.month_day(),
             reset_time: None,
@@ -2066,20 +2294,17 @@ mod tests {
             let display = ResetDisplay {
                 five_hour_time: Visibility::Always,
                 weekly_time: Visibility::Always,
+                clock: Clock::Hour24,
                 ..Default::default()
             };
-            Ok(Face::for_key(
-                "limits",
-                Key::WeeklyLimit(driver, display),
-                Ok(&view),
-            ))
+            Ok(Face::for_key("limits", Key::WeeklyLimit(driver, display), Ok(&view), now).0)
         };
-        let window = |left, reset: &str, stamp: &str| -> Result<Option<Weekly<String>>> {
+        let window = |left, reset: &str, stamp: &str| -> Result<Option<WindowFace>> {
             let stamp = Stamp::from_iso(stamp).context(stamp.to_owned())?;
-            Ok(Some(Weekly {
+            Ok(Some(WindowFace {
                 left,
                 reset_date: (reset == "date").then(|| stamp.month_day()).flatten(),
-                reset_time: stamp.time_of_day().map(|time| Clock::Hour24.format(time)),
+                reset_time: Clock::Hour24.format(stamp, Stamp::from_millis(0), &mut None),
                 stale: false,
             }))
         };

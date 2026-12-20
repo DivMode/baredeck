@@ -60,7 +60,7 @@ async fn serve() -> ExitCode {
         runtime_file: token::server_runtime_file(),
     };
     let (events, received) = tokio::sync::mpsc::unbounded_channel();
-    tokio::spawn(keys::run(received, host, places));
+    tokio::spawn(keys::run(received, host, places, protocol::Stamp::now));
     openaction::register_action(Keyed::<CountSettings>::new(&events)).await;
     openaction::register_action(Keyed::<UnseenSettings>::new(&events)).await;
     openaction::register_action(Keyed::<UrgentSettings>::new(&events)).await;

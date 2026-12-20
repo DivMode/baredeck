@@ -20,6 +20,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::{
     config::{self, Config},
     controls::Control,
+    protocol::Stamp,
     render::{Phase, Renderer},
     state::{Face, Key, Offline, View},
     t3::{self, Connection, Controls, Input, ThreadLink, UsageLimits},
@@ -89,7 +90,12 @@ type Wanted = (Config, UsageLimits, Controls);
 /// the thread its face showed then.
 type Down = (Instant, Option<(Control, Option<String>)>);
 
-pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: Places) {
+pub async fn run(
+    mut events: UnboundedReceiver<Event>,
+    host: impl Host,
+    places: Places,
+    now: impl Fn() -> Stamp,
+) {
     let renderer = match Renderer::new() {
         Ok(renderer) => renderer,
         Err(error) => {
@@ -113,6 +119,7 @@ pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: 
         pressed: BTreeMap::new(),
         told: None,
     };
+    let mut wake = None;
     loop {
         tokio::select! {
             // A press goes before a newer view, so it acts on the face the
@@ -128,9 +135,19 @@ pub async fn run(mut events: UnboundedReceiver<Event>, host: impl Host, places: 
                 }
             }
             Some(token) = issued.recv() => plugin.host.keep(config::keep(&token)).await,
+            () = wait_for_reset_text(wake, &now) => {}
         }
         plugin.follow();
-        plugin.show().await;
+        wake = plugin.show(now()).await;
+    }
+}
+
+/// A single timer for all visible keys. Recheck the wall clock after drawing
+/// and sending the faces so that work doesn't add to the wait.
+async fn wait_for_reset_text(wake: Option<Stamp>, now: impl Fn() -> Stamp) {
+    match wake {
+        Some(at) => tokio::time::sleep(now().until(at)).await,
+        None => future::pending().await,
     }
 }
 
@@ -322,19 +339,22 @@ impl<H: Host> Plugin<H> {
 
     /// Sends each key its face when it changed, blinking or not, and then
     /// what a press on it does: a press acts only on what its face shows.
-    async fn show(&mut self) {
+    async fn show(&mut self, now: Stamp) -> Option<Stamp> {
         let state = match (&self.config, &self.connection) {
             (Some(Err(_)), _) => Err(Offline::Settings),
             (_, Some((_, connection))) => connection.views.borrow().clone(),
             _ => Err(Offline::Unknown),
         };
         let view = state.as_ref().ok();
+        let mut wake = None;
         let changed: Vec<(String, Face)> = self
             .keys
             .iter()
             .map(|(context, key)| {
                 let state = state.as_ref().map_err(|reason| *reason);
-                (context.clone(), Face::for_key(context, *key, state))
+                let (face, next) = Face::for_key(context, *key, state, now);
+                wake = wake.into_iter().chain(next).min();
+                (context.clone(), face)
             })
             .filter(|(context, face)| self.shown.get(context) != Some(face))
             .collect();
@@ -386,6 +406,7 @@ impl<H: Host> Plugin<H> {
                 .filter_map(|(context, target)| Some((context, target?))),
         );
         self.targets = targets;
+        wake
     }
 }
 
@@ -422,12 +443,15 @@ mod tests {
     };
     use tungstenite::{Message, WebSocket};
 
-    use super::{Event, Host, Places, run};
+    use super::{Event, Host, Places, Stamp, run};
     use crate::{
         config,
         controls::{ControlFace, Icon},
         render::{Phase, Renderer},
-        state::{Attention, Count, Face, Key, Offline, Provider, SendTemplate, View},
+        state::{
+            Attention, Count, Face, Key, Offline, Provider, ResetDisplay, SendTemplate, View,
+            WindowFace, Windows,
+        },
         testing::{FakeT3, ISSUED, TIMEOUT, issued, scratch, write_token},
         token::{self, Issued, digest, read_token_file},
     };
@@ -489,9 +513,16 @@ mod tests {
         }
 
         fn start_with(places: Places) -> Self {
+            Self::start_with_clock(places, Stamp::now)
+        }
+
+        fn start_with_clock(
+            places: Places,
+            now: impl Fn() -> Stamp + Send + Sync + 'static,
+        ) -> Self {
             let (events, received) = unbounded_channel();
             let (record, records) = unbounded_channel();
-            let task = tokio::spawn(run(received, Recorder(record), places));
+            let task = tokio::spawn(run(received, Recorder(record), places, now));
             Self {
                 events,
                 records,
@@ -707,6 +738,77 @@ mod tests {
         );
         assert!(kept(third.next(is_keep).await?)?.at > day_old.at);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_visible_countdown_ticks_without_another_server_frame() -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        let (directory, t3) = scratch("countdown")?;
+        let token_file = directory.join("token");
+        write_token(&token_file, ISSUED, 0o600)?;
+        let mut fake = FakeT3::start()?;
+        let start = Stamp::from_iso("2026-12-22T09:41:36Z").context("start")?;
+        let clock = Arc::new(Mutex::new(start));
+        let read = Arc::clone(&clock);
+        let mut plugin = Plugin::start_with_clock(
+            Places {
+                t3: Ok(t3),
+                runtime_file: Err("test address".into()),
+            },
+            move || *read.lock().unwrap(),
+        );
+        plugin.tell(globals(&fake.origin, &token_file, None)?);
+        // Always keeps the countdown visible even on this old report.
+        let display =
+            ResetDisplay::from_settings(&json!({"weekly_time":"always","weekly_date":"never"}));
+        plugin.tell(appear(
+            "limits",
+            Key::WeeklyLimit(Provider::Antigravity, display),
+        ));
+        let mut peer = received(&mut fake.sockets).await?;
+        assert_eq!(read_json(&mut peer)?["tag"], "orchestration.subscribeShell");
+        assert_eq!(read_json(&mut peer)?["tag"], "subscribeServerConfig");
+        chunk(&mut peer, "shell", approval("thread", "Review", 1))?;
+        chunk(
+            &mut peer,
+            "config",
+            json!({ "type": "snapshot", "config": {
+                "environment": { "environmentId": "test-environment" },
+                "providers": [{
+                    "instanceId": "gemini", "driver": "antigravity", "enabled": true,
+                    "installed": true, "status": "ready", "auth": {"status": "authenticated"},
+                    "usageLimits": {"checkedAt": "2026-12-01T00:00:00Z", "windows": [{
+                        "id": "gemini-weekly", "kind": "weekly", "usedPercent": 100,
+                        "resetsAt": "2026-12-22T09:41:38Z"
+                    }]}
+                }]
+            }}),
+        )?;
+        let renderer = Renderer::new()?;
+        for (seconds, text) in [(0, "0m 02s"), (1, "0m 01s"), (2, "0m 00s")] {
+            *clock.lock().unwrap() = start.after(Duration::from_secs(seconds));
+            let face = Face::Limits(
+                Provider::Antigravity,
+                Some(Windows {
+                    five_hour: None,
+                    weekly: Some(WindowFace {
+                        left: 0,
+                        stale: true,
+                        reset_date: None,
+                        reset_time: Some(text.into()),
+                    }),
+                }),
+            );
+            let image = Record::Image("limits".into(), renderer.png_bytes(&face, Phase::Normal)?);
+            plugin.next(|record| *record == image).await?;
+            if seconds == 0 {
+                // The socket has delivered its one view. Only the timer can
+                // send the next two images, on Tokio's paused clock.
+                tokio::time::pause();
+            }
+        }
+        plugin.stop().await
     }
 
     #[tokio::test]
@@ -944,7 +1046,13 @@ mod tests {
         // While connected and controls are not ready yet, a control key stays
         // plain OFFLINE.
         assert_eq!(
-            Face::for_key("plan", Key::Plan, Ok(&View::default())),
+            Face::for_key(
+                "plan",
+                Key::Plan,
+                Ok(&View::default()),
+                Stamp::from_millis(0)
+            )
+            .0,
             Face::Offline(Offline::Unknown)
         );
         plugin.stop().await

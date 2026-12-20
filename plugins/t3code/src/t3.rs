@@ -1140,8 +1140,13 @@ mod tests {
                     .is_some_and(|controls| controls.review.is_some())
             })
             .await?;
-            let Face::ControlReview(card) =
-                Face::for_key("send", Key::Send(SendTemplate::Continue), Ok(&view))
+            let Face::ControlReview(card) = Face::for_key(
+                "send",
+                Key::Send(SendTemplate::Continue),
+                Ok(&view),
+                Stamp::from_millis(0),
+            )
+            .0
             else {
                 panic!("the first press shows the Send review");
             };
@@ -1150,7 +1155,13 @@ mod tests {
             assert_eq!(card.text, "Continue.");
             // Another send key shows its own face, not this key's review.
             assert!(matches!(
-                Face::for_key("other send", Key::Send(SendTemplate::Continue), Ok(&view)),
+                Face::for_key(
+                    "other send",
+                    Key::Send(SendTemplate::Continue),
+                    Ok(&view),
+                    Stamp::from_millis(0)
+                )
+                .0,
                 Face::Control(_)
             ));
             tokio::time::sleep(Duration::from_millis(750)).await;
@@ -1240,11 +1251,11 @@ mod tests {
         )?;
         let view = current_view(&mut updates, |view| feedback(view, "plan").is_some()).await?;
         assert_eq!(
-            Face::for_key("plan", Key::Plan, Ok(&view)),
+            Face::for_key("plan", Key::Plan, Ok(&view), Stamp::from_millis(0)).0,
             Face::ControlResult("Read-only")
         );
         assert!(matches!(
-            Face::for_key("model", Key::Model, Ok(&view)),
+            Face::for_key("model", Key::Model, Ok(&view), Stamp::from_millis(0)).0,
             Face::Control(_)
         ));
 
@@ -1434,8 +1445,7 @@ mod tests {
         let (stale, _) = View::derive(&Default::default(), Some(&config), reset);
         let weekly = stale.claude.context("Claude")?.weekly.context("weekly")?;
         assert!(weekly.stale);
-        assert_eq!(weekly.reset_date, reset.month_day());
-        assert_eq!(weekly.reset_time, reset.time_of_day());
+        assert_eq!(weekly.reset, Some(reset));
         refresher.reset = stale.next_reset;
         assert!(refresher.due(at, reset).is_none());
         assert_eq!(refresher.deadline(), Some(start + LIMITS_REFRESH_INTERVAL));
