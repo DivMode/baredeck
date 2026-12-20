@@ -80,6 +80,34 @@ impl Stamp {
         Some(format!("{} {}", MONTHS.get(local.month)?, local.day))
     }
 
+    /// The first instant from `now` on this reset's local date. The offset
+    /// at midnight can differ from the reset's (daylight saving), so look
+    /// for the date boundary with the same conversion that draws the date.
+    pub fn reset_day_from(self, now: Self) -> Option<Self> {
+        let date = |seconds| {
+            let local = local_time(seconds)?;
+            Some((local.year, local.month, local.day))
+        };
+        let mut before = now.0.div_euclid(1000);
+        let mut on_day = self.0.div_euclid(1000);
+        let reset_date = date(on_day)?;
+        if date(before)? == reset_date {
+            return Some(now);
+        }
+        if now > self {
+            return None;
+        }
+        while on_day - before > 1 {
+            let middle = before.midpoint(on_day);
+            if date(middle)? == reset_date {
+                on_day = middle;
+            } else {
+                before = middle;
+            }
+        }
+        Some(Self(on_day * 1000))
+    }
+
     /// The local time of day, before a key chooses its clock format.
     pub fn time_of_day(self) -> Option<TimeOfDay> {
         let local = local_time(self.0.div_euclid(1000))?;
@@ -101,6 +129,7 @@ pub struct TimeOfDay {
 /// An instant in the local time zone: the month from 0, the day of the
 /// month from 1, and the hour, minute and second.
 struct LocalTime {
+    year: i32,
     month: usize,
     day: i32,
     hour: i32,
@@ -149,6 +178,7 @@ fn local_time(epoch_seconds: i64) -> Option<LocalTime> {
         result.assume_init()
     };
     Some(LocalTime {
+        year: local.year + 1900,
         month: usize::try_from(local.month).ok()?,
         day: local.day,
         hour: local.hour,
@@ -191,6 +221,7 @@ fn local_time(epoch_seconds: i64) -> Option<LocalTime> {
             && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
     };
     converted.then(|| LocalTime {
+        year: i32::from(local.wYear),
         month: usize::from(local.wMonth) - 1,
         day: i32::from(local.wDay),
         hour: i32::from(local.wHour),

@@ -407,18 +407,27 @@ in each reported window. The key shows **5H** only for a general five-hour
 limit, and **WK** for a weekly limit. It omits model-specific windows such as
 Claude's Sonnet or Fable weekly limits.
 
-By default, **5H** shows the percentage left, and **WK** adds the local reset
-month and day, including on reset day. When a fresh reading reaches **0%**,
-that window also shows its exact local reset time in **HH:MM:SS**. The time
-is fixed and only appears if the provider supplies it. The window with less
-left takes the brand colour on its label. A figure turns amber at 35% left
-and red at 15%. At **0%** the reset turns red too.
+By default, **5H** shows the percentage left and counts down to the reset
+when a fresh reading reaches **0%**. **WK** shows the percentage and the
+local reset date. Its countdown appears only on that date, with a fresh
+reading at **0%**. For example, a weekly limit spent on Dec 19 that resets
+on Dec 21 at 23:41:38 shows **Dec 21** alone under **WK 0%** until local
+midnight on Dec 21, when **23h 41m** appears below the date.
+
+Reset details appear only if the provider supplies them. The window with
+less left takes the brand colour on its label. A figure turns amber at 35%
+left and red at 15%. At **0%** the reset turns red too.
 
 Choose what each key shows under **Settings → T3 Code** or in the selected
 key's inspector. **5H reset time**, **Weekly reset time** and **Weekly reset
-date** each offer **At 0%**, **Always** and **Never**. **Reset clock** applies
-to both times. Choose **24-hour** (the default, e.g. **14:05:38**) or
-**12-hour (AM/PM)** (e.g. **2:05:38 PM**).
+date** each offer **At 0%** (fresh readings only), **Always** and **Never**.
+Both time fields also offer **At 0%, on reset day**.
+
+**Reset clock** applies to both times. **Countdown** updates hourly with a
+day or more left (**2d 8h**), every minute with less than a day left
+(**8h 05m**) and every second in the last hour (**41m 08s**). It stops at
+**0m 00s**. Choose **24-hour** (**14:05:38**) or **12-hour (AM/PM)**
+(**2:05:38 PM**) for the fixed local time of the reset.
 
 In `deck.toml`, the same choices go in the key's `settings`. For example,
 this key always shows the five-hour reset time, shows the weekly date and
@@ -428,10 +437,10 @@ time only at 0%, and uses the 12-hour clock.
 settings = { provider = "codex", five_hour_time = "always", weekly_time = "at_zero", weekly_date = "at_zero", clock = "12h" }
 ```
 
-Use `"never"` to hide any of the three reset fields. The defaults are
-`"at_zero"` for each time, `"always"` for the date and `"24h"` for the clock.
-An invalid display choice uses its own default and leaves the other choices
-and the provider unchanged.
+The defaults are `five_hour_time = "at_zero"`, `weekly_time = "reset_day"`,
+`weekly_date = "always"` and `clock = "countdown"`. Use `"never"` to hide
+any reset field, or `"24h"` or `"12h"` for a fixed clock. An invalid choice
+uses its own default and leaves the other choices and the provider unchanged.
 
 When the provider cannot run or its limits cannot be read, the key says why
 instead, first match wins. A provider that cannot run shows even if a hub

@@ -49,22 +49,24 @@
         "default": "at_zero",
         "options": [
           { "value": "at_zero", "label": "At 0%" },
+          { "value": "reset_day", "label": "At 0%, on reset day" },
           { "value": "always", "label": "Always" },
           { "value": "never", "label": "Never" }
         ],
-        "help": "At 0% shows the time only when a fresh five-hour reading has nothing left."
+        "help": "By default, a fresh 5H reading at 0% shows the time. Choose “At 0%, on reset day” to wait until the local reset date."
       },
       {
         "name": "weekly_time",
         "label": "Weekly reset time",
         "type": "choice",
-        "default": "at_zero",
+        "default": "reset_day",
         "options": [
           { "value": "at_zero", "label": "At 0%" },
+          { "value": "reset_day", "label": "At 0%, on reset day" },
           { "value": "always", "label": "Always" },
           { "value": "never", "label": "Never" }
         ],
-        "help": "At 0% uses the weekly reading alone. Stale readings only show resets set to Always."
+        "help": "By default, show the time only on the local reset date with a fresh weekly reading at 0%. Choose At 0% to show it on earlier days too."
       },
       {
         "name": "weekly_date",
@@ -76,18 +78,19 @@
           { "value": "always", "label": "Always" },
           { "value": "never", "label": "Never" }
         ],
-        "help": "Show the local month and day independently of the weekly time."
+        "help": "The local month and day appear by default, independently of the weekly time. Stale readings show only fields set to Always."
       },
       {
         "name": "clock",
         "label": "Reset clock",
         "type": "choice",
-        "default": "24h",
+        "default": "countdown",
         "options": [
+          { "value": "countdown", "label": "Countdown" },
           { "value": "24h", "label": "24-hour" },
           { "value": "12h", "label": "12-hour (AM/PM)" }
         ],
-        "help": "Both times use the local clock and include seconds, for example 14:05:38 or 2:05:38 PM."
+        "help": "Both times count down by default (2d 8h, 8h 05m, 41m 08s). The 24-hour and 12-hour clocks show the fixed local reset time, such as 14:05:38 or 2:05:38 PM."
       }
     ],
     "com.divmode.t3code.send": [

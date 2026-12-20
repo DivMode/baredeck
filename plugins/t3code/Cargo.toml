@@ -1,6 +1,6 @@
 [package]
 name = "baredeck-t3code"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "T3 Code's monitoring and control keys on Stream Deck keys: an OpenAction plugin for BareDeck"
@@ -31,7 +31,7 @@ sha2 = "0.10"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # The faces' panels.
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 # T3 Code's timestamps, read as BareDeck reads them (through toml there).
 toml_datetime = "1"
 # T3 Code's WebSocket, read with the synchronous API on the connection's
