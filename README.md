@@ -768,9 +768,10 @@ key settings are `ram = "gb"` or `"percent"` and, for Overview, `view = "system"
 RAM includes app, wired and compressed memory and excludes cached files
 and purgeable pages. RAM and swap use 2³⁰ bytes per GB.
 The keys share one reading per second for each visible figure. While storage
-is visible the plugin checks the mount list every second, skipping system
-mounts, helpers and disk images. It reads the startup disk directly and
-uses macOS's cached space figures for other volumes so that a disconnected
+is visible the plugin checks the mount list every second. It includes drives
+and shares hidden in Finder, skipping hidden volumes in the startup APFS
+container, system mounts, helpers and disk images. It reads the startup disk
+directly and uses macOS's cached space figures for other volumes so a disconnected
 share cannot stall the keys. Cached figures can lag until macOS refreshes
 them. CPU needs two readings, so the first percentage takes up to a second.
 Removing the last System Monitor key stops the plugin.

@@ -34,8 +34,13 @@ pub struct Volume {
 
 impl System {
     pub fn volumes() -> Result<Vec<Volume>, String> {
+        let table = mounts()?;
+        let startup = table
+            .iter()
+            .find(|fs| field(&fs.f_mntonname) == Some(STARTUP))
+            .and_then(apfs_container);
         let mut volumes = Vec::new();
-        for fs in &mounts()? {
+        for fs in &table {
             let Some(path) = field(&fs.f_mntonname) else {
                 continue;
             };
@@ -43,6 +48,15 @@ impl System {
             let Some(location) = location(fs, mount) else {
                 continue;
             };
+            // Hidden startup companions (Recovery, /nix) share the Mac's
+            // space. Finder visibility alone says nothing about other drives.
+            if location == Location::Local
+                && fs.f_flags & libc::MNT_DONTBROWSE.cast_unsigned() != 0
+                && startup.is_some()
+                && apfs_container(fs) == startup
+            {
+                continue;
+            }
             let free = if location == Location::Startup {
                 // Keep the live local reading for the startup Data volume.
                 startup_free()
@@ -83,12 +97,22 @@ fn available(fs: &libc::statfs) -> Option<u64> {
     fs.f_bavail.checked_mul(u64::from(fs.f_bsize))
 }
 
+/// APFS names each volume /dev/disk<container>s<volume>.
+fn apfs_container(fs: &libc::statfs) -> Option<&[u8]> {
+    if field(&fs.f_fstypename)? != c"apfs" {
+        return None;
+    }
+    let disk = field(&fs.f_mntfromname)?
+        .to_bytes()
+        .strip_prefix(b"/dev/disk")?;
+    Some(&disk[..disk.iter().position(|&b| b == b's')?])
+}
+
 fn location(fs: &libc::statfs, mount: &Path) -> Option<Location> {
     if mount.as_os_str().as_bytes() == STARTUP.to_bytes() {
         return Some(Location::Startup);
     }
-    if fs.f_flags & (libc::MNT_ROOTFS | libc::MNT_DONTBROWSE | libc::MNT_SNAPSHOT).cast_unsigned()
-        != 0
+    if fs.f_flags & (libc::MNT_ROOTFS | libc::MNT_SNAPSHOT).cast_unsigned() != 0
         || mount.starts_with("/System")
         || mount.file_name().is_none()
     {
@@ -246,13 +270,14 @@ mod tests {
         assert_eq!(available(&fs), Some(12_288));
         fs.f_bavail = u64::MAX;
         assert_eq!(available(&fs), None);
+        // mount_smbfs -o nobrowse hides the share only from Finder.
+        fs.f_fstypename[..5].copy_from_slice(&b"smbfs".map(u8::cast_signed));
         fs.f_flags = libc::MNT_DONTBROWSE.cast_unsigned();
-        assert_eq!(location(&fs, mount), None);
+        assert_eq!(location(&fs, mount), Some(Location::Network));
         assert_eq!(
             location(&fs, Path::new("/System/Volumes/Data")),
             Some(Location::Startup)
         );
-        fs.f_flags = 0;
         fs.f_fstypename[..6].copy_from_slice(&b"autofs".map(u8::cast_signed));
         assert_eq!(location(&fs, mount), None);
     }
