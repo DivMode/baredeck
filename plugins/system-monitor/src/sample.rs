@@ -352,7 +352,9 @@ mod tests {
                 .any(|v| v.location == crate::volume::Location::Startup && v.free.is_some())
         );
         let first = system.ticks().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Match the monitor's cadence. XNU can reuse the same CPU counters
+        // within a one-second window (osfmk/kern/host.c, rate_limit_host_statistics).
+        std::thread::sleep(std::time::Duration::from_secs(1));
         let busy = system.ticks().unwrap().busy_since(first).unwrap();
         assert!((0.0..=100.0).contains(&busy), "{busy}");
     }
