@@ -32,7 +32,7 @@
     {
       "UUID": "com.divmode.system-monitor.storage",
       "Name": "Storage",
-      "Tooltip": "Free space on mounted drives. Press to cycle through views, including startup disk and swap.",
+      "Tooltip": "Free space on your chosen drives, one volume at a time.",
       "Icon": "imgs/plugin",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plugin" }]
@@ -40,7 +40,7 @@
     {
       "UUID": "com.divmode.system-monitor.overview",
       "Name": "Overview",
-      "Tooltip": "Press to switch between CPU, RAM and memory pressure and the selected storage view.",
+      "Tooltip": "CPU, RAM and memory pressure or the selected storage view.",
       "Icon": "imgs/plugin",
       "Controllers": ["Keypad"],
       "States": [{ "Image": "imgs/plugin" }]

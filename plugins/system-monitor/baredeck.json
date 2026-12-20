@@ -12,15 +12,35 @@
           { "value": "local", "label": "Local" },
           { "value": "network", "label": "Network" },
           { "value": "startup", "label": "Startup + swap" },
-          { "value": "one", "label": "One volume" }
-        ]
+          { "value": "one", "label": "One volume" },
+          { "value": "selected", "label": "Selected" }
+        ],
+        "help": "For One volume or Selected, open the key to edit Volume."
       },
       {
         "name": "volume",
         "label": "Volume",
         "type": "text",
-        "placeholder": "Archive or /Volumes/Archive",
-        "help": "For One volume, enter the exact name under /Volumes or a local mount path."
+        "placeholder": "Archive",
+        "help": "Use a name under /Volumes, an exact mount path or / for startup. For Selected, separate entries with commas."
+      },
+      {
+        "name": "press",
+        "label": "On press",
+        "type": "choice",
+        "default": "next",
+        "options": [
+          { "value": "next", "label": "Next volume" },
+          { "value": "cycle", "label": "Cycle views" },
+          { "value": "none", "label": "Do nothing" }
+        ],
+        "help": "Cycle views switches between drive groups."
+      },
+      {
+        "name": "rotate",
+        "label": "Rotate every 5 seconds",
+        "type": "switch",
+        "default": false
       }
     ],
     "com.divmode.system-monitor.overview": [
@@ -33,7 +53,7 @@
           { "value": "system", "label": "CPU + RAM" },
           { "value": "storage", "label": "Storage" }
         ],
-        "help": "Press the key to switch views. The RAM meter colour shows macOS memory pressure."
+        "help": "The RAM meter colour shows macOS memory pressure."
       },
       {
         "name": "ram",
@@ -55,15 +75,28 @@
           { "value": "local", "label": "Local" },
           { "value": "network", "label": "Network" },
           { "value": "startup", "label": "Startup + swap" },
-          { "value": "one", "label": "One volume" }
-        ]
+          { "value": "one", "label": "One volume" },
+          { "value": "selected", "label": "Selected" }
+        ],
+        "help": "For One volume or Selected, open the key to edit Volume."
       },
       {
         "name": "volume",
         "label": "Volume",
         "type": "text",
-        "placeholder": "Archive or /Volumes/Archive",
-        "help": "For One volume, enter the exact name under /Volumes or a local mount path."
+        "placeholder": "Archive",
+        "help": "Use a name under /Volumes, an exact mount path or / for startup. For Selected, separate entries with commas."
+      },
+      {
+        "name": "press",
+        "label": "On press",
+        "type": "choice",
+        "default": "switch",
+        "options": [
+          { "value": "switch", "label": "Switch views" },
+          { "value": "none", "label": "Do nothing" }
+        ],
+        "help": "Switch views toggles CPU + RAM and Storage. Storage rotates every 5 seconds."
       }
     ],
     "com.divmode.system-monitor.memory": [

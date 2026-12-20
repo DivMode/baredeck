@@ -2261,24 +2261,42 @@ mod tests {
             if action == "com.divmode.system-monitor.storage"));
         click("settings of com.divmode.system-monitor", cx);
         click("field key 1.view=Storage", cx);
-        click("field key 1.drives=Network", cx);
-        click("field key 15.ram=Percent", cx);
+        click("field key 1.drives=Selected", cx);
+        click("field key 1.press=Do nothing", cx);
         click("field key 10.ram=Percent", cx);
-        click("done", cx);
+        click("settings key 1", cx);
+        click("field key 1.volume", cx);
+        cx.simulate_input("/, Archive");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        click("action key 15", cx);
+        click("field key 15.ram=Percent", cx);
+        click("field key 15.drives=Network", cx);
         click("action key 9", cx);
         click("settings", cx);
         click("field key 9.drives=One volume", cx);
+        click("field key 9.press=Cycle views", cx);
+        click("field key 9.rotate", cx);
         click("settings key 9", cx);
         click("field key 9.volume", cx);
-        cx.simulate_input("Archive");
+        cx.simulate_input("Archive, /mnt/Team");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
+        assert!(
+            matches!(&host.borrow_mut().keys()[8], Key::Plugin { settings, .. }
+            if settings["drives"] == "one" && settings["volume"] == "Archive, /mnt/Team")
+        );
+        click("field key 9.drives=Selected", cx);
         for (index, name, value) in [
             (0, "view", "storage"),
-            (0, "drives", "network"),
-            (8, "drives", "one"),
-            (8, "volume", "Archive"),
+            (0, "drives", "selected"),
+            (0, "volume", "/, Archive"),
+            (0, "press", "none"),
+            (8, "drives", "selected"),
+            (8, "volume", "Archive, /mnt/Team"),
+            (8, "press", "cycle"),
             (14, "ram", "percent"),
+            (14, "drives", "network"),
             (9, "ram", "percent"),
         ] {
             let Key::Plugin { settings, .. } = &mut wanted.keys[index] else {
@@ -2286,6 +2304,10 @@ mod tests {
             };
             settings.insert(name.into(), value.into());
         }
+        let Key::Plugin { settings, .. } = &mut wanted.keys[8] else {
+            panic!("missing storage key");
+        };
+        settings.insert("rotate".into(), true.into());
         let saved = Config::load(&path).expect("load the edited keys");
         assert_eq!(saved.plugins, wanted.plugins);
         assert_eq!(saved.keys, wanted.keys);

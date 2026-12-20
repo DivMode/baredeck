@@ -15,12 +15,13 @@ use tokio::{
 };
 
 use crate::{
-    face::{self, Drives, Kind, Reading, Readings, View},
+    face::{self, Drives, Kind, OverviewPress, Reading, Readings, StoragePress, View},
     sample::{Memory, Pressure, System, Ticks},
     volume::Volume,
 };
 
 const SECOND: Duration = Duration::from_secs(1);
+const ROTATION: Duration = Duration::from_secs(5);
 
 /// What the actions tell the monitor.
 #[derive(Debug)]
@@ -34,7 +35,8 @@ pub enum Event {
 struct Key {
     configured: Kind,
     showing: Kind,
-    since: Instant,
+    page: usize,
+    next_rotation: Instant,
 }
 
 impl Key {
@@ -42,7 +44,8 @@ impl Key {
         Self {
             configured: kind.clone(),
             showing: kind,
-            since: Instant::now(),
+            page: 0,
+            next_rotation: Instant::now() + ROTATION,
         }
     }
 
@@ -52,38 +55,65 @@ impl Key {
         }
         let mut new = Self::new(kind);
         // Editing the RAM format or drives keeps an Overview press in effect.
-        if let (Kind::Overview(_, old, _), Kind::Overview(_, shown, _), Kind::Overview(_, view, _)) =
-            (&self.configured, &self.showing, &mut new.showing)
+        if let (
+            Kind::Overview(_, old, _, press),
+            Kind::Overview(_, shown, ..),
+            Kind::Overview(_, view, _, new_press),
+        ) = (&self.configured, &self.showing, &mut new.showing)
             && old == view
+            && press == new_press
         {
             *view = *shown;
         }
         *self = new;
     }
 
-    fn press(&mut self) {
+    fn press(&mut self, readings: &Readings) {
         match &mut self.showing {
-            Kind::Overview(_, view, _) => {
+            Kind::Overview(_, view, _, OverviewPress::SwitchViews) => {
                 *view = match view {
                     View::System => View::Storage,
                     View::Storage => View::System,
-                }
+                };
+                self.page = 0;
             }
-            Kind::Storage(drives) => {
+            Kind::Storage(drives, controls) if controls.press == StoragePress::NextVolume => {
+                self.page = drives.next_page(readings, self.page);
+            }
+            Kind::Storage(drives, controls) if controls.press == StoragePress::CycleViews => {
                 *drives = match drives {
                     Drives::All => Drives::Local,
                     Drives::Local => Drives::Network,
                     Drives::Network => Drives::Startup,
                     Drives::Startup => match &self.configured {
-                        Kind::Storage(one @ Drives::One(_)) => one.clone(),
+                        Kind::Storage(chosen @ (Drives::One(_) | Drives::Selected(_)), _) => {
+                            chosen.clone()
+                        }
                         _ => Drives::All,
                     },
-                    Drives::One(_) => Drives::All,
-                }
+                    Drives::One(_) | Drives::Selected(_) => Drives::All,
+                };
+                self.page = 0;
             }
             _ => return,
         }
-        self.since = Instant::now();
+        self.next_rotation = Instant::now() + ROTATION;
+    }
+
+    fn rotate(&mut self, readings: &Readings, now: Instant) {
+        let drives = match &self.showing {
+            Kind::Storage(drives, controls) if controls.rotate => drives,
+            Kind::Overview(_, View::Storage, drives, _) => drives,
+            _ => return,
+        };
+        if now >= self.next_rotation {
+            self.page = drives.next_page(readings, self.page);
+            self.next_rotation += ROTATION;
+            // After sleep, give the new page a full turn without catching up.
+            if self.next_rotation <= now {
+                self.next_rotation = now + ROTATION;
+            }
+        }
     }
 }
 
@@ -200,7 +230,7 @@ impl<H: Host, S: Source> Monitor<H, S> {
             }
             Event::Press { context } => {
                 if let Some(key) = self.keys.get_mut(&context) {
-                    key.press();
+                    key.press(&self.readings);
                 }
             }
             Event::Disappear { context } => {
@@ -220,8 +250,8 @@ impl<H: Host, S: Source> Monitor<H, S> {
             match &key.showing {
                 Kind::Cpu => cpu = true,
                 Kind::Memory(_) => memory = true,
-                Kind::Overview(_, View::System, _) => (cpu, memory) = (true, true),
-                Kind::Storage(drives) | Kind::Overview(_, View::Storage, drives) => {
+                Kind::Overview(_, View::System, ..) => (cpu, memory) = (true, true),
+                Kind::Storage(drives, _) | Kind::Overview(_, View::Storage, drives, _) => {
                     storage = true;
                     swap |= matches!(drives, Drives::Startup);
                 }
@@ -300,9 +330,10 @@ impl<H: Host, S: Source> Monitor<H, S> {
 
     /// Each key's face, sent when it differs from the one it shows.
     async fn show(&mut self) {
-        for (context, key) in &self.keys {
-            let page = usize::try_from(key.since.elapsed().as_secs() / 5).unwrap_or_default();
-            let svg = face::face(&key.showing, &self.readings, page);
+        let now = Instant::now();
+        for (context, key) in &mut self.keys {
+            key.rotate(&self.readings, now);
+            let svg = face::face(&key.showing, &self.readings, key.page);
             if self.shown.get(context) != Some(&svg) {
                 self.host.show(context, &svg).await;
                 self.shown.insert(context.clone(), svg);
@@ -319,10 +350,15 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
+    use serde_json::json;
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::{face::Ram, volume::Location};
+    use crate::{
+        actions::{Overview, Shown, Storage},
+        face::Ram,
+        volume::Location,
+    };
 
     /// What the fake source gives, and how often it was asked.
     #[derive(Default)]
@@ -432,6 +468,14 @@ mod tests {
             self.events.send(Event::Disappear { context }).unwrap();
         }
 
+        fn press(&self, context: &str) {
+            self.events
+                .send(Event::Press {
+                    context: context.into(),
+                })
+                .unwrap();
+        }
+
         /// Every face sent once the loop has caught up.
         async fn sent(&mut self) -> Vec<(String, String)> {
             // The paused clock advances only after all ready work runs.
@@ -458,7 +502,7 @@ mod tests {
 
         // CPU use needs a second reading; memory is shown at once.
         plugin.appear("cpu", Kind::Cpu);
-        plugin.appear("all", Kind::Overview(Ram::Gb, View::System, Drives::All));
+        plugin.appear("all", Overview::kind(&json!({})));
         assert_eq!(
             plugin.sent().await,
             [face("cpu", "CPU --"), face("all", "CPU -- RAM 8/16 GB")]
@@ -534,15 +578,14 @@ mod tests {
     async fn a_press_switches_only_its_key_and_hidden_counters_stop() {
         let mut plugin = Plugin::start();
         let context = || "one".to_owned();
-        let press = || Event::Press { context: context() };
-        let system = Kind::Overview(Ram::Gb, View::System, Drives::Startup);
-        let storage = Kind::Overview(Ram::Gb, View::Storage, Drives::Startup);
+        let system = Overview::kind(&json!({"drives":"startup"}));
+        let storage = Overview::kind(&json!({"view":"storage","drives":"startup"}));
         {
             let mut script = plugin.source.0.lock().unwrap();
             script.swap = Some(Ok(GB / 2));
             script.volumes = Some(Err("disk unavailable".to_owned()));
         }
-        plugin.appear("fixed", Kind::Storage(Drives::Startup));
+        plugin.appear("fixed", Storage::kind(&json!({"drives":"startup"})));
         plugin.appear("one", storage.clone());
         plugin.appear("two", storage);
         assert_eq!(
@@ -556,7 +599,7 @@ mod tests {
         assert_eq!(plugin.source.reads(), 2);
         plugin.source.set_ticks(0, 0);
         plugin.source.set_memory(72 * GB, 96 * GB);
-        plugin.events.send(press()).unwrap();
+        plugin.press("one");
         assert_eq!(plugin.sent().await, [face("one", "CPU -- RAM 72/96 GB")]);
         plugin.source.set_ticks(20, 80);
         {
@@ -583,11 +626,11 @@ mod tests {
             .events
             .send(Event::Settings {
                 context: context(),
-                kind: Kind::Overview(Ram::Percent, View::Storage, Drives::Startup),
+                kind: Overview::kind(&json!({"view":"storage","drives":"startup","ram":"percent"})),
             })
             .unwrap();
         assert_eq!(plugin.sent().await, [face("one", "CPU 20% RAM ! 75%")]);
-        plugin.events.send(press()).unwrap();
+        plugin.press("one");
         assert_eq!(
             plugin.sent().await,
             [face("one", "SWAP USED -- DISK FREE 95.0 GB")]
@@ -617,8 +660,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn storage_shares_one_sample_and_cycles_without_changing_other_keys() {
         let mut plugin = Plugin::start();
-        let context = || "drives".to_owned();
-        let press = || Event::Press { context: context() };
         let startup = Volume {
             location: Location::Startup,
             mount: "/System/Volumes/Data".into(),
@@ -634,34 +675,41 @@ mod tests {
             script.volumes = Some(Ok(vec![startup.clone(), shared]));
             script.swap = Some(Ok(0));
         }
-        let pinned = Drives::One("Team".into());
-        plugin.appear("drives", Kind::Storage(Drives::All));
-        plugin.appear("pin", Kind::Overview(Ram::Gb, View::Storage, pinned));
+        plugin.appear(
+            "drives",
+            Storage::kind(&json!({"press":"cycle", "drives":"selected", "volume":"Team"})),
+        );
+        plugin.appear(
+            "pin",
+            Overview::kind(&json!({"view":"storage","drives":"one","volume":"Team"})),
+        );
         assert_eq!(
             plugin.sent().await,
             [
-                face("drives", "FREE 1/2 Mac 95 GB"),
+                face("drives", "FREE Team 1.2 TB"),
                 face("pin", "FREE Team 1.2 TB"),
             ]
         );
         for expected in [
+            "FREE 1/2 Mac 95 GB",
             "LOCAL Mac 95 GB",
             "NET Team 1.2 TB",
             "SWAP USED 0.0 GB DISK FREE 95.0 GB",
-            "FREE 1/2 Mac 95 GB",
+            "FREE Team 1.2 TB",
         ] {
-            plugin.events.send(press()).unwrap();
+            plugin.press("drives");
             assert_eq!(plugin.sent().await, [face("drives", expected)]);
         }
         assert_eq!(plugin.source.reads(), 2); // one inventory, one swap
         plugin
             .events
             .send(Event::Settings {
-                context: context(),
-                kind: Kind::Storage(Drives::One("/Volumes/Team".into())),
+                context: "drives".into(),
+                kind: Storage::kind(&json!({"drives":"one", "volume":"/Volumes/Team"})),
             })
             .unwrap();
-        assert_eq!(plugin.sent().await, [face("drives", "FREE Team 1.2 TB")]);
+        plugin.press("drives");
+        assert!(plugin.sent().await.is_empty());
         plugin.source.0.lock().unwrap().volumes = Some(Ok(vec![startup]));
         tokio::time::sleep(SECOND).await;
         assert_eq!(
@@ -675,6 +723,131 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn storage_waits_for_a_press_and_wraps_within_the_selection() {
+        let mut plugin = Plugin::start();
+        plugin.source.0.lock().unwrap().volumes = Some(Ok([
+            (Location::Startup, "/System/Volumes/Data"),
+            (Location::Local, "/Volumes/Other"),
+            (Location::Local, "/Volumes/Work"),
+            (Location::Network, "/mnt/Team"),
+        ]
+        .map(|(location, mount)| Volume {
+            location,
+            mount: mount.into(),
+            free: Some(0),
+        })
+        .into()));
+        plugin.appear("all", Storage::kind(&json!({})));
+        plugin.appear(
+            "pick",
+            Storage::kind(&json!({
+                "drives": "selected", "volume": "/, Work, /mnt/Team, Work, Missing, "
+            })),
+        );
+        assert_eq!(
+            plugin.sent().await,
+            [
+                face("all", "FREE 1/4 Mac 0 B"),
+                face("pick", "FREE 1/3 Mac 0 B"),
+            ]
+        );
+        tokio::time::sleep(SECOND * 10).await;
+        assert!(plugin.sent().await.is_empty());
+        for expected in ["FREE 2/3 Work 0 B", "FREE 3/3 Team 0 B", "FREE 1/3 Mac 0 B"] {
+            plugin.press("pick");
+            assert_eq!(plugin.sent().await, [face("pick", expected)]);
+        }
+        plugin.press("all");
+        assert_eq!(plugin.sent().await, [face("all", "FREE 2/4 Other 0 B")]);
+        plugin
+            .events
+            .send(Event::Settings {
+                context: "pick".into(),
+                kind: Storage::kind(&json!({"drives":"local", "press":"none"})),
+            })
+            .unwrap();
+        assert_eq!(plugin.sent().await, [face("pick", "LOCAL 1/3 Mac 0 B")]);
+        plugin.press("pick");
+        assert!(plugin.sent().await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_comma_in_one_name_is_literal_and_missing_selections_stay_unavailable() {
+        let mut plugin = Plugin::start();
+        plugin.source.0.lock().unwrap().volumes =
+            Some(Ok(["/Volumes/Work, East", "/Volumes/Work", "/mnt/Team"]
+                .map(|mount| Volume {
+                    location: Location::Local,
+                    mount: mount.into(),
+                    free: Some(0),
+                })
+                .into()));
+        plugin.appear(
+            "one",
+            Storage::kind(&json!({"drives":"one","volume":"Work, East"})),
+        );
+        assert_eq!(plugin.sent().await, [face("one", "FREE WorkEast 0 B")]);
+        for value in ["", ", ,", "Missing, Team"] {
+            plugin.appear(
+                "pick",
+                Storage::kind(&json!({"drives":"selected","volume":value})),
+            );
+            assert_eq!(plugin.sent().await, [face("pick", "FREE unavailable")]);
+            plugin.press("pick");
+            assert!(plugin.sent().await.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_advances_the_current_page_and_restarts_only_its_own_rotation() {
+        let mut plugin = Plugin::start();
+        plugin.source.0.lock().unwrap().volumes =
+            Some(Ok(["/Volumes/A", "/Volumes/B", "/Volumes/C"]
+                .map(|mount| Volume {
+                    location: Location::Local,
+                    mount: mount.into(),
+                    free: Some(0),
+                })
+                .into()));
+        plugin.appear(
+            "overview",
+            Overview::kind(&json!({
+                "view":"storage", "drives":"selected", "volume":"A, C", "press":"none"
+            })),
+        );
+        plugin.appear("storage", Storage::kind(&json!({"rotate":true})));
+        assert_eq!(
+            plugin.sent().await,
+            [
+                face("overview", "FREE 1/2 A 0 B"),
+                face("storage", "FREE 1/3 A 0 B")
+            ]
+        );
+        tokio::time::sleep(SECOND * 9).await;
+        assert_eq!(
+            plugin.sent().await,
+            [
+                face("overview", "FREE 2/2 C 0 B"),
+                face("storage", "FREE 2/3 B 0 B")
+            ]
+        );
+        plugin.press("overview");
+        plugin.press("storage");
+        assert_eq!(plugin.sent().await, [face("storage", "FREE 3/3 C 0 B")]);
+        // At ten seconds only Overview is due. Its disabled press did not reset it.
+        tokio::time::sleep(SECOND * 4).await;
+        assert_eq!(plugin.sent().await, [face("overview", "FREE 1/2 A 0 B")]);
+        tokio::time::sleep(SECOND * 2).await;
+        assert_eq!(
+            plugin.sent().await,
+            [
+                face("overview", "FREE 2/2 C 0 B"),
+                face("storage", "FREE 1/3 A 0 B")
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn every_volume_gets_a_turn_even_when_space_never_changes() {
         let mut plugin = Plugin::start();
         plugin.source.0.lock().unwrap().volumes = Some(Ok((1..=6)
@@ -684,7 +857,7 @@ mod tests {
                 free: Some(0),
             })
             .collect()));
-        plugin.appear("all", Kind::Storage(Drives::All));
+        plugin.appear("all", Storage::kind(&json!({"rotate":true})));
         let first = face("all", "FREE 1/6 Vol1 0 B");
         assert_eq!(plugin.sent().await, std::slice::from_ref(&first));
         for i in 2..=6 {

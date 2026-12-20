@@ -719,13 +719,13 @@ without a window or menu bar. No setup or account is needed.
 |---|---|---|
 | CPU | `com.divmode.system-monitor.cpu` | CPU in use across all cores, from 0% to 100% |
 | Memory | `com.divmode.system-monitor.memory` | RAM used and macOS memory pressure |
-| Storage | `com.divmode.system-monitor.storage` | Free space on mounted drives. Press to cycle through drive views |
-| Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. Press to switch to the selected storage view and back |
+| Storage | `com.divmode.system-monitor.storage` | Free space on mounted drives. By default, press for the next volume |
+| Overview | `com.divmode.system-monitor.overview` | CPU above RAM and memory pressure. By default, press to switch to storage and back |
 
 Drag **Storage** onto a key to see the startup data volume (**Mac**), other
 physical volumes and mounted network shares. The key shows one volume at a
-time, at the same text size as the other keys, and moves to the next every
-five seconds; the heading counts the pages, as in **FREE 2/5**. Network
+time, at the same text size as the other keys. It starts on the first drive
+and waits for a press. The heading counts the pages, as in **FREE 2/5**. Network
 names are blue. Each page shows the space available on that volume in
 decimal units. Two volumes can share the same underlying space, so there is
 no total. Names are shortened to fit and numbered when they would look
@@ -750,16 +750,26 @@ On **Storage** and **Overview**, choose **Drives** for that key.
 | Network | `"network"` | Mounted network shares |
 | Startup + swap | `"startup"` | Startup disk free space and swap used, as on the former Swap + Disk key |
 | One volume | `"one"` | Just the mount named in **Volume** |
+| Selected | `"selected"` | Only the mounted volumes listed in **Volume**, in the same order as All |
 
-For **One volume**, select the key on the deck and enter its exact mount
-name under `/Volumes` or its absolute local mount path in **Volume**.
-For example, `settings = { drives = "one", volume = "Archive" }` selects
-`/Volumes/Archive`. The key shows **unavailable** while the mount is
-missing. It never connects to a server or opens the path you type.
+Select the key on the deck to edit **Volume**. Use an exact name under
+`/Volumes` (such as `Archive`), a full mount path, or `/` for startup.
+For **Selected**, separate entries with commas, as in
+`settings = { drives = "selected", volume = "/, Archive, /mnt/Team" }`.
+Use **One volume** for a name containing a comma. The key shows
+**unavailable** if nothing matches. It never opens the path you type.
 
-A press on **Storage** cycles through All, Local, Network and Startup + swap,
-and back through One volume if configured. Presses affect only that key and
-leave the saved settings unchanged, even on a read-only deck.
+On **Storage**, **On press** defaults to **Next volume** (`press = "next"`).
+It wraps within the chosen drives. A single volume stays put. **Cycle views**
+(`"cycle"`) steps through All, Local, Network, Startup + swap and, if
+configured, One volume or Selected. **Do nothing** (`"none"`) ignores
+presses. Turn on **Rotate every 5 seconds** (`rotate = true`, off by default)
+to advance automatically. Pressing for the next volume restarts the five seconds.
+
+On **Overview**, **On press** defaults to **Switch views** (`press = "switch"`).
+Choose **Do nothing** (`"none"`) to stay on the initial view. Storage pages
+on Overview always rotate every five seconds. Presses affect only that key
+and leave saved settings unchanged, even on a read-only deck.
 
 On **Memory** and **Overview**, set **RAM display** to **Used / total GB**
 (the default) or **Percent**. On **Overview**, set **Initial view** to

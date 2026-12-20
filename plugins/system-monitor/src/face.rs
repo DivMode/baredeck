@@ -30,14 +30,36 @@ pub enum Drives {
     Network,
     Startup,
     One(String),
+    Selected(BTreeSet<String>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoragePress {
+    #[default]
+    NextVolume,
+    CycleViews,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageControls {
+    pub press: StoragePress,
+    pub rotate: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverviewPress {
+    #[default]
+    SwitchViews,
+    None,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Cpu,
     Memory(Ram),
-    Storage(Drives),
-    Overview(Ram, View, Drives),
+    Storage(Drives, StorageControls),
+    Overview(Ram, View, Drives, OverviewPress),
 }
 
 /// One figure, as last read.
@@ -114,8 +136,8 @@ pub fn face(kind: &Kind, readings: &Readings, page: usize) -> String {
             }
             below(&mut svg, readings.memory.map(Memory::percent), colour);
         }
-        Kind::Overview(ram, View::System, _) => overview(&mut svg, *ram, readings),
-        Kind::Storage(drives) | Kind::Overview(_, View::Storage, drives) => {
+        Kind::Overview(ram, View::System, ..) => overview(&mut svg, *ram, readings),
+        Kind::Storage(drives, _) | Kind::Overview(_, View::Storage, drives, _) => {
             storage(&mut svg, drives, readings, page)
         }
     }
@@ -200,24 +222,41 @@ impl Drives {
             Self::Local => volume.location != Location::Network,
             Self::Network => volume.location == Location::Network,
             Self::Startup => volume.location == Location::Startup,
-            // Compare against the inventory, never resolve a path supplied
-            // by a key. A bare name always means /Volumes/<name>.
-            Self::One(name) => {
-                let name = OsStr::new(name);
-                volume.mount.as_os_str() == name
-                    || (volume.mount.parent() == Some(Path::new("/Volumes"))
-                        && volume.mount.file_name() == Some(name))
-            }
+            Self::One(name) => named(volume, |id| name == id),
+            Self::Selected(names) => named(volume, |id| names.contains(id)),
         }
+    }
+
+    fn pages<'a>(&'a self, readings: &'a Readings) -> (impl Iterator<Item = &'a Volume>, usize) {
+        let volumes = match &readings.volumes {
+            Reading::Read(volumes) => volumes.as_slice(),
+            _ => &[],
+        };
+        let selected = volumes.iter().filter(|v| self.includes(v));
+        let count = selected.clone().count();
+        (selected, count)
+    }
+
+    pub fn next_page(&self, readings: &Readings, page: usize) -> usize {
+        let (_, count) = self.pages(readings);
+        (page + 1) % count.max(1)
     }
 }
 
+// Only compare names from the inventory. Never resolve a path supplied by a key.
+fn named(volume: &Volume, matches: impl Fn(&str) -> bool) -> bool {
+    (volume.location == Location::Startup && matches("/"))
+        || volume.mount.to_str().is_some_and(&matches)
+        || (volume.mount.parent() == Some(Path::new("/Volumes"))
+            && volume
+                .mount
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(matches))
+}
+
 fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) {
-    let volumes = match &readings.volumes {
-        Reading::Read(volumes) => volumes.as_slice(),
-        _ => &[],
-    };
-    let mut selected = volumes.iter().filter(|v| drives.includes(v));
+    let (mut selected, count) = drives.pages(readings);
     if *drives == Drives::Startup {
         let free = selected.next().and_then(|v| v.free);
         startup(
@@ -229,7 +268,6 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
     }
     // One volume per page, at the sizes of the other faces. Five rows on
     // one key drew text at 9 pixels and names as small as 6.
-    let count = selected.clone().count();
     let pages = count.max(1);
     let page = page % pages;
     // Keep the heading at the label size: "LOCAL FREE" or "LOCAL 10/10"
@@ -248,12 +286,13 @@ fn storage(svg: &mut String, drives: &Drives, readings: &Readings, page: usize) 
     }
     if count == 0 || (matches!(drives, Drives::One(_)) && count != 1) {
         label(svg, &heading, ACCENT, 52.0);
-        let message =
-            if matches!(readings.volumes, Reading::Read(_)) && !matches!(drives, Drives::One(_)) {
-                "No drives"
-            } else {
-                "unavailable"
-            };
+        let message = if matches!(readings.volumes, Reading::Read(_))
+            && !matches!(drives, Drives::One(_) | Drives::Selected(_))
+        {
+            "No drives"
+        } else {
+            "unavailable"
+        };
         label(svg, message, MUTED, 88.0);
         return;
     }
@@ -506,6 +545,14 @@ fn advance(ch: char) -> f32 {
 pub mod tests {
     use super::*;
 
+    fn system(ram: Ram) -> Kind {
+        Kind::Overview(ram, View::System, Drives::All, OverviewPress::SwitchViews)
+    }
+
+    fn storage(drives: Drives) -> Kind {
+        Kind::Storage(drives, StorageControls::default())
+    }
+
     fn face(kind: Kind, readings: &Readings) -> String {
         super::face(&kind, readings, 0)
     }
@@ -598,10 +645,7 @@ pub mod tests {
         ] {
             readings.pressure = pressure;
             for (kind, expected) in [
-                (
-                    Kind::Overview(Ram::Gb, View::System, Drives::All),
-                    format!("CPU 20% RAM{cue} 72/96 GB"),
-                ),
+                (system(Ram::Gb), format!("CPU 20% RAM{cue} 72/96 GB")),
                 (Kind::Memory(Ram::Percent), format!("MEMORY{cue} 75%")),
             ] {
                 let svg = face(kind, &readings);
@@ -624,10 +668,7 @@ pub mod tests {
         let face = |kind| read(&face(kind, &readings));
         assert_eq!(face(Kind::Cpu), "CPU 23%");
         assert_eq!(face(Kind::Memory(Ram::Gb)), "MEMORY 23.5 GB of 64 GB");
-        assert_eq!(
-            face(Kind::Overview(Ram::Gb, View::System, Drives::All)),
-            "CPU 23% RAM 24/64 GB"
-        );
+        assert_eq!(face(system(Ram::Gb)), "CPU 23% RAM 24/64 GB");
     }
 
     /// CPU use needs a second reading; memory doesn't wait for it.
@@ -635,13 +676,7 @@ pub mod tests {
     fn figures_not_read_yet_show_dashes() {
         let warming = readings(Reading::Waiting, memory(8 * GB, 16 * GB));
         assert_eq!(read(&face(Kind::Cpu, &warming)), "CPU --");
-        assert_eq!(
-            read(&face(
-                Kind::Overview(Ram::Gb, View::System, Drives::All),
-                &warming
-            )),
-            "CPU -- RAM 8/16 GB"
-        );
+        assert_eq!(read(&face(system(Ram::Gb), &warming)), "CPU -- RAM 8/16 GB");
         assert_eq!(
             read(&face(Kind::Memory(Ram::Gb), &Readings::default())),
             "MEMORY --"
@@ -656,13 +691,7 @@ pub mod tests {
             read(&face(Kind::Memory(Ram::Gb), &broken)),
             "MEMORY -- unavailable"
         );
-        assert_eq!(
-            read(&face(
-                Kind::Overview(Ram::Gb, View::System, Drives::All),
-                &broken
-            )),
-            "CPU -- RAM --"
-        );
+        assert_eq!(read(&face(system(Ram::Gb), &broken)), "CPU -- RAM --");
     }
 
     #[test]
@@ -710,7 +739,7 @@ pub mod tests {
             .into_iter()
             .enumerate()
         {
-            let svg = super::face(&Kind::Storage(Drives::All), &readings, page);
+            let svg = super::face(&storage(Drives::All), &readings, page);
             let text = texts(&svg);
             let [heading, name, amount] = text.as_slice() else {
                 panic!("{}", read(&svg));
@@ -737,13 +766,13 @@ pub mod tests {
         }
         // The pages repeat.
         assert_eq!(
-            read(&super::face(&Kind::Storage(Drives::All), &readings, 6)),
+            read(&super::face(&storage(Drives::All), &readings, 6)),
             "FREE 2/5 workbooks 999 GB"
         );
         let mut none = readings;
         none.volumes = Reading::Read(Vec::new());
         assert_eq!(
-            read(&face(Kind::Storage(Drives::Network), &none)),
+            read(&face(storage(Drives::Network), &none)),
             "NET No drives"
         );
     }
@@ -785,7 +814,7 @@ pub mod tests {
             ..Default::default()
         };
         let legible = |drives: &Drives, readings: &Readings, page| {
-            let svg = super::face(&Kind::Storage(drives.clone()), readings, page);
+            let svg = super::face(&storage(drives.clone()), readings, page);
             for Shown { text, bounds, size } in texts(&svg) {
                 assert!(
                     size >= 18.0,
@@ -853,9 +882,14 @@ pub mod tests {
                 Kind::Cpu,
                 Kind::Memory(Ram::Gb),
                 Kind::Memory(Ram::Percent),
-                Kind::Overview(Ram::Gb, View::System, Drives::All),
-                Kind::Overview(Ram::Percent, View::System, Drives::All),
-                Kind::Overview(Ram::Gb, View::Storage, Drives::Startup),
+                system(Ram::Gb),
+                system(Ram::Percent),
+                Kind::Overview(
+                    Ram::Gb,
+                    View::Storage,
+                    Drives::Startup,
+                    OverviewPress::SwitchViews,
+                ),
             ] {
                 let svg = face(kind, &readings);
                 for Shown { text, bounds, size } in texts(&svg) {
