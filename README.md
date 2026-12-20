@@ -61,17 +61,19 @@ local counters. The other plugins had no accounts configured.
 The editor owns the window's graphics allocations. Closing it ends that
 process. Settings includes the editor in the total while it is open.
 
-The headless host (`baredeck run`) also ran for a minute per layout with
-USB access blocked and no accounts configured. The T3 Code plugin used
-0.00 seconds of CPU at idle with one usage key.
+We measured the headless host (`baredeck run`) for a minute per layout in
+isolated profiles with USB access blocked and no accounts configured.
+With one Storage key set to All, System Monitor used 0.08 seconds of CPU
+in that minute. With one usage key, the T3 Code plugin used 0.00 seconds.
 
 | Headless layout | Host | Plugin |
 |---|---:|---:|
-| Empty | 5.8 MiB | — |
-| System Monitor Overview | 6.8 MiB | 2.4 MiB |
-| UniFi clients | 7.0 MiB | 2.7 MiB |
-| Grafana firing alerts | 6.0 MiB | 2.6 MiB |
-| T3 Code usage limits | 6.0 MiB | 2.5 MiB |
+| Empty | 5.9 MiB | — |
+| System Monitor Overview | 9.1 MiB | 2.9 MiB |
+| System Monitor Storage | 8.4 MiB | 3.2 MiB |
+| UniFi clients | 7.3 MiB | 2.7 MiB |
+| Grafana firing alerts | 6.2 MiB | 2.6 MiB |
+| T3 Code usage limits | 6.4 MiB | 2.8 MiB |
 
 ## Design
 
@@ -772,11 +774,6 @@ uses macOS's cached space figures for other volumes so that a disconnected
 share cannot stall the keys. Cached figures can lag until macOS refreshes
 them. CPU needs two readings, so the first percentage takes up to a second.
 Removing the last System Monitor key stops the plugin.
-
-Before pressure and storage were added, the release build used 2.6 MiB
-of memory and 9.9 ms of CPU time in 63 seconds with all three actions on
-an Apple silicon Mac. This measured the plugin alone, with BareDeck's
-headless plugin host and no USB device.
 
 #### UniFi plugin
 
