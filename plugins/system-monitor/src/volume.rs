@@ -2,6 +2,7 @@
 //! a disconnected share must not stall all of the monitor's keys.
 
 use std::{
+    borrow::Cow,
     ffi::{CStr, CString, OsStr, c_char},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -132,12 +133,17 @@ fn location(fs: &libc::statfs, mount: &Path) -> Option<Location> {
     }
 }
 
-fn disk_name(source: &CStr) -> Option<CString> {
-    let device = source.to_bytes().strip_prefix(b"/dev/")?;
-    if !device.starts_with(b"disk") {
-        return None;
-    }
-    CString::new(device).ok()
+fn disk_name(source: &CStr) -> Option<Cow<'_, CStr>> {
+    let name = if let Some(path) = source.to_bytes_with_nul().strip_prefix(b"/dev/") {
+        Cow::Borrowed(CStr::from_bytes_with_nul(path).ok()?)
+    } else {
+        // UserFS supplies <filesystem>://<BSD name>/<volume label>.
+        // As in Disk Arbitration's DAInternal.c, stop at the first slash.
+        let (_, path) = source.to_str().ok()?.split_once("://")?;
+        let (device, _) = path.split_once('/')?;
+        Cow::Owned(CString::new(device).ok()?)
+    };
+    name.to_bytes().starts_with(b"disk").then_some(name)
 }
 
 fn vm_browser(source: &CStr) -> bool {
