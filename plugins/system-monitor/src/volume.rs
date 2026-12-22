@@ -119,18 +119,32 @@ fn location(fs: &libc::statfs, mount: &Path) -> Option<Location> {
     {
         return None;
     }
+    let kind = field(&fs.f_fstypename)?.to_bytes();
+    // A macOS guest can report a shared host folder with or without MNT_LOCAL.
+    if matches!(
+        kind,
+        b"AppleVirtIOFS"
+            | b"autofs"
+            | b"devfs"
+            | b"devicefs"
+            | b"fdesc"
+            | b"volfs"
+            | b"nullfs"
+            | b"tmpfs"
+    ) {
+        return None;
+    }
     if fs.f_flags & libc::MNT_LOCAL.cast_unsigned() != 0 {
         // BSD disk numbers are assigned to disk images too.
         let name = disk_name(field(&fs.f_mntfromname)?)?;
         return physical(&name).then_some(Location::Local);
     }
-    match field(&fs.f_fstypename)?.to_bytes() {
-        b"autofs" | b"devfs" | b"devicefs" | b"fdesc" | b"volfs" | b"nullfs" | b"tmpfs" => None,
-        // The local VM file browser is a loopback NFS export. Never
-        // interpret a share's source as a path, a label or a log message.
-        b"nfs" if field(&fs.f_mntfromname).is_some_and(vm_browser) => None,
-        _ => Some(Location::Network),
+    // The local VM file browser is a loopback NFS export. Never
+    // interpret a share's source as a path, a label or a log message.
+    if kind == b"nfs" && field(&fs.f_mntfromname).is_some_and(vm_browser) {
+        return None;
     }
+    Some(Location::Network)
 }
 
 fn disk_name(source: &CStr) -> Option<Cow<'_, CStr>> {
