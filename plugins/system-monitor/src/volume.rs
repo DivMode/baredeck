@@ -2,7 +2,8 @@
 //! a disconnected share must not stall all of the monitor's keys.
 
 use std::{
-    ffi::{CStr, OsStr, c_char},
+    borrow::Cow,
+    ffi::{CStr, CString, OsStr, c_char},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -118,21 +119,45 @@ fn location(fs: &libc::statfs, mount: &Path) -> Option<Location> {
     {
         return None;
     }
+    let kind = field(&fs.f_fstypename)?.to_bytes();
+    // A macOS guest can report a shared host folder with or without MNT_LOCAL.
+    if matches!(
+        kind,
+        b"AppleVirtIOFS"
+            | b"autofs"
+            | b"devfs"
+            | b"devicefs"
+            | b"fdesc"
+            | b"volfs"
+            | b"nullfs"
+            | b"tmpfs"
+    ) {
+        return None;
+    }
     if fs.f_flags & libc::MNT_LOCAL.cast_unsigned() != 0 {
         // BSD disk numbers are assigned to disk images too.
-        let device = field(&fs.f_mntfromname)?
-            .to_bytes_with_nul()
-            .strip_prefix(b"/dev/")?;
-        let name = CStr::from_bytes_with_nul(device).ok()?;
-        return (name.to_bytes().starts_with(b"disk") && physical(name)).then_some(Location::Local);
+        let name = disk_name(field(&fs.f_mntfromname)?)?;
+        return physical(&name).then_some(Location::Local);
     }
-    match field(&fs.f_fstypename)?.to_bytes() {
-        b"autofs" | b"devfs" | b"devicefs" | b"fdesc" | b"volfs" | b"nullfs" | b"tmpfs" => None,
-        // The local VM file browser is a loopback NFS export. Never
-        // interpret a share's source as a path, a label or a log message.
-        b"nfs" if field(&fs.f_mntfromname).is_some_and(vm_browser) => None,
-        _ => Some(Location::Network),
+    // The local VM file browser is a loopback NFS export. Never
+    // interpret a share's source as a path, a label or a log message.
+    if kind == b"nfs" && field(&fs.f_mntfromname).is_some_and(vm_browser) {
+        return None;
     }
+    Some(Location::Network)
+}
+
+fn disk_name(source: &CStr) -> Option<Cow<'_, CStr>> {
+    let name = if let Some(path) = source.to_bytes_with_nul().strip_prefix(b"/dev/") {
+        Cow::Borrowed(CStr::from_bytes_with_nul(path).ok()?)
+    } else {
+        // UserFS supplies <filesystem>://<BSD name>/<volume label>.
+        // As in Disk Arbitration's DAInternal.c, stop at the first slash.
+        let (_, path) = source.to_str().ok()?.split_once("://")?;
+        let (device, _) = path.split_once('/')?;
+        Cow::Owned(CString::new(device).ok()?)
+    };
+    name.to_bytes().starts_with(b"disk").then_some(name)
 }
 
 fn vm_browser(source: &CStr) -> bool {
@@ -255,6 +280,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disk_and_userfs_mounts_identify_the_same_media() {
+        for source in [
+            c"/dev/disk4s1",
+            c"exfat://disk4s1/Archive",
+            c"fat://disk4s1/NO NAME",
+        ] {
+            assert_eq!(disk_name(source).as_deref(), Some(c"disk4s1"), "{source:?}");
+        }
+    }
+
+    #[test]
     #[expect(unsafe_code, reason = "a blank kernel mount record for the test")]
     fn a_full_share_is_not_a_missing_reading_or_a_helper_mount() {
         // SAFETY: statfs contains only integers and byte arrays.
@@ -279,6 +315,10 @@ mod tests {
             Some(Location::Startup)
         );
         fs.f_fstypename[..6].copy_from_slice(&b"autofs".map(u8::cast_signed));
+        assert_eq!(location(&fs, mount), None);
+        // Guest shared folders can lack MNT_LOCAL, just like SMB.
+        fs.f_flags = 0;
+        fs.f_fstypename[..13].copy_from_slice(&b"AppleVirtIOFS".map(u8::cast_signed));
         assert_eq!(location(&fs, mount), None);
     }
 }
