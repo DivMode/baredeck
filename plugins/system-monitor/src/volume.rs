@@ -302,5 +302,9 @@ mod tests {
         );
         fs.f_fstypename[..6].copy_from_slice(&b"autofs".map(u8::cast_signed));
         assert_eq!(location(&fs, mount), None);
+        // Guest shared folders can lack MNT_LOCAL, just like SMB.
+        fs.f_flags = 0;
+        fs.f_fstypename[..13].copy_from_slice(&b"AppleVirtIOFS".map(u8::cast_signed));
+        assert_eq!(location(&fs, mount), None);
     }
 }
