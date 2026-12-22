@@ -2,7 +2,7 @@
 //! a disconnected share must not stall all of the monitor's keys.
 
 use std::{
-    ffi::{CStr, OsStr, c_char},
+    ffi::{CStr, CString, OsStr, c_char},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -120,11 +120,8 @@ fn location(fs: &libc::statfs, mount: &Path) -> Option<Location> {
     }
     if fs.f_flags & libc::MNT_LOCAL.cast_unsigned() != 0 {
         // BSD disk numbers are assigned to disk images too.
-        let device = field(&fs.f_mntfromname)?
-            .to_bytes_with_nul()
-            .strip_prefix(b"/dev/")?;
-        let name = CStr::from_bytes_with_nul(device).ok()?;
-        return (name.to_bytes().starts_with(b"disk") && physical(name)).then_some(Location::Local);
+        let name = disk_name(field(&fs.f_mntfromname)?)?;
+        return physical(&name).then_some(Location::Local);
     }
     match field(&fs.f_fstypename)?.to_bytes() {
         b"autofs" | b"devfs" | b"devicefs" | b"fdesc" | b"volfs" | b"nullfs" | b"tmpfs" => None,
@@ -133,6 +130,14 @@ fn location(fs: &libc::statfs, mount: &Path) -> Option<Location> {
         b"nfs" if field(&fs.f_mntfromname).is_some_and(vm_browser) => None,
         _ => Some(Location::Network),
     }
+}
+
+fn disk_name(source: &CStr) -> Option<CString> {
+    let device = source.to_bytes().strip_prefix(b"/dev/")?;
+    if !device.starts_with(b"disk") {
+        return None;
+    }
+    CString::new(device).ok()
 }
 
 fn vm_browser(source: &CStr) -> bool {
@@ -253,6 +258,17 @@ fn physical(name: &CStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_and_userfs_mounts_identify_the_same_media() {
+        for source in [
+            c"/dev/disk4s1",
+            c"exfat://disk4s1/Archive",
+            c"fat://disk4s1/NO NAME",
+        ] {
+            assert_eq!(disk_name(source).as_deref(), Some(c"disk4s1"), "{source:?}");
+        }
+    }
 
     #[test]
     #[expect(unsafe_code, reason = "a blank kernel mount record for the test")]
