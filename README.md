@@ -63,16 +63,16 @@ process. Settings includes the editor in the total while it is open.
 
 We measured the headless host (`baredeck run`) for a minute per layout in
 isolated profiles with USB access blocked and no accounts configured.
-With one Storage key set to All, System Monitor used 0.31 seconds of CPU
+With one Storage key set to All, System Monitor used 0.39 seconds of CPU
 in that minute. With one usage key, the T3 Code plugin used 0.00 seconds.
 
 | Headless layout | Host | Plugin |
 |---|---:|---:|
-| Empty | 5.9 MiB | — |
-| System Monitor Overview | 9.1 MiB | 2.9 MiB |
-| System Monitor Storage | 9.0 MiB | 3.1 MiB |
-| UniFi clients | 7.3 MiB | 2.7 MiB |
-| Grafana firing alerts | 6.2 MiB | 2.6 MiB |
+| Empty | 6.0 MiB | — |
+| System Monitor Overview | 7.4 MiB | 3.0 MiB |
+| System Monitor Storage | 8.0 MiB | 3.1 MiB |
+| UniFi clients | 7.7 MiB | 2.7 MiB |
+| Grafana firing alerts | 6.4 MiB | 2.7 MiB |
 | T3 Code usage limits | 6.4 MiB | 2.8 MiB |
 
 ## Design
